@@ -1,0 +1,57 @@
+[package]
+name = "whatsforge"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.77"
+description = "WhatsForge — plugins for WhatsApp Desktop"
+license = "MIT"
+publish = false
+
+# Own workspace root: the repo's other workspace is pnpm's, and there is no
+# reason for a cargo workspace file to sit next to package.json.
+[workspace]
+
+[[bin]]
+name = "whatsforge"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "time", "io-util", "sync"] }
+# The debugger socket is ws:// on 127.0.0.1, so no TLS. Leaving the default
+# features on would drag in native-tls, and vendored OpenSSL on Windows needs a
+# native Perl — a dependency this project has been bitten by before.
+tokio-tungstenite = { version = "0.21", default-features = false, features = ["connect", "handshake"] }
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+wry = "0.55"
+tao = "0.35"
+tray-icon = "0.23"
+muda = "0.19"
+
+[dependencies.windows]
+version = "0.62"
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_Storage_Packaging_Appx",
+    "Win32_Graphics_Dwm",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[build-dependencies]
+embed-resource = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

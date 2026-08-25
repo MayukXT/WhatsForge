@@ -1,0 +1,584 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="light">
+<title>WhatsForge Setup</title>
+<style>
+:root {
+    --canvas: #f7f7f5;
+    --surface: #ffffff;
+    --text: #1c2b24;
+    --muted: #5e6b64;
+    --border: #e4e6e3;
+    --accent: #2a3238;
+    --accent-hover: #3a444b;
+    --danger: #a24b42;
+    --ok: #1f8b3a;
+    --radius: 8px;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+    height: 100%;
+    margin: 0;
+}
+
+body {
+    background: var(--canvas);
+    color: var(--text);
+    font-family: "Segoe UI Variable Display", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    font-size: 14px;
+    line-height: 1.45;
+    display: flex;
+    flex-direction: column;
+    /* The window is frameless; text selection anywhere but a field reads as a
+       glitch rather than a feature. */
+    user-select: none;
+    cursor: default;
+    overflow: hidden;
+}
+
+/* The top strip drags the window. WebView2 does not honour CSS app-region, so
+   the mousedown goes to Rust and tao does the dragging. */
+header {
+    flex: 0 0 auto;
+    height: 44px;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    padding: 0 6px 0 16px;
+}
+
+#close {
+    width: 38px;
+    height: 30px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--muted);
+    font-size: 15px;
+    line-height: 1;
+    cursor: pointer;
+}
+#close:hover { background: #eceeeb; color: var(--text); }
+#close:active { background: #e2e5e1; }
+
+main {
+    flex: 1 1 auto;
+    overflow-y: auto;
+    padding: 4px 32px 0;
+}
+
+footer {
+    flex: 0 0 auto;
+    padding: 20px 32px 28px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+}
+footer .spacer { flex: 1 1 auto; }
+
+.brand { display: flex; align-items: center; gap: 14px; margin-bottom: 26px; }
+.brand img { width: 52px; height: 52px; }
+.brand h1 { margin: 0; font-size: 21px; font-weight: 600; letter-spacing: -0.01em; }
+.brand p { margin: 2px 0 0; color: var(--muted); font-size: 13px; }
+
+h2 {
+    margin: 0 0 6px;
+    font-size: 17px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+}
+
+.lede { margin: 0 0 22px; color: var(--muted); }
+
+.label {
+    display: block;
+    margin-bottom: 7px;
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    text-transform: uppercase;
+    color: var(--muted);
+}
+
+.card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    overflow: hidden;
+}
+
+.row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 11px 14px;
+    border-top: 1px solid var(--border);
+}
+.row:first-child { border-top: 0; }
+.row .name { flex: 1 1 auto; }
+.row .value { color: var(--muted); font-variant-numeric: tabular-nums; }
+
+/* Status marks carry a shape as well as a colour: colour-only state is
+   unreadable for a good number of people, and grey-on-white is subtle. */
+.mark {
+    flex: 0 0 auto;
+    width: 18px;
+    height: 18px;
+    display: grid;
+    place-items: center;
+    font-size: 12px;
+    line-height: 1;
+}
+.mark.ok { color: var(--ok); }
+.mark.pending { color: var(--muted); }
+.mark.bad { color: var(--danger); }
+.mark.busy { color: var(--muted); animation: spin 900ms linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+.field { display: flex; gap: 8px; align-items: stretch; }
+
+.path {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: 9px 12px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    color: var(--text);
+    font-size: 13px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    direction: rtl;      /* keeps the tail of a long path visible */
+    text-align: left;
+}
+
+button {
+    font: inherit;
+    border-radius: var(--radius);
+    cursor: pointer;
+    transition: background-color 90ms linear, border-color 90ms linear;
+}
+button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+button:disabled { cursor: default; opacity: 0.5; }
+
+.secondary {
+    padding: 9px 16px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    color: var(--text);
+}
+.secondary:hover:not(:disabled) { background: #f2f3f1; }
+.secondary:active:not(:disabled) { background: #e9ebe8; }
+
+.primary {
+    padding: 10px 22px;
+    background: var(--accent);
+    border: 1px solid var(--accent);
+    color: #fff;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+}
+.primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
+.primary:active:not(:disabled) { background: #232a2f; }
+
+.link {
+    padding: 6px 2px;
+    background: none;
+    border: 0;
+    color: var(--muted);
+    text-decoration: underline;
+    text-underline-offset: 3px;
+}
+.link:hover { color: var(--text); }
+.link.danger { color: var(--danger); }
+
+.check {
+    display: flex;
+    gap: 11px;
+    align-items: flex-start;
+    margin: 20px 0 0;
+    cursor: pointer;
+}
+.check input {
+    appearance: none;
+    flex: 0 0 auto;
+    width: 17px;
+    height: 17px;
+    margin: 1px 0 0;
+    background: var(--surface);
+    border: 1px solid #c8ccc7;
+    border-radius: 4px;
+    cursor: pointer;
+}
+.check input:checked {
+    background: var(--accent);
+    border-color: var(--accent);
+}
+.check input:checked::after {
+    content: "";
+    display: block;
+    width: 9px;
+    height: 5px;
+    margin: 3px 0 0 3px;
+    border: 2px solid #fff;
+    border-top: 0;
+    border-right: 0;
+    transform: rotate(-45deg);
+}
+.check input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.check .text { font-size: 13px; }
+.check .text .hint { display: block; color: var(--muted); font-size: 12px; }
+
+details { margin-top: 18px; }
+summary {
+    cursor: pointer;
+    color: var(--muted);
+    font-size: 13px;
+    list-style: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 3px 0;
+}
+summary::-webkit-details-marker { display: none; }
+summary::before {
+    content: "";
+    width: 5px;
+    height: 5px;
+    border-right: 1.5px solid currentColor;
+    border-bottom: 1.5px solid currentColor;
+    transform: rotate(-45deg);
+    transition: transform 120ms ease;
+}
+details[open] summary::before { transform: rotate(45deg); }
+summary:hover { color: var(--text); }
+details ul { margin: 10px 0 0; padding-left: 20px; color: var(--muted); font-size: 13px; }
+details li { margin-bottom: 6px; }
+
+.note {
+    margin: 18px 0 0;
+    padding: 12px 14px;
+    background: #f1f3f0;
+    border-radius: var(--radius);
+    color: var(--muted);
+    font-size: 12.5px;
+}
+.note.bad {
+    background: #fbf1f0;
+    color: #7d3b34;
+}
+
+.step { display: flex; gap: 12px; align-items: center; padding: 9px 0; font-size: 13.5px; }
+.step .name { flex: 1 1 auto; }
+.step.idle { color: var(--muted); }
+.step .detail { color: var(--muted); font-size: 12.5px; }
+
+.done-mark {
+    width: 56px;
+    height: 56px;
+    margin: 0 0 20px;
+    display: grid;
+    place-items: center;
+    border-radius: 50%;
+    background: #eef4ef;
+    color: var(--ok);
+    font-size: 26px;
+}
+
+.rail-hint {
+    display: flex;
+    gap: 14px;
+    align-items: center;
+    margin-top: 20px;
+    padding: 14px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+}
+/* A little mock of WhatsApp's rail, so "look for the W" has something to
+   point at before the user goes hunting. */
+.rail-mock {
+    flex: 0 0 auto;
+    width: 46px;
+    padding: 7px 0;
+    border-radius: 6px;
+    background: #f0f2ef;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 5px;
+}
+.rail-mock i { width: 18px; height: 18px; border-radius: 5px; background: #d8dcd7; }
+.rail-mock .w {
+    display: grid;
+    place-items: center;
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    background: var(--accent);
+    color: #fff;
+    font-size: 13px;
+    font-weight: 800;
+    letter-spacing: -0.03em;
+}
+.rail-hint p { margin: 0; font-size: 13px; }
+.rail-hint p .muted { display: block; color: var(--muted); font-size: 12.5px; margin-top: 3px; }
+
+/* Sections and footer buttons are shown by adding/removing `hidden`, and both
+   carry a `display` of their own — so this needs to win on specificity rather
+   than with !important. */
+section[hidden], button[hidden], div[hidden] { display: none; }
+</style>
+</head>
+<body>
+<header><button type="button" id="close" title="Close" aria-label="Close">&#10005;</button></header>
+
+<main>
+    <div class="brand">
+        <img id="logo" alt="">
+        <div>
+            <h1>WhatsForge</h1>
+            <p>Plugins for WhatsApp Desktop</p>
+        </div>
+    </div>
+
+    <!-- 1. Ready to install -->
+    <section id="page-ready" hidden>
+        <div class="card" id="facts"></div>
+
+        <div style="margin-top:22px">
+            <span class="label">Install to</span>
+            <div class="field">
+                <div class="path" id="dir"></div>
+                <button type="button" class="secondary" id="change">Change…</button>
+            </div>
+        </div>
+
+        <label class="check">
+            <input type="checkbox" id="autostart" checked>
+            <span class="text">Start WhatsForge when I sign in
+                <span class="hint">Plugins only work while WhatsForge is running.</span></span>
+        </label>
+
+        <details>
+            <summary>What this changes on your PC</summary>
+            <ul>
+                <li>Copies WhatsForge into the folder above. Nothing of WhatsApp's own is modified.</li>
+                <li>Turns on a WhatsApp-only Windows setting that lets WhatsForge connect to it.
+                    Windows asks your permission once for this.</li>
+                <li>Adds WhatsForge to your startup list, if you left the box above ticked.</li>
+            </ul>
+        </details>
+
+        <div class="note" id="ready-note"></div>
+    </section>
+
+    <!-- 2. Working -->
+    <section id="page-work" hidden>
+        <h2 id="work-title">Installing</h2>
+        <p class="lede" id="work-lede">This takes a few seconds.</p>
+        <div id="steps"></div>
+        <div class="note bad" id="work-error" hidden></div>
+    </section>
+
+    <!-- 3. Restart WhatsApp -->
+    <section id="page-restart" hidden>
+        <h2>WhatsApp needs to restart</h2>
+        <p class="lede">WhatsForge is installed. WhatsApp picks it up the next time it starts —
+            restarting now takes about five seconds and your chats are not touched.</p>
+        <div class="note">Your session stays signed in. This closes the WhatsApp window and opens it again.</div>
+    </section>
+
+    <!-- 4. Done -->
+    <section id="page-done" hidden>
+        <div class="done-mark">&#10003;</div>
+        <h2 id="done-title">WhatsForge is ready</h2>
+        <p class="lede" id="done-lede">It runs quietly in the background and starts with Windows.</p>
+        <div class="rail-hint" id="done-hint">
+            <div class="rail-mock"><i></i><i></i><i></i><span class="w">W</span></div>
+            <p>Look for the bold <strong>W</strong> in WhatsApp's sidebar.
+                <span class="muted">It sits just above your profile picture.</span></p>
+        </div>
+    </section>
+
+    <!-- 5. Already installed -->
+    <section id="page-installed" hidden>
+        <h2>WhatsForge is installed</h2>
+        <p class="lede" id="installed-lede"></p>
+        <div class="card" id="installed-facts"></div>
+        <label class="check">
+            <input type="checkbox" id="autostart2">
+            <span class="text">Start WhatsForge when I sign in
+                <span class="hint">Plugins only work while WhatsForge is running.</span></span>
+        </label>
+    </section>
+
+    <!-- 6. Uninstall confirmation -->
+    <section id="page-remove" hidden>
+        <h2>Remove WhatsForge?</h2>
+        <p class="lede">This puts everything back the way it was.</p>
+        <div class="card">
+            <div class="row"><span class="mark pending">&#8722;</span><span class="name">The WhatsForge folder and its plugins</span></div>
+            <div class="row"><span class="mark pending">&#8722;</span><span class="name">The WhatsApp-only Windows setting</span></div>
+            <div class="row"><span class="mark pending">&#8722;</span><span class="name">The startup entry and Start Menu shortcut</span></div>
+        </div>
+        <div class="note">Your WhatsApp, your chats and your account are untouched.
+            Removing the Windows setting needs your permission once.</div>
+    </section>
+
+    <!-- WhatsApp missing: nothing to install into -->
+    <section id="page-blocked" hidden>
+        <h2>WhatsApp Desktop is not installed</h2>
+        <p class="lede">WhatsForge adds plugins to the official WhatsApp Desktop app from the
+            Microsoft Store. Install that first, sign in once, then run this again.</p>
+        <div class="note">The browser version of WhatsApp and older desktop builds are not supported.</div>
+    </section>
+</main>
+
+<footer>
+    <button type="button" class="link" id="left" hidden></button>
+    <span class="spacer"></span>
+    <button type="button" class="secondary" id="alt" hidden></button>
+    <button type="button" class="primary" id="go" hidden></button>
+</footer>
+
+<script>
+const send = (type, value) => window.ipc.postMessage(JSON.stringify({ type, value: value ?? null }));
+const $ = id => document.getElementById(id);
+
+const MARK = { ok: ["ok", "✓"], bad: ["bad", "✕"], pending: ["pending", "·"], busy: ["busy", "◌"] };
+
+function rows(into, items) {
+    into.replaceChildren(...items.map(item => {
+        const row = document.createElement("div");
+        row.className = "row";
+        const [cls, glyph] = MARK[item.mark] ?? MARK.pending;
+        const mark = document.createElement("span");
+        mark.className = `mark ${cls}`;
+        mark.textContent = glyph;
+        const name = document.createElement("span");
+        name.className = "name";
+        name.textContent = item.name;
+        const value = document.createElement("span");
+        value.className = "value";
+        value.textContent = item.value ?? "";
+        row.append(mark, name, value);
+        return row;
+    }));
+}
+
+function steps(items) {
+    $("steps").replaceChildren(...items.map(item => {
+        const step = document.createElement("div");
+        step.className = `step${item.mark === "pending" ? " idle" : ""}`;
+        const [cls, glyph] = MARK[item.mark] ?? MARK.pending;
+        const mark = document.createElement("span");
+        mark.className = `mark ${cls}`;
+        mark.textContent = glyph;
+        const name = document.createElement("span");
+        name.className = "name";
+        name.textContent = item.name;
+        step.append(mark, name);
+        if (item.detail) {
+            const detail = document.createElement("span");
+            detail.className = "detail";
+            detail.textContent = item.detail;
+            step.append(detail);
+        }
+        return step;
+    }));
+}
+
+function render(model) {
+    for (const section of document.querySelectorAll("main > section")) {
+        section.hidden = section.id !== `page-${model.page}`;
+    }
+
+    const left = $("left"), alt = $("alt"), go = $("go");
+    for (const button of [left, alt, go]) {
+        button.hidden = true;
+        button.disabled = false;
+        button.classList.remove("danger");
+    }
+
+    const setup = (button, spec) => {
+        if (!spec) return;
+        button.hidden = false;
+        button.textContent = spec.label;
+        button.disabled = !!spec.disabled;
+        button.dataset.action = spec.action;
+        if (spec.danger) button.classList.add("danger");
+    };
+    setup(left, model.left);
+    setup(alt, model.alt);
+    setup(go, model.go);
+
+    if (model.page === "ready") {
+        rows($("facts"), model.facts);
+        $("dir").textContent = model.dir;
+        $("autostart").checked = model.autostart;
+        $("ready-note").textContent = model.note;
+        $("ready-note").hidden = !model.note;
+    }
+
+    if (model.page === "work") {
+        $("work-title").textContent = model.title;
+        $("work-lede").textContent = model.lede;
+        steps(model.steps);
+        $("work-error").textContent = model.error ?? "";
+        $("work-error").hidden = !model.error;
+    }
+
+    if (model.page === "done") {
+        $("done-title").textContent = model.title;
+        $("done-lede").textContent = model.lede;
+        $("done-hint").hidden = !model.showHint;
+    }
+
+    if (model.page === "installed") {
+        $("installed-lede").textContent = model.lede;
+        rows($("installed-facts"), model.facts);
+        $("autostart2").checked = model.autostart;
+    }
+}
+
+for (const button of [$("left"), $("alt"), $("go")]) {
+    button.addEventListener("click", () => {
+        if (!button.disabled && button.dataset.action) send(button.dataset.action);
+    });
+}
+$("close").addEventListener("click", () => send("close"));
+$("change").addEventListener("click", () => send("change-folder"));
+$("autostart").addEventListener("change", e => send("autostart", e.target.checked));
+$("autostart2").addEventListener("change", e => send("autostart", e.target.checked));
+
+// A frameless window still has to behave like a window: the header drags it,
+// Escape closes it. The brand block drags too — it is dead space otherwise.
+for (const region of [document.querySelector("header"), document.querySelector(".brand")]) {
+    region.addEventListener("mousedown", event => {
+        if (event.button !== 0 || event.target.closest("button")) return;
+        send("drag");
+    });
+}
+
+document.addEventListener("keydown", event => {
+    if (event.key === "Escape") send("close");
+    if (event.key === "Enter" && !$("go").hidden && !$("go").disabled) {
+        // Enter on a focused control means that control, not the primary action.
+        if (document.activeElement === document.body) send($("go").dataset.action);
+    }
+});
+
+window.wfRender = render;
+window.wfLogo = data => { $("logo").src = `data:image/png;base64,${data}`; };
+send("ready");
+</script>
+</body>
+</html>

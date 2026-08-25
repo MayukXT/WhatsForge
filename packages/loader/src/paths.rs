@@ -1,0 +1,126 @@
+//! Every path and registry location WhatsForge touches, in one place.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::reg;
+
+/// The MSIX package family. Stable across WhatsApp updates.
+pub const PACKAGE_FAMILY: &str = "5319275A.WhatsAppDesktop_cv1g1gvanyjgm";
+/// What `IApplicationActivationManager` wants in order to start the app.
+pub const AUMID: &str = "5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App";
+/// The process that owns the WebView2 host. Never kill the webview children by
+/// image name — other apps have their own.
+pub const WA_PROCESS: &str = "WhatsApp.Root.exe";
+
+pub const OUR_KEY: &str = r"Software\WhatsForge";
+pub const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+pub const UNINSTALL_KEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Uninstall\WhatsForge";
+pub const RUN_VALUE: &str = "WhatsForge";
+
+/// One loader at a time, and a way to ask it to stop.
+pub const LOADER_MUTEX: &str = r"Local\WhatsForge.Loader";
+pub const LOADER_QUIT_EVENT: &str = r"Local\WhatsForge.Loader.Quit";
+
+fn env_dir(name: &str) -> PathBuf {
+    PathBuf::from(std::env::var_os(name).unwrap_or_default())
+}
+
+pub fn local_app_data() -> PathBuf {
+    env_dir("LOCALAPPDATA")
+}
+
+/// Where per-user apps go on Windows — same place VS Code and Discord land.
+pub fn default_install_dir() -> PathBuf {
+    local_app_data().join("Programs").join("WhatsForge")
+}
+
+/// Logs and anything else generated at runtime. Never mixed with the program.
+pub fn data_dir() -> PathBuf {
+    local_app_data().join("WhatsForge")
+}
+
+pub fn log_path() -> PathBuf {
+    data_dir().join("logs").join("loader.log")
+}
+
+/// WebView2's own scratch space for the installer window. Left to itself it
+/// creates `<exe>.WebView2` beside the executable, which means a stray folder in
+/// whatever directory the setup was downloaded to, and a window that refuses to
+/// open if that directory is read-only.
+pub fn webview_dir() -> PathBuf {
+    data_dir().join("webview")
+}
+
+pub fn start_menu_shortcut() -> PathBuf {
+    env_dir("APPDATA")
+        .join(r"Microsoft\Windows\Start Menu\Programs")
+        .join("WhatsForge.lnk")
+}
+
+pub fn wa_profile_dir() -> PathBuf {
+    local_app_data()
+        .join("Packages")
+        .join(PACKAGE_FAMILY)
+        .join("LocalCache")
+        .join("EBWebView")
+}
+
+/// WebView2 writes the port it was actually given here. Never assume 9222 —
+/// Windows Widgets squats on it.
+pub fn devtools_port_file() -> PathBuf {
+    wa_profile_dir().join("DevToolsActivePort")
+}
+
+pub fn exe_in(dir: &Path) -> PathBuf {
+    dir.join("whatsforge.exe")
+}
+
+pub fn core_js_in(dir: &Path) -> PathBuf {
+    dir.join("core").join("whatsforge.js")
+}
+
+pub fn core_id_in(dir: &Path) -> PathBuf {
+    dir.join("core").join("build-id.txt")
+}
+
+pub fn icon_in(dir: &Path) -> PathBuf {
+    dir.join("whatsforge.ico")
+}
+
+pub fn record_in(dir: &Path) -> PathBuf {
+    dir.join("install.json")
+}
+
+/// What one install left behind, as written at install time.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Record {
+    pub version: String,
+    pub installed_at: String,
+    pub dir: String,
+    pub core_build_id: String,
+    pub autostart: bool,
+}
+
+/// Where an existing install lives, according to the registry. A freshly
+/// downloaded setup binary has no other way to know.
+pub fn installed_dir() -> Option<PathBuf> {
+    let dir = reg::read_string(OUR_KEY, "InstallDir")?;
+    let dir = PathBuf::from(dir);
+    exe_in(&dir).exists().then_some(dir)
+}
+
+pub fn read_record(dir: &Path) -> Option<Record> {
+    let text = std::fs::read_to_string(record_in(dir)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// True when this executable is the installed copy rather than a download.
+pub fn running_from_install() -> bool {
+    match (std::env::current_exe(), installed_dir()) {
+        (Ok(exe), Some(dir)) => exe.starts_with(dir),
+        _ => false,
+    }
+}
