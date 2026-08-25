@@ -1,0 +1,97 @@
+/**
+ * The bridge to WhatsApp's own React.
+ *
+ * Core does not bundle React, Preact or a component library. Everything it
+ * renders is built from the instance already running in the page, because that
+ * is the only way theme, density, locale, RTL and focus behaviour come out right
+ * — and the only way they stay right after a WhatsApp release.
+ *
+ * There is no JSX here on purpose. A build-time JSX factory would hide the fact
+ * that `createElement` belongs to somebody else's React, and the surface is
+ * small enough that `h()` reads fine.
+ */
+import { log } from "../log";
+import { resolve } from "../modules/find";
+
+/** Only the parts of the host React namespace that core actually calls. */
+interface HostReact {
+    createElement: (type: unknown, props?: Record<string, unknown> | null, ...kids: unknown[]) => unknown;
+    Fragment: unknown;
+    version?: string;
+}
+
+/** Whatever the host's React counts as an element. Opaque to us. */
+export type Node = unknown;
+
+let cached: HostReact | undefined;
+let warned = false;
+
+/**
+ * Only a *successful* lookup is cached. Core boots at document_start, long
+ * before WhatsApp has defined its React, so the first call always fails and
+ * every later caller — the rail entry, once its anchor module shows up — has to
+ * be able to try again.
+ */
+export function react(): HostReact | undefined {
+    if (cached) return cached;
+
+    const found = resolve({ byName: "react" });
+    const candidate = found.exports as unknown as HostReact | undefined;
+    if (!candidate || typeof candidate.createElement !== "function") {
+        if (!warned) {
+            warned = true;
+            log.debug("ui", `host React not available yet — ${found.reason ?? "no createElement export"}`);
+        }
+        return undefined;
+    }
+
+    cached = candidate;
+    log.debug("ui", `using host React ${candidate.version ?? "(unknown version)"}`);
+    return cached;
+}
+
+/**
+ * `createElement`, or nothing at all.
+ *
+ * Returning null rather than throwing is the point: a surface that cannot be
+ * built is simply absent. Inventing markup instead is what made the predecessor
+ * project's UI look bolted on.
+ */
+export function h(type: unknown, props?: Record<string, unknown> | null, ...children: Node[]): Node {
+    const host = react();
+    if (!host || type == null) return null;
+    return host.createElement(type, props ?? null, ...children);
+}
+
+export function fragment(...children: Node[]): Node {
+    const host = react();
+    if (!host) return null;
+    return host.createElement(host.Fragment, null, ...children);
+}
+
+/**
+ * Resolves one of WhatsApp's components.
+ *
+ * WhatsApp's design-system modules export the component as the whole module
+ * (`require("WDSMenuBarItem.react")` *is* the function), while its own
+ * feature modules use a named export. Both shapes are handled, and anything
+ * that is neither a function nor a React object — memo, forwardRef — is
+ * refused rather than rendered blindly.
+ */
+export function component(moduleName: string, exportName?: string): unknown | undefined {
+    const found = resolve({ byName: moduleName });
+    if (!found.exports) {
+        log.debug("ui", `${moduleName} did not resolve — ${found.reason ?? "unknown reason"}`);
+        return undefined;
+    }
+
+    const candidate = exportName
+        ? (found.exports as Record<string, unknown>)[exportName]
+        : (found.exports as unknown);
+
+    if (typeof candidate === "function") return candidate;
+    if (candidate && typeof candidate === "object" && "$$typeof" in candidate) return candidate;
+
+    log.debug("ui", `${moduleName}${exportName ? `.${exportName}` : ""} is not a component`);
+    return undefined;
+}

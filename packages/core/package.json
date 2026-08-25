@@ -1,0 +1,12 @@
+{
+    "name": "@whatsforge/core",
+    "version": "0.0.0",
+    "private": true,
+    "type": "module",
+    "description": "The runtime that lives inside WhatsApp Web",
+    "scripts": {
+        "build": "node build.mjs",
+        "dev": "node build.mjs --watch",
+        "typecheck": "tsc --noEmit"
+    }
+}

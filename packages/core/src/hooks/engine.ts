@@ -1,0 +1,228 @@
+import { DEV, log } from "../log";
+
+/**
+ * Function wrapping, with enough bookkeeping that a plugin can be switched off
+ * again cleanly.
+ *
+ * Two rules shape this file:
+ *
+ * 1. A wrapper that throws must not take WhatsApp with it. Every wrapper call
+ *    sits inside a `try`, and on failure the call falls through to whatever was
+ *    being wrapped. On a send path that is the difference between "my plugin is
+ *    broken" and "my messages stopped sending and nobody said why".
+ * 2. Unhooking has to work in any order. Several plugins may wrap the same
+ *    function and the user may disable the middle one, so the property is
+ *    replaced exactly once by a dispatcher that reads a live list — rather than
+ *    each hook remembering "the previous value" and restoring it later, which
+ *    only unwinds correctly in reverse.
+ */
+
+/** Receives the next function in the chain, then the original arguments. */
+export type Wrapper = (original: (...args: unknown[]) => unknown, ...args: unknown[]) => unknown;
+
+export interface HookHandle {
+    readonly owner: string;
+    readonly label: string;
+    /** Idempotent. Removes only this hook, leaving any others on the same function. */
+    unhook(): void;
+}
+
+type AnyFn = (...args: unknown[]) => unknown;
+
+interface Hook {
+    readonly owner: string;
+    readonly label: string;
+    readonly wrapper: Wrapper;
+}
+
+interface Site {
+    readonly target: Record<string, unknown>;
+    readonly key: string;
+    readonly original: AnyFn;
+    /** The descriptor we displaced, so the property can be put back as it was. */
+    readonly descriptor: PropertyDescriptor | undefined;
+    hooks: Hook[];
+    /** The composed hooks, rebuilt only when the list changes. */
+    chain: AnyFn | undefined;
+}
+
+const sites = new WeakMap<object, Map<string, Site>>();
+const active = new Set<Site>();
+/**
+ * Runs one hook around `inner`.
+ *
+ * The `original` handed to the wrapper records whether it was reached. If the
+ * wrapper calls through and *then* throws, its side effects have already
+ * happened — calling `inner` a second time as a fallback would send a second
+ * message. So the recorded result is reused instead.
+ */
+function invoke(hook: Hook, inner: AnyFn, thisArg: unknown, args: unknown[]): unknown {
+    let reached = false;
+    let result: unknown;
+
+    const original = function (this: unknown, ...passed: unknown[]) {
+        reached = true;
+        // A plugin calling `original(...)` as a bare function has no receiver,
+        // so fall back to the one the call site used.
+        const receiver = this === undefined || this === globalThis ? thisArg : this;
+        result = inner.apply(receiver, passed);
+        return result;
+    };
+
+    try {
+        return (hook.wrapper as AnyFn).apply(thisArg, [original, ...args]);
+    } catch (err) {
+        log.error("hooks", `${hook.owner} wrapping ${hook.label}`, err);
+        if (DEV) throw err;
+        return reached ? result : inner.apply(thisArg, args);
+    }
+}
+
+function chainOf(site: Site): AnyFn {
+    if (site.chain) return site.chain;
+
+    // Innermost is the original; each hook wraps the composition before it, so
+    // the most recently added hook ends up outermost.
+    let inner: AnyFn = site.original;
+    for (const hook of site.hooks) {
+        const next = inner;
+        inner = function (this: unknown, ...args: unknown[]) {
+            return invoke(hook, next, this, args);
+        };
+    }
+
+    site.chain = inner;
+    return inner;
+}
+function refuse(key: string, why: string): undefined {
+    log.error("hooks", `cannot hook "${key}": ${why}`);
+    return undefined;
+}
+
+/** Finds or creates the single dispatcher for one property. */
+function siteFor(target: Record<string, unknown>, key: string): Site | undefined {
+    const table = sites.get(target);
+    const existing = table?.get(key);
+    if (existing) return existing;
+
+    const current = target[key];
+    if (typeof current !== "function") return refuse(key, `it is ${typeof current}, not a function`);
+    if (Object.isFrozen(target)) return refuse(key, "the module is frozen");
+
+    // Classes throw when called without `new`, and a dispatcher that forwards a
+    // plain call cannot help with that. Constructors are out of scope.
+    if (/^class[\s{]/.test(String(current))) return refuse(key, "it is a class, not a plain function");
+
+    const descriptor = Object.getOwnPropertyDescriptor(target, key);
+    if (descriptor && !descriptor.configurable && !descriptor.writable) {
+        return refuse(key, "the property is neither writable nor configurable");
+    }
+    if (descriptor?.get) {
+        // Reading it above already ran the getter, so laziness is spent either
+        // way; from here on the property is a plain value.
+        log.debug("hooks", `${key} was an accessor — replacing it with a value property`);
+    }
+
+    const original = current as AnyFn;
+    const site: Site = { target, key, original, descriptor, hooks: [], chain: undefined };
+
+    const dispatcher = function (this: unknown, ...args: unknown[]) {
+        return chainOf(site).apply(this, args);
+    };
+    // Keep the shape of what we replaced: WhatsApp reads `.length` off some
+    // callbacks, and a wrong `name` makes every stack trace below here lie.
+    Object.defineProperty(dispatcher, "name", { value: original.name, configurable: true });
+    Object.defineProperty(dispatcher, "length", { value: original.length, configurable: true });
+    // Several of these exports carry statics or a `prototype` alongside the call.
+    Object.assign(dispatcher, original);
+
+    Object.defineProperty(target, key, {
+        configurable: true,
+        enumerable: descriptor?.enumerable ?? true,
+        writable: true,
+        value: dispatcher
+    });
+
+    const owned = table ?? new Map<string, Site>();
+    owned.set(key, site);
+    sites.set(target, owned);
+    active.add(site);
+    return site;
+}
+/** Puts the property back the way we found it. Only called when no hooks remain. */
+function teardown(site: Site): void {
+    if (site.descriptor) Object.defineProperty(site.target, site.key, site.descriptor);
+    // No own descriptor means the function was inherited, so deleting ours
+    // re-exposes the prototype's rather than shadowing it with a copy.
+    else delete site.target[site.key];
+
+    sites.get(site.target)?.delete(site.key);
+    active.delete(site);
+}
+
+/**
+ * Wraps `target[key]`. The wrapper is called with the next function in the
+ * chain followed by the original arguments, and is free not to call it.
+ *
+ * `label` is what shows up in logs and in the debug panel — pass something a
+ * user can recognise, like `WAWebPresenceChatAction.markComposing`.
+ */
+export function wrap(
+    owner: string,
+    target: Record<string, unknown>,
+    key: string,
+    wrapper: Wrapper,
+    label = key
+): HookHandle {
+    const site = siteFor(target, key);
+    // Refusals are logged, not thrown: one unhookable function should not stop a
+    // plugin from installing the rest of its hooks.
+    if (!site) return { owner, label, unhook: () => undefined };
+
+    const hook: Hook = { owner, label, wrapper };
+    site.hooks.push(hook);
+    site.chain = undefined;
+    log.debug("hooks", `${owner} wrapped ${label}`);
+
+    let live = true;
+    return {
+        owner,
+        label,
+        unhook() {
+            if (!live) return;
+            live = false;
+            const i = site.hooks.indexOf(hook);
+            if (i >= 0) site.hooks.splice(i, 1);
+            site.chain = undefined;
+            if (site.hooks.length === 0) teardown(site);
+        }
+    };
+}
+
+/** Removes every hook belonging to one plugin. Returns how many came off. */
+export function unhookAll(owner: string): number {
+    let removed = 0;
+    for (const site of [...active]) {
+        const kept = site.hooks.filter(h => h.owner !== owner);
+        if (kept.length === site.hooks.length) continue;
+        removed += site.hooks.length - kept.length;
+        site.hooks = kept;
+        site.chain = undefined;
+        if (kept.length === 0) teardown(site);
+    }
+    return removed;
+}
+
+export function activeHooks(): Array<{ owner: string; label: string; key: string }> {
+    const out: Array<{ owner: string; label: string; key: string }> = [];
+    for (const site of active) {
+        for (const hook of site.hooks) out.push({ owner: hook.owner, label: hook.label, key: site.key });
+    }
+    return out;
+}
+
+export function hookCount(): number {
+    let n = 0;
+    for (const site of active) n += site.hooks.length;
+    return n;
+}
