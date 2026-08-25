@@ -1,0 +1,47 @@
+{
+    "$schema": "https://biomejs.dev/schemas/2.5.10/schema.json",
+    "vcs": { "enabled": false },
+    "files": {
+        "includes": [
+            "**",
+            "!**/dist",
+            "!**/node_modules",
+            "!**/target",
+            "!assets",
+            "!reference",
+            "!sandbox",
+            "!graphify-out"
+        ]
+    },
+    "formatter": {
+        "enabled": true,
+        "indentStyle": "space",
+        "indentWidth": 4,
+        "lineWidth": 110
+    },
+    "javascript": {
+        "formatter": {
+            "quoteStyle": "double",
+            "trailingCommas": "none",
+            "arrowParentheses": "asNeeded",
+            "semicolons": "always"
+        }
+    },
+    "linter": {
+        "enabled": true,
+        "rules": {
+            "preset": "recommended",
+            "suspicious": {
+                "noExplicitAny": "off",
+                "noEmptyBlockStatements": "error"
+            },
+            "complexity": {
+                "noForEach": "off"
+            },
+            "style": {
+                "useNamingConvention": "off",
+                "noNonNullAssertion": "off"
+            }
+        }
+    }
+}

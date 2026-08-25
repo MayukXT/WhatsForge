@@ -1,0 +1,34 @@
+{
+    "name": "whatsforge",
+    "version": "0.0.0",
+    "private": true,
+    "description": "A plugin platform for the official WhatsApp Desktop client on Windows",
+    "license": "MIT",
+    "packageManager": "pnpm@10.18.2",
+    "engines": {
+        "node": ">=22"
+    },
+    "scripts": {
+        "build": "pnpm -r --sequential build",
+        "build:installer": "node scripts/build-installer.mjs",
+        "dev": "pnpm --filter @whatsforge/core dev",
+        "attach": "node scripts/dev-attach.mjs",
+        "inspect": "node scripts/inspect.mjs",
+        "check": "biome check .",
+        "fix": "biome check --write .",
+        "typecheck": "pnpm -r typecheck",
+        "test": "vitest run"
+    },
+    "pnpm": {
+        "onlyBuiltDependencies": [
+            "esbuild"
+        ]
+    },
+    "devDependencies": {
+        "@biomejs/biome": "2.5.10",
+        "@types/node": "26.2.0",
+        "esbuild": "0.28.2",
+        "typescript": "7.0.2",
+        "vitest": "4.1.11"
+    }
+}

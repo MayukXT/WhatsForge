@@ -1,0 +1,43 @@
+# Node
+node_modules/
+dist/
+build/
+out/
+*.tsbuildinfo
+.pnpm-store/
+npm-debug.log*
+pnpm-debug.log*
+
+# Rust
+target/
+**/*.rs.bk
+
+# Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.pfx
+*.p12
+*.key
+
+# Local scratch and anything captured from a real account. Never commit chat
+# exports, phone numbers, JIDs or session data — use tests/fixtures/ instead.
+sandbox/
+capture/
+DevToolsActivePort
+
+# OS / editor
+Thumbs.db
+Desktop.ini
+.DS_Store
+.vscode/
+.idea/
+
+# Internal / Agent / Local Knowledge Base
+.agents/
+.claude/
+kb/
+graphify-out/
+reference/
+
