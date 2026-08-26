@@ -17,14 +17,30 @@ import { resolve } from "../modules/find";
 interface HostReact {
     createElement: (type: unknown, props?: Record<string, unknown> | null, ...kids: unknown[]) => unknown;
     Fragment: unknown;
+    useState?: <S>(initial: S) => [S, (next: S | ((prev: S) => S)) => void];
+    // Typed as returning void even though an effect may return its cleanup: a
+    // void-returning parameter signature accepts any return value, and spelling
+    // the union out is what the linter objects to.
+    useEffect?: (effect: () => void, deps?: unknown[]) => void;
     version?: string;
+}
+
+interface HostReactDOM {
+    createRoot?: (container: Element | DocumentFragment) => {
+        render: (element: unknown) => void;
+        unmount: () => void;
+    };
+    render?: (element: unknown, container: Element) => void;
+    unmountComponentAtNode?: (container: Element) => boolean;
 }
 
 /** Whatever the host's React counts as an element. Opaque to us. */
 export type Node = unknown;
 
 let cached: HostReact | undefined;
+let cachedDom: HostReactDOM | undefined;
 let warned = false;
+let warnedDom = false;
 
 /**
  * Only a *successful* lookup is cached. Core boots at document_start, long
@@ -48,6 +64,40 @@ export function react(): HostReact | undefined {
     cached = candidate;
     log.debug("ui", `using host React ${candidate.version ?? "(unknown version)"}`);
     return cached;
+}
+
+/**
+ * The host's ReactDOM.
+ *
+ * WhatsApp registers it as `ReactDOM` — measured on 2.2631.102.0, and getting the
+ * name wrong is not a quiet failure: `reactDom()` returned undefined, the panel
+ * never rendered, and the mount element sat there as an invisible full-viewport
+ * layer eating every click. The alternatives are tried in case a future build
+ * renames it, cheapest first.
+ */
+const REACT_DOM_NAMES = ["ReactDOM", "react-dom", "ReactDOMComet", "react-dom/client"] as const;
+
+export function reactDom(): HostReactDOM | undefined {
+    if (cachedDom) return cachedDom;
+
+    for (const name of REACT_DOM_NAMES) {
+        const found = resolve({ byName: name });
+        const candidate = found.exports as unknown as HostReactDOM | undefined;
+        if (
+            candidate &&
+            (typeof candidate.createRoot === "function" || typeof candidate.render === "function")
+        ) {
+            cachedDom = candidate;
+            log.debug("ui", `using host ReactDOM from "${name}"`);
+            return cachedDom;
+        }
+    }
+
+    if (!warnedDom) {
+        warnedDom = true;
+        log.warn("ui", `no host ReactDOM — tried ${REACT_DOM_NAMES.join(", ")}; the panel stays absent`);
+    }
+    return undefined;
 }
 
 /**

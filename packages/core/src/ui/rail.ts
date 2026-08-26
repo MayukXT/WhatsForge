@@ -1,44 +1,25 @@
 /**
- * WhatsForge's entry in WhatsApp's left rail.
+ * WhatsForge's entry in WhatsApp's left rail, and the panel it opens.
  *
- * How it gets there, and why this way:
- *
- * WhatsApp builds the rail from one module per item — `WAWebChatsNavBarItem`,
- * `WAWebMeTabNavBarItem`, `WAWebFeedbackNavBarItem` and friends — each exporting
- * a component, grouped into `navbar-primary-section` and `navbar-footer-section`.
- * Core wraps one of those exports and renders its own item as a sibling. No DOM
- * selectors, no cloned class names, no markup of our own: the item *is*
- * WhatsApp's `WDSMenuBarItem`, so hover, focus ring, tooltip, active pill,
- * keyboard order, RTL and both themes come for free.
- *
- * The timing is the interesting part. These modules cannot be `require`d when
- * they are defined — Haste refuses to execute a module whose dependencies are
- * not defined yet, and it throws `ModuleError: unresolved dependencies` if you
- * try. So instead of requiring anything early, core substitutes the factory
- * (see registry.addTransform) and wraps the export the moment WhatsApp itself
- * executes the module. That happens inside the nav bar's render, one statement
- * before it reads the property — so the very first paint already includes us,
- * with no re-render needed.
- *
- * `FeedbackNavBarItem` is the first anchor because the nav bar renders it
- * unconditionally at the top of the footer group, which is where design.md puts
- * us: after WhatsApp's own entries, above the profile group. It returns `null`
- * on this build; that changes nothing, React still calls it and our sibling
- * still appears.
- *
- * If no anchor is ever executed, nothing renders. That is deliberate — design.md
- * principle 3. Injecting freeform markup as a fallback is what made the
- * predecessor project's UI look bolted on.
+ * The entry is WhatsApp's own `WDSMenuBarItem`, given the prop shape WhatsApp
+ * gives it, inserted as a sibling of the rail's other items. The panel is a
+ * second React root mounted inside `.two` — WhatsApp's main region — so the
+ * title bar, the drag region and the rail itself keep working while it is open.
  */
 import { guarded } from "../guard";
 import { type HookHandle, wrap } from "../hooks/engine";
-import { BUILD_ID, log } from "../log";
+import { log } from "../log";
+import { onActiveChatChange, readActiveChat } from "../modules/chats";
 import { resolve } from "../modules/find";
-import { addTransform, type Factory, type ModuleRecord } from "../modules/registry";
-import { component, h, react } from "./host";
+import { addTransform, type Factory, type ModuleRecord, onDefine } from "../modules/registry";
+import { settingsStore } from "../state/settings";
+import { component, h, type Node, react, reactDom } from "./host";
 import { ForgeMark } from "./icons";
+import { injectPanelStyles } from "./panel/styles";
+import { returnToChats, WhatsForgePanel } from "./panel/WhatsForgePanel";
 
 const OWNER = "core";
+const MOUNT_ID = "whatsforge-panel-mount";
 
 interface Anchor {
     readonly module: string;
@@ -52,44 +33,508 @@ const ANCHORS: readonly Anchor[] = [
     { module: "WAWebProfileNavBarItem.react", export: "ProfileNavBarItem" }
 ];
 
-/**
- * Haste hands a factory `(global, require, importDefault, importNamespace,
- * requireLazy, module, exports, fbt)`. Measured against build 2.2631.102.0 by
- * finding the export assignment in factory source — `l.FeedbackNavBarItem = c`,
- * where `l` is the seventh parameter.
- */
 const EXPORTS_ARG = 6;
+const CHAT_COLLECTION_MODULE = "WAWebChatCollection";
+
+/** Fallback rail width, used only if `.two > header` cannot be measured. */
+const RAIL_WIDTH_FALLBACK = 64;
 
 let hook: HookHandle | undefined;
 let removeTransform: (() => void) | undefined;
 let menuBarItem: unknown;
+let panelRoot: { render: (el: unknown) => void; unmount: () => void } | undefined;
+let disposeListeners: (() => void) | undefined;
+let panelObserver: MutationObserver | undefined;
+let cancelPanelRepair: (() => void) | undefined;
+let panelRailWidth: number | undefined;
+let panelRegion: HTMLElement | undefined;
+let removeActiveChatListener: (() => void) | undefined;
+let removeChatDefineListener: (() => void) | undefined;
+let chatAttachTimer: number | undefined;
+let cancelActiveChatCheck: (() => void) | undefined;
+let conversationObserver: MutationObserver | undefined;
+let cancelConversationCheck: (() => void) | undefined;
+let conversationBaseline: string | null | undefined;
+let conversationBaselineReady = false;
+let activeChatBaseline: unknown;
+let activeChatBaselineReady = false;
 
-/** Placeholder until the settings panel exists. Says so rather than pretending. */
-const open = guarded("ui.rail.click", () => {
-    log.info("ui", `WhatsForge ${BUILD_ID} — settings panel not built yet`);
+/** WhatsApp's main region: everything except the title bar. */
+function mainRegion(): HTMLElement | null {
+    return document.querySelector<HTMLElement>(".two");
+}
+
+function railWidth(region: HTMLElement): number {
+    const rail = region.querySelector<HTMLElement>(":scope > header");
+    const width = rail?.getBoundingClientRect().width;
+    return Math.round(width && width > 0 ? width : RAIL_WIDTH_FALLBACK);
+}
+
+function dropMount(): void {
+    if (panelRoot) {
+        try {
+            panelRoot.unmount();
+        } catch {
+            // Already unmounted, or the container went away with a WhatsApp
+            // re-render. Either way there is nothing left to tear down.
+        }
+        panelRoot = undefined;
+    }
+    document.getElementById(MOUNT_ID)?.remove();
+    panelRailWidth = undefined;
+    panelRegion = undefined;
+}
+
+/** True when an open panel still belongs to the current WhatsApp main region. */
+function panelMountIsAttached(): boolean {
+    if (!settingsStore.isOpen()) return true;
+    const region = mainRegion();
+    const mount = document.getElementById(MOUNT_ID);
+    return !!region && mount?.parentElement === region;
+}
+
+/**
+ * Repairs a mount removed by WhatsApp's own React tree on the next paint.  The
+ * observer never runs while the panel is closed, and unrelated host mutations
+ * are ignored once the mount is known to be attached.
+ */
+function schedulePanelRepair(): void {
+    if (!settingsStore.isOpen() || cancelPanelRepair) return;
+
+    const repair = () => {
+        cancelPanelRepair = undefined;
+        if (!settingsStore.isOpen() || panelMountIsAttached()) return;
+        syncPanelMount();
+    };
+
+    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+        const frame = window.requestAnimationFrame(repair);
+        cancelPanelRepair = () => window.cancelAnimationFrame(frame);
+        return;
+    }
+
+    if (typeof window === "undefined") return;
+    const timer = window.setTimeout(repair, 0);
+    cancelPanelRepair = () => window.clearTimeout(timer);
+}
+
+function stopPanelReconciler(): void {
+    cancelPanelRepair?.();
+    cancelPanelRepair = undefined;
+    panelObserver?.disconnect();
+    panelObserver = undefined;
+}
+
+/** A stable identity for the visible conversation, used only as a fallback. */
+function conversationIdentity(): string | null {
+    const header = document.querySelector<HTMLElement>("#main [data-testid='conversation-info-header']");
+    if (!header) return null;
+
+    // Current WhatsApp builds put the chat's internal tab identity here. It is
+    // intentionally kept in memory only; it is never logged or shown to users.
+    const tab = header.getAttribute("data-tab");
+    if (tab) return `tab:${tab}`;
+
+    // Older builds may omit data-tab. The title is less precise, but still safer
+    // than observing every message mutation and closing on ordinary new messages.
+    const title = (header.textContent ?? "").replace(/\s+/g, " ").trim();
+    return title ? `title:${title}` : "conversation-header";
+}
+
+function stopConversationObserver(): void {
+    cancelConversationCheck?.();
+    cancelConversationCheck = undefined;
+    conversationObserver?.disconnect();
+    conversationObserver = undefined;
+    conversationBaseline = undefined;
+    conversationBaselineReady = false;
+}
+
+function stopActiveChatCheck(): void {
+    cancelActiveChatCheck?.();
+    cancelActiveChatCheck = undefined;
+}
+
+function scheduleConversationCheck(): void {
+    if (!settingsStore.isOpen() || !conversationBaselineReady || cancelConversationCheck) return;
+
+    const check = () => {
+        cancelConversationCheck = undefined;
+        if (!settingsStore.isOpen() || !conversationBaselineReady) return;
+
+        const next = conversationIdentity();
+        if (next === conversationBaseline) return;
+
+        conversationBaseline = next;
+        closePanel();
+    };
+
+    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+        const frame = window.requestAnimationFrame(check);
+        cancelConversationCheck = () => window.cancelAnimationFrame(frame);
+        return;
+    }
+
+    if (typeof window === "undefined") return;
+    const timer = window.setTimeout(check, 0);
+    cancelConversationCheck = () => window.clearTimeout(timer);
+}
+
+function mutationIsInsidePanel(record: MutationRecord): boolean {
+    const target = record.target instanceof Element ? record.target : record.target.parentElement;
+    if (target?.closest(`#${MOUNT_ID}`)) return true;
+
+    return Array.from(record.addedNodes).some(node => {
+        const element = node instanceof Element ? node : node.parentElement;
+        return !!element?.closest(`#${MOUNT_ID}`);
+    });
+}
+
+/**
+ * DOM fallback for a future build that renames or removes ChatCollection's
+ * event interface. It observes the conversation region only, never the panel
+ * mount, and compares a header identity rather than message content.
+ */
+function startConversationObserver(): void {
+    if (
+        conversationObserver ||
+        typeof document === "undefined" ||
+        typeof MutationObserver === "undefined" ||
+        !settingsStore.isOpen()
+    )
+        return;
+
+    const target =
+        document.querySelector<HTMLElement>("#main") ?? document.querySelector<HTMLElement>(".two");
+    if (!target) return;
+
+    try {
+        conversationObserver = new MutationObserver(records => {
+            if (!settingsStore.isOpen() || records.every(mutationIsInsidePanel)) return;
+            scheduleConversationCheck();
+        });
+        conversationObserver.observe(target, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            attributeFilter: ["data-tab"]
+        });
+    } catch (err) {
+        conversationObserver = undefined;
+        log.warn("ui", "conversation navigation fallback could not observe WhatsApp's DOM", err);
+    }
+}
+
+function captureNavigationBaseline(): void {
+    const active = readActiveChat();
+    activeChatBaselineReady = active.available;
+    activeChatBaseline = active.value;
+
+    conversationBaseline = conversationIdentity();
+    conversationBaselineReady = true;
+}
+
+function scheduleActiveChatCheck(): void {
+    if (!settingsStore.isOpen() || !activeChatBaselineReady || cancelActiveChatCheck) return;
+
+    const check = () => {
+        cancelActiveChatCheck = undefined;
+        if (!settingsStore.isOpen() || !activeChatBaselineReady) return;
+
+        const active = readActiveChat();
+        // A temporary host read failure is not navigation. The DOM fallback, or
+        // a later model event, gets another chance without closing the panel.
+        if (!active.available) return;
+
+        const changed = active.value !== activeChatBaseline;
+        activeChatBaseline = active.value;
+        if (changed) closePanel();
+    };
+
+    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+        const frame = window.requestAnimationFrame(check);
+        cancelActiveChatCheck = () => window.cancelAnimationFrame(frame);
+        return;
+    }
+
+    if (typeof window === "undefined") return;
+    const timer = window.setTimeout(check, 0);
+    cancelActiveChatCheck = () => window.clearTimeout(timer);
+}
+
+function handleActiveChatChange(active: unknown): void {
+    if (!settingsStore.isOpen()) {
+        activeChatBaseline = active;
+        activeChatBaselineReady = true;
+        return;
+    }
+
+    if (!activeChatBaselineReady) {
+        activeChatBaseline = active;
+        activeChatBaselineReady = true;
+        return;
+    }
+
+    // WhatsApp normally emits one event for the old chat and one for the new
+    // chat. Check after the current turn so that a transient no-active-chat
+    // state cannot close the panel by itself.
+    scheduleActiveChatCheck();
+}
+
+const safeActiveChatChange = guarded("ui.chat-navigation", handleActiveChatChange);
+
+function attachChatNavigation(): void {
+    if (removeActiveChatListener) return;
+
+    const unsubscribe = onActiveChatChange(safeActiveChatChange);
+    if (!unsubscribe) return;
+    removeActiveChatListener = unsubscribe;
+
+    // The collection may become available after the rail anchor. Capture the
+    // current value only after the subscription is attached, so a subsequent
+    // change cannot be mistaken for a stale baseline.
+    const active = readActiveChat();
+    activeChatBaselineReady = active.available;
+    activeChatBaseline = active.value;
+}
+
+function scheduleChatNavigationAttach(): void {
+    if (removeActiveChatListener || chatAttachTimer !== undefined || typeof window === "undefined") return;
+    chatAttachTimer = window.setTimeout(() => {
+        chatAttachTimer = undefined;
+        attachChatNavigation();
+    }, 0);
+}
+
+function startPanelReconciler(): void {
+    if (panelObserver || typeof document === "undefined" || typeof MutationObserver === "undefined") return;
+
+    const target = document.body ?? document.documentElement;
+    if (!target) return;
+
+    try {
+        panelObserver = new MutationObserver(() => {
+            if (!panelMountIsAttached()) schedulePanelRepair();
+        });
+        panelObserver.observe(target, { childList: true, subtree: true });
+    } catch (err) {
+        panelObserver = undefined;
+        log.warn("ui", "panel mount reconciler could not observe WhatsApp's DOM", err);
+    }
+}
+
+/**
+ * Brings the panel's DOM in line with the store.
+ *
+ * The important half is the refusal: if there is no host ReactDOM, or no `.two`
+ * to mount into, the element is *not* created. It used to be created first and
+ * rendered into afterwards, so a failed ReactDOM lookup left an empty
+ * full-region layer at `z-index: 9999` — invisible, and swallowing every click
+ * in the app. Nothing beats something-that-is-not-the-panel.
+ */
+export function syncPanelMount(): void {
+    if (typeof document === "undefined") return;
+
+    if (!settingsStore.isOpen()) {
+        dropMount();
+        return;
+    }
+
+    const rd = reactDom();
+    const region = mainRegion();
+    if (!rd?.createRoot && !rd?.render) {
+        log.warn("ui", "no host ReactDOM — the panel cannot open");
+        dropMount();
+        settingsStore.closePanel();
+        return;
+    }
+    if (!region) {
+        log.warn("ui", "WhatsApp's main region (.two) is not in the page — the panel cannot open");
+        dropMount();
+        settingsStore.closePanel();
+        return;
+    }
+
+    // Category changes re-render the panel, but they are not layout changes in
+    // WhatsApp's native rail.  Keep one measurement for the open session so a
+    // transient host layout read cannot make the panel's left edge move.
+    if (panelRegion !== region) {
+        panelRegion = region;
+        panelRailWidth = undefined;
+    }
+
+    let mount = document.getElementById(MOUNT_ID);
+    // React owns `.two`'s children, so our node can be dropped on one of its
+    // re-renders. Re-attaching beats a MutationObserver: this runs on every
+    // store change anyway, and a detached root renders into nothing.
+    if (!mount || mount.parentElement !== region) {
+        dropMount();
+        mount = document.createElement("div");
+        mount.id = MOUNT_ID;
+        // Before it goes in the tree — the element's own geometry is in there, and
+        // an unstyled mount is a stray block at the bottom of the region.
+        injectPanelStyles();
+        region.append(mount);
+    }
+
+    // Geometry lives in the stylesheet; only the rail's measured width comes from
+    // here, because it is the one part CSS cannot work out for itself.
+    panelRailWidth ??= railWidth(region);
+    mount.style.setProperty("--wf-rail-width", `${panelRailWidth}px`);
+
+    const element = h(WhatsForgePanel, {
+        onClose: () => {
+            settingsStore.closePanel();
+            syncPanelMount();
+        },
+        onUpdate: () => syncPanelMount()
+    });
+
+    if (rd.createRoot) {
+        panelRoot ??= rd.createRoot(mount);
+        panelRoot.render(element);
+    } else {
+        rd.render?.(element, mount);
+    }
+}
+
+/**
+ * Toggling, once per click.
+ *
+ * Two paths can reach this — the item's own `onClick` and the capture listener
+ * below — and both are kept because only the listener is confirmed to fire on
+ * every build. The WeakSet is what stops a click that both of them see from
+ * toggling twice and looking like nothing happened.
+ */
+const handledClicks = new WeakSet<Event>();
+
+const railActivated = guarded("ui.rail.click", (event?: Event) => {
+    if (event) {
+        if (handledClicks.has(event)) return;
+        handledClicks.add(event);
+    }
+    settingsStore.togglePanel();
+    syncPanelMount();
 });
 
-function WhatsForgeRailItem() {
-    // A throw here lands in React's own error boundary, which replaces the whole
-    // app with "Unexpected error occurred" — so this is caught locally rather
-    // than left to `guarded`, which re-throws in development builds. An absent
-    // button is a bad day; a blank WhatsApp is someone's whole evening.
+function closePanel(): void {
+    settingsStore.closePanel();
+    syncPanelMount();
+}
+
+function installGlobalListeners(): void {
+    if (disposeListeners || typeof window === "undefined") return;
+
+    removeChatDefineListener = onDefine(record => {
+        if (record.name === CHAT_COLLECTION_MODULE) scheduleChatNavigationAttach();
+    });
+    attachChatNavigation();
+    if (settingsStore.isOpen()) {
+        captureNavigationBaseline();
+        startConversationObserver();
+    }
+
+    const onKeyDown = (event: KeyboardEvent) => {
+        if (event.key !== "Escape" || !settingsStore.isOpen()) return;
+        event.preventDefault();
+        event.stopPropagation();
+        closePanel();
+        if (settingsStore.getGeneral().collapseOnNav) returnToChats();
+    };
+
+    const onResize = () => {
+        if (!settingsStore.isOpen()) return;
+        panelRailWidth = undefined;
+        syncPanelMount();
+    };
+
+    // Capture, because WhatsApp's own rail items handle their click and we want
+    // to know about it either way. Nothing here cancels an event: cancelling a
+    // click on WhatsApp's own button is how you break its navigation.
+    const onClick = (event: MouseEvent) => {
+        const target = event.target as HTMLElement | null;
+        if (!target?.closest) return;
+
+        const mine = target.closest('[aria-label="WhatsForge"], .wf-rail-icon');
+        if (mine) {
+            railActivated(event);
+            return;
+        }
+
+        // Any other rail item means the user has navigated away, so get out of
+        // the way — which is what WhatsApp's own panels do.
+        if (settingsStore.isOpen() && target.closest('[data-navbar-item="true"]')) closePanel();
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", onResize);
+    document.addEventListener("click", onClick, true);
+    let panelWasOpen = settingsStore.isOpen();
+    const unsubscribe = settingsStore.subscribe(() => {
+        const panelIsOpen = settingsStore.isOpen();
+        if (panelIsOpen && !panelWasOpen) {
+            attachChatNavigation();
+            captureNavigationBaseline();
+            startConversationObserver();
+        }
+        syncPanelMount();
+        if (panelIsOpen) startPanelReconciler();
+        else {
+            stopPanelReconciler();
+            stopActiveChatCheck();
+            stopConversationObserver();
+            activeChatBaselineReady = false;
+        }
+        panelWasOpen = panelIsOpen;
+    });
+
+    disposeListeners = () => {
+        window.removeEventListener("keydown", onKeyDown);
+        window.removeEventListener("resize", onResize);
+        document.removeEventListener("click", onClick, true);
+        unsubscribe();
+        stopPanelReconciler();
+        stopActiveChatCheck();
+        stopConversationObserver();
+        removeActiveChatListener?.();
+        removeActiveChatListener = undefined;
+        removeChatDefineListener?.();
+        removeChatDefineListener = undefined;
+        if (chatAttachTimer !== undefined) {
+            window.clearTimeout(chatAttachTimer);
+            chatAttachTimer = undefined;
+        }
+    };
+}
+
+/**
+ * The rail entry.
+ *
+ * It subscribes to the store rather than only reading it: the item lives inside
+ * WhatsApp's tree, so without this it re-renders when WhatsApp happens to
+ * re-render and the icon stays outline with `aria-pressed="false"` after the
+ * panel is already open.
+ */
+function WhatsForgeRailItem(): Node {
     try {
-        // Resolved on first render rather than at wrap time: when the anchor
-        // module executes, WDSMenuBarItem is defined but not necessarily
-        // required yet.
+        const host = react();
         menuBarItem ??= component("WDSMenuBarItem.react");
+        if (!host || !menuBarItem) return null;
+
+        let isOpen = settingsStore.isOpen();
+        if (host.useState && host.useEffect) {
+            const [open, setOpen] = host.useState(isOpen);
+            isOpen = open;
+            host.useEffect(() => settingsStore.subscribe(() => setOpen(settingsStore.isOpen())), []);
+        }
 
         return h(menuBarItem, {
-            icon: ForgeMark,
+            icon: () => ForgeMark({ active: isOpen }),
             title: "WhatsForge",
             testid: "whatsforge-navbar-item",
-            isActive: false,
-            onClick: open,
-            // The values WhatsApp's own footer items pass, so the tooltip behaves
-            // identically to the ones above and below us.
+            isActive: isOpen,
+            onClick: (event?: { nativeEvent?: Event }) => railActivated(event?.nativeEvent ?? undefined),
             delayTooltipMs: 0,
-            tabOrder: -1,
             tooltipPosition: "end"
         });
     } catch (err) {
@@ -115,12 +560,6 @@ function claim(anchor: Anchor, exports: Record<string, unknown> | undefined): bo
         exports,
         anchor.export,
         (original, props) => {
-            // The anchor is *called*, not rendered as `h(original, …)`. The engine
-            // hands out a fresh `original` closure per call, so using it as an
-            // element type would give React a new component type on every render
-            // and remount WhatsApp's own item each time. Calling it means its
-            // hooks run in this fiber — stable, because the engine installs one
-            // dispatcher — while ours stay isolated in the child component.
             const theirs = (original as (p: unknown) => unknown)(props);
             return h(host.Fragment, null, h(WhatsForgeRailItem, { key: "whatsforge" }), theirs);
         },
@@ -128,6 +567,10 @@ function claim(anchor: Anchor, exports: Record<string, unknown> | undefined): bo
     );
 
     log.info("ui", `rail entry mounted at ${label}`);
+    // The rail icon's open-state colour lives in the panel stylesheet, so it has
+    // to be on the page before the panel has ever been opened.
+    injectPanelStyles();
+    installGlobalListeners();
     removeTransform?.();
     removeTransform = undefined;
     return true;
@@ -141,18 +584,13 @@ function transform(record: ModuleRecord, factory: Factory): Factory {
     const anchor = ANCHORS.find(candidate => candidate.module === record.name);
     if (!anchor) return factory;
 
-    // The registry gives this back the original's arity before handing it to
-    // Haste, which cares about `factory.length` — see registry.matchArity.
     return function (this: unknown, ...args: unknown[]) {
         const result = factory.apply(this, args);
-        // After, never before: the export does not exist until the factory has
-        // run, and running late by one statement is exactly early enough.
         if (!hook) onExecute(anchor, args);
         return result;
     };
 }
 
-/** Covers late injection, where the anchors have already been executed. */
 const attachNow = guarded("ui.rail", () => {
     for (const anchor of ANCHORS) {
         const found = resolve({ byName: anchor.module });
@@ -171,6 +609,10 @@ export function unmount(): void {
     hook = undefined;
     removeTransform?.();
     removeTransform = undefined;
+    disposeListeners?.();
+    disposeListeners = undefined;
+    if (settingsStore.isOpen()) settingsStore.closePanel();
+    dropMount();
 }
 
 export function mounted(): boolean {
