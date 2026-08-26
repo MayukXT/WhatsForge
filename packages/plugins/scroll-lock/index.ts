@@ -1,0 +1,117 @@
+import { definePlugin } from "@whatsforge/core";
+import { isMessageBubble } from "../shared/safety";
+
+/**
+ * Stops the message list moving under you while you are reading older messages.
+ *
+ * The trick is what you anchor to. Anchoring to the distance from the bottom is
+ * right when older messages load in above, and wrong when a new one arrives below —
+ * it would drag you down to keep that distance. So this remembers an actual message
+ * row and how far down the viewport it sat, and puts it back there afterwards. Both
+ * cases then behave the same, because the thing being held still is the thing you
+ * were looking at.
+ *
+ * Nothing is frozen while you are at the bottom of the conversation, so WhatsApp's
+ * normal follow-the-latest-message behaviour is untouched.
+ */
+export default definePlugin({
+    id: "scroll-lock",
+    name: "Hold my place",
+    description: "Stop the conversation jumping when new or older messages load in.",
+    authors: ["WhatsForge"],
+    version: "1.0.0",
+    category: "productivity",
+    tags: ["scrolling", "reading"],
+    searchTerms: ["scroll", "jump", "freeze", "backscroll", "history", "anchor"],
+    permissions: ["ui"],
+
+    settings: {
+        threshold: {
+            type: "slider",
+            label: "Counts as reading when I am this far up",
+            hint: "Below this, you are treated as being at the bottom and nothing is held.",
+            default: 80,
+            min: 20,
+            max: 400,
+            step: 20,
+            unit: "px"
+        }
+    },
+
+    start(ctx) {
+        let scroller: HTMLElement | undefined;
+        let anchor: { row: HTMLElement; offset: number } | undefined;
+
+        /**
+         * WhatsApp's class names are hashed per build, so the scroller is found by
+         * what it does rather than what it is called: inside `#main`, the one element
+         * that both overflows and is allowed to scroll.
+         */
+        const findScroller = (): HTMLElement | undefined => {
+            if (scroller?.isConnected) return scroller;
+            const main = document.querySelector("#main");
+            if (!main) return undefined;
+            for (const el of main.querySelectorAll<HTMLElement>("div")) {
+                if (el.scrollHeight <= el.clientHeight + 40) continue;
+                if (!/auto|scroll/.test(getComputedStyle(el).overflowY)) continue;
+                scroller = el;
+                return el;
+            }
+            return undefined;
+        };
+
+        const remember = () => {
+            const sc = findScroller();
+            if (!sc) return;
+
+            const fromBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
+            if (fromBottom <= Number(ctx.settings.threshold)) {
+                anchor = undefined;
+                return;
+            }
+
+            // The first row whose bottom edge is still on screen — that is the one
+            // the eye is on, and the one worth keeping still.
+            for (const row of sc.querySelectorAll<HTMLElement>("div[data-id]")) {
+                if (!isMessageBubble(row)) continue;
+                if (row.offsetTop + row.offsetHeight > sc.scrollTop) {
+                    anchor = { row, offset: sc.scrollTop - row.offsetTop };
+                    return;
+                }
+            }
+            anchor = undefined;
+        };
+
+        const restore = () => {
+            const sc = findScroller();
+            if (!sc || !anchor) return;
+            if (!anchor.row.isConnected) {
+                anchor = undefined;
+                return;
+            }
+            const want = anchor.row.offsetTop + anchor.offset;
+            // The 1px slack keeps this from fighting sub-pixel layout and from
+            // re-entering through the scroll event our own write produces.
+            if (Math.abs(sc.scrollTop - want) > 1) sc.scrollTop = want;
+        };
+
+        // Scroll events do not bubble, so the only way to hear about the message
+        // list's is to listen in the capture phase from the top.
+        ctx.listen(document, "scroll", remember, { capture: true, passive: true });
+
+        // Observed from the body rather than the scroller: switching chat replaces
+        // the whole pane, and an observer bound to the old one would go quiet.
+        let frame = 0;
+        ctx.observe(document.body, { childList: true, subtree: true }, () => {
+            if (frame) return;
+            frame = requestAnimationFrame(() => {
+                frame = 0;
+                restore();
+            });
+        });
+        ctx.dispose(() => {
+            if (frame) cancelAnimationFrame(frame);
+            frame = 0;
+        });
+    }
+});

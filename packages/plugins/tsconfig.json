@@ -1,0 +1,13 @@
+{
+    "extends": "../../tsconfig.base.json",
+    "compilerOptions": {
+        "types": [],
+        "paths": {
+            "@whatsforge/core": ["../core/src/api.ts"]
+        }
+    },
+    // Plugins reach core through @whatsforge/core, which drags in log.ts, which
+    // reads the build-time defines — so core's ambient declarations have to be in
+    // this program too, or every plugin fails to compile on __WF_DEV__.
+    "include": ["*/index.ts", "../core/src/globals.d.ts"]
+}
