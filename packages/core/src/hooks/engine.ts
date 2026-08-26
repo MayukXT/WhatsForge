@@ -48,6 +48,30 @@ interface Site {
 
 const sites = new WeakMap<object, Map<string, Site>>();
 const active = new Set<Site>();
+
+const TIMING_LIMIT = 512;
+const dispatchSamples = new Array<number>(TIMING_LIMIT);
+let dispatchSampleCount = 0;
+let dispatchSampleCursor = 0;
+let lastDispatchSample = 0;
+
+function clock(): number {
+    return typeof performance !== "undefined" && typeof performance.now === "function"
+        ? performance.now()
+        : Date.now();
+}
+
+function recordDispatchSample(milliseconds: number): void {
+    if (!Number.isFinite(milliseconds)) return;
+    const sample = Math.max(0, milliseconds);
+    dispatchSamples[dispatchSampleCursor] = sample;
+    lastDispatchSample = sample;
+    if (dispatchSampleCount < TIMING_LIMIT) {
+        dispatchSampleCount += 1;
+    }
+    dispatchSampleCursor = (dispatchSampleCursor + 1) % TIMING_LIMIT;
+}
+
 /**
  * Runs one hook around `inner`.
  *
@@ -59,6 +83,7 @@ const active = new Set<Site>();
 function invoke(hook: Hook, inner: AnyFn, thisArg: unknown, args: unknown[]): unknown {
     let reached = false;
     let result: unknown;
+    const started = clock();
 
     const original = function (this: unknown, ...passed: unknown[]) {
         reached = true;
@@ -75,6 +100,12 @@ function invoke(hook: Hook, inner: AnyFn, thisArg: unknown, args: unknown[]): un
         log.error("hooks", `${hook.owner} wrapping ${hook.label}`, err);
         if (DEV) throw err;
         return reached ? result : inner.apply(thisArg, args);
+    } finally {
+        // This is deliberately named dispatch latency rather than WhatsApp
+        // slowdown: the sample includes the host function when a plugin calls
+        // through. It is a useful health signal, not a claim about total app
+        // performance.
+        recordDispatchSample(clock() - started);
     }
 }
 
@@ -225,4 +256,30 @@ export function hookCount(): number {
     let n = 0;
     for (const site of active) n += site.hooks.length;
     return n;
+}
+
+export interface HookPerformanceSnapshot {
+    readonly samples: number;
+    readonly lastMs: number;
+    readonly p50Ms: number;
+    readonly p95Ms: number;
+    readonly maxMs: number;
+}
+
+function percentile(sorted: readonly number[], fraction: number): number {
+    if (sorted.length === 0) return 0;
+    const index = Math.min(sorted.length - 1, Math.ceil((sorted.length - 1) * fraction));
+    return sorted[index] ?? 0;
+}
+
+/** A small, bounded snapshot for Diagnostics; no raw call data is retained. */
+export function performanceSnapshot(): HookPerformanceSnapshot {
+    const sorted = dispatchSamples.slice(0, dispatchSampleCount).sort((a, b) => a - b);
+    return {
+        samples: dispatchSampleCount,
+        lastMs: lastDispatchSample,
+        p50Ms: percentile(sorted, 0.5),
+        p95Ms: percentile(sorted, 0.95),
+        maxMs: sorted.at(-1) ?? 0
+    };
 }

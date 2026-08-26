@@ -46,10 +46,15 @@ export const ALIASES: Readonly<Record<string, string>> = {
     presenceActions: "WAWebPresenceChatAction",
     presence: "WAWebPresenceCollection",
 
+    // Read receipts. Not on `sendMessage`, which is where the obvious guess puts
+    // them — sendSeen / sendSeenDebounced / markSeen / markUnread all live here.
+    unreadActions: "WAWebUpdateUnreadChatAction",
+
     // UI. WhatsApp's own React and the design-system components core renders
     // with; see packages/core/src/ui/. These modules export the component as the
     // whole module rather than a named export.
     react: "react",
+    reactDom: "ReactDOM",
     menuBarItem: "WDSMenuBarItem.react",
     flex: "WAWebFlex.react"
 };

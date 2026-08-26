@@ -1,6 +1,6 @@
 import { log } from "../log";
 import { ALIASES } from "./aliases";
-import { allRecords, getRecord, requireModule } from "./registry";
+import { allRecords, getRecord, moduleCount, requireModule } from "./registry";
 
 export type Find =
     | { byName: string }
@@ -24,7 +24,24 @@ function hasAllProps(value: unknown, props: readonly string[]): value is Record<
     return props.every(p => p in (value as object));
 }
 
+/**
+ * Resolves a module by name without asking for one that does not exist.
+ *
+ * `require("nope")` does not merely return undefined: WhatsApp's Haste runtime
+ * throws, and Meta's ErrorUtils catches and *reports* it first — measured, a
+ * mistyped module name showed up as `Requiring unknown module "react-dom"` in
+ * WhatsApp's own error channel. So a name we recorded is required directly, and
+ * anything we never saw defined is refused locally.
+ *
+ * The registry is only authoritative when we hooked `__d` in time. On a late
+ * injection it is empty or partial, so fall through to `require()` rather than
+ * pretending nothing exists.
+ */
 function resolveByName(name: string): Resolution {
+    if (moduleCount() > 0 && !getRecord(name)) {
+        return { exports: undefined, name: undefined, reason: `no module named "${name}"` };
+    }
+
     const exports = requireModule<Record<string, unknown>>(name);
     if (exports) return { exports, name };
     return {

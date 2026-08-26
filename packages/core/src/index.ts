@@ -9,8 +9,12 @@ import { BUILD_ID, DEV, log } from "./log";
 import { ALIASES } from "./modules/aliases";
 import { describe, type Find, lazy, resolve } from "./modules/find";
 import { allRecords, install, isInstalled, moduleCount, onDefine } from "./modules/registry";
-import { react } from "./ui/host";
-import { mount, mounted, unmount } from "./ui/rail";
+import { all, get, initPlugins, isRunning, riskOf, toggle } from "./plugins";
+import { settingsStore } from "./state/settings";
+import { react, reactDom } from "./ui/host";
+import { mount, mounted, syncPanelMount, unmount } from "./ui/rail";
+import { applyTheme, initTheme } from "./ui/theme";
+import { refreshUpdateInfo } from "./updater";
 
 /**
  * Re-injection guard.
@@ -36,10 +40,22 @@ function boot(): void {
     install();
     log.info("core", `${BUILD_ID}${DEV ? " (dev)" : ""} attached`);
 
+    // Before mount(): the panel reads the registry to build its plugin list, and a
+    // plugin that contributes to the rail needs to have registered by then.
+    initPlugins();
+
+    // Theme variables go on before WhatsApp paints, so a non-default preset does
+    // not flash the stock colours first.
+    initTheme();
+
     // The rail entry waits for its anchor module, so this returns immediately and
     // the button appears when WhatsApp gets round to building the sidebar.
     mount();
 
+    // Picks up whatever the loader left on `window` about a newer release. Core
+    // never asks GitHub itself — the page's connect-src refuses it, and the
+    // refusal is reported into WhatsApp's own error channel. See updater.ts.
+    refreshUpdateInfo();
     if (!DEV) return;
 
     // Only in development. A named global is a fingerprint WhatsApp's own code
@@ -68,7 +84,14 @@ function boot(): void {
             return undefined;
         },
         hooks: { wrap, unhookAll, activeHooks, hookCount },
-        ui: { react, rail: { mount, unmount, mounted } }
+        plugins: { all, get, isRunning, toggle, riskOf },
+        settings: settingsStore,
+        ui: {
+            react,
+            reactDom,
+            rail: { mount, unmount, mounted, syncPanelMount },
+            applyTheme
+        }
     };
 }
 
