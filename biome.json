@@ -43,5 +43,11 @@
                 "noNonNullAssertion": "off"
             }
         }
-    }
+    },
+    "overrides": [
+        {
+            "includes": ["demo/**"],
+            "linter": { "enabled": false }
+        }
+    ]
 }

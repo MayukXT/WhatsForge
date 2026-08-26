@@ -96,6 +96,20 @@ describe("wrap", () => {
         engine.unhookAll("t");
     });
 
+    it("records bounded dispatch latency samples for diagnostics", () => {
+        const { target } = subject();
+        const before = engine.performanceSnapshot();
+        engine.wrap("timed", target, "greet", (original, ...args) => original(...args));
+
+        (target as { greet: (n: string) => string }).greet("sam");
+
+        const after = engine.performanceSnapshot();
+        expect(after.samples).toBeGreaterThan(before.samples);
+        expect(after.p50Ms).toBeGreaterThanOrEqual(0);
+        expect(after.p95Ms).toBeGreaterThanOrEqual(after.p50Ms);
+        engine.unhookAll("timed");
+    });
+
     it("refuses what it cannot wrap", () => {
         const target = { notAFunction: 4, Thing: class Thing {} } as unknown as Record<string, unknown>;
         expect(engine.wrap("t", target, "notAFunction", o => o()).unhook).toBeTypeOf("function");
