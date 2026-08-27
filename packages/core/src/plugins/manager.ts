@@ -111,6 +111,11 @@ export function start(id: string, seen: Set<string> = new Set()): void {
     } catch (err) {
         // A plugin that threw halfway through start() may already have hooked
         // something, so tear down before giving up on it.
+        try {
+            entry.def.stop?.(live.ctx);
+        } catch (stopErr) {
+            log.error("plugin", `${id} threw while recovering from start failure`, stopErr);
+        }
         live.teardown();
         entry.failure = err instanceof Error ? err.message : String(err);
         log.error("plugin", `${id} failed to start`, err);
@@ -144,9 +149,18 @@ export function toggle(id: string, enabled: boolean): void {
     const entry = entries.get(id);
     if (entry?.def.required && !enabled) return;
 
-    settingsStore.setPluginEnabled(id, enabled);
-    if (enabled) start(id);
-    else stop(id);
+    // Tear down first on disable. The store notifies panel subscribers
+    // synchronously, so persisting the off-state before cleanup briefly lets a
+    // stale hook observe the new setting and continue acting during the same
+    // event turn. The plugin is inert before the UI is told it is off.
+    if (!enabled) {
+        stop(id);
+        settingsStore.setPluginEnabled(id, false);
+        return;
+    }
+
+    settingsStore.setPluginEnabled(id, true);
+    start(id);
 }
 
 /**

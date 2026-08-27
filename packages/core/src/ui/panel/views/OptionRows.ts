@@ -65,8 +65,9 @@ function row(
         "div",
         {
             key,
-            className: `wf-opt-row wf-opt-row--${option.type}${enabled ? "" : " is-disabled"}`,
-            "aria-disabled": !enabled
+            className: `wf-opt-row wf-opt-row--${option.type}${option.parent ? " wf-opt-row--nested" : ""}${enabled ? "" : " is-disabled"}`,
+            "aria-disabled": !enabled,
+            "data-parent-option": option.parent
         },
         label,
         h(

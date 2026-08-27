@@ -165,6 +165,15 @@ describe("WhatsForge plugins catalog", () => {
                 }
             });
 
+            it("keeps dependent settings visibly nested", () => {
+                if (plugin.id !== "ghost-mode") return;
+                expect(plugin.settings?.showInChatHeader).toBeUndefined();
+                expect(plugin.settings?.showInChatListRow?.parent).toBe("manualReadReceipts");
+                expect(plugin.settings?.keepUnreadAfterViewing?.parent).toBe("manualReadReceipts");
+                expect(plugin.settings?.markOnSend?.parent).toBe("manualReadReceipts");
+                expect(plugin.caveat).toContain("ban");
+            });
+
             it("instantiates and starts cleanly in isolated context", () => {
                 const live = createContext(plugin);
                 expect(live.ctx.id).toBe(plugin.id);

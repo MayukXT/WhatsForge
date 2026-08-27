@@ -58,6 +58,11 @@ interface OptionBase {
      */
     when?: (values: Record<string, unknown>) => boolean;
     /**
+     * Optional parent option key. Core uses this to make dependent settings
+     * visibly subordinate without giving plugins permission to render markup.
+     */
+    parent?: string;
+    /**
      * Set this only when the option genuinely cannot be applied live. Aim for
      * never: a plugin that has to be restarted to change a checkbox has a bug in
      * its `stop()`.

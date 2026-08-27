@@ -1188,6 +1188,25 @@ button.wf-version-pill,
   border-top: 1px solid var(--wf-hairline);
 }
 
+/* Dependent settings stay in the same schema-driven list, but the inset and
+   rail make the parent/child relationship legible at a glance. */
+.wf-opt-row--nested {
+  min-height: 60px;
+  margin-left: 20px;
+  padding-left: 16px;
+  border-left: 2px solid var(--wf-hairline-strong);
+  background: color-mix(in srgb, var(--wf-surface) 72%, transparent);
+  border-radius: 0 10px 10px 0;
+}
+
+.wf-opt-row--nested .wf-opt-label {
+  font-size: 14px;
+}
+
+.wf-opt-row--nested .wf-opt-hint {
+  font-size: 12px;
+}
+
 .wf-opt-row.is-disabled {
   color: var(--wf-faint);
 }

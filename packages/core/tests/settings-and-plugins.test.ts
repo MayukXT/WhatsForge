@@ -145,6 +145,11 @@ describe("registry", () => {
     it("starts and stops on toggle, and cleans up what the plugin forgot", () => {
         const seen: string[] = [];
         let disposed = false;
+        const target = {
+            call() {
+                seen.push("call");
+            }
+        };
 
         register(
             definePlugin({
@@ -164,6 +169,10 @@ describe("registry", () => {
                     ctx.dispose(() => {
                         disposed = true;
                     });
+                    ctx.wrap(target, "call", original => {
+                        seen.push("wrapped");
+                        return original();
+                    });
                 },
                 settingsChanged() {
                     seen.push("changed");
@@ -175,14 +184,22 @@ describe("registry", () => {
         expect(isRunning("test-lifecycle")).toBe(true);
         expect(seen).toEqual(["start"]);
 
+        target.call();
+        expect(seen).toEqual(["start", "wrapped", "call"]);
+
         settingsStore.setPluginOptions("test-lifecycle", { loud: true });
         optionsChanged("test-lifecycle", ["loud"]);
-        expect(seen).toEqual(["start", "changed"]);
+        expect(seen).toEqual(["start", "wrapped", "call", "changed"]);
         expect(isRunning("test-lifecycle")).toBe(true);
 
         toggle("test-lifecycle", false);
         expect(isRunning("test-lifecycle")).toBe(false);
         expect(disposed).toBe(true);
+
+        // Disabling the parent plugin must make every child behavior inert in
+        // the same turn, even when the user's child option remains persisted.
+        target.call();
+        expect(seen).toEqual(["start", "wrapped", "call", "changed", "call"]);
     });
 
     it("does not take WhatsApp down when a plugin throws on start", () => {
