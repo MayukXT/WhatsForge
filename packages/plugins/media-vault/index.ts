@@ -1,5 +1,12 @@
 import { definePlugin, type PluginContext } from "@whatsforge/core";
 import { isMessageBubble, isRenderableMediaSource, jidOf, mediaSource } from "../shared/safety";
+import {
+    avatarImageIn,
+    avatarOverlayHost,
+    findInfoSurface,
+    isVisibleElement,
+    targetJidFromInfoSurface
+} from "../shared/surfaces";
 
 /**
  * Universal media downloader and vault.
@@ -100,6 +107,9 @@ export default definePlugin({
 
         ctx.dispose(() => {
             for (const el of document.querySelectorAll(".wf-dl-btn, .wf-dl-row")) el.remove();
+            for (const host of document.querySelectorAll(".wf-profile-avatar-host")) {
+                host.classList.remove("wf-profile-avatar-host");
+            }
         });
     }
 });
@@ -345,11 +355,71 @@ function mediaIn(container: Element): HTMLVideoElement | HTMLImageElement | unde
 function statusModal(): HTMLElement | undefined {
     const known = document.querySelector<HTMLElement>(STATUS_MODAL);
     if (known && isVisible(known) && mediaIn(known)) return known;
+
     // Some desktop builds keep the status test id off the outer dialog. A
-    // visible dialog containing rendered media is the conservative fallback;
-    // chat bubbles are outside role=dialog and therefore cannot match it.
-    return [...document.querySelectorAll<HTMLElement>("div[role='dialog']")].find(
-        dialog => isVisible(dialog) && Boolean(mediaIn(dialog))
+    // visible dialog or status-labelled root containing rendered media is the
+    // conservative fallback; ordinary chat bubbles are not full-screen roots.
+    const labelled = [
+        ...document.querySelectorAll<HTMLElement>(
+            "div[role='dialog'], [data-testid*='status'], [data-animate*='status'], [aria-label*='status' i]"
+        )
+    ].filter(element => isVisible(element) && Boolean(mediaIn(element)));
+    labelled.sort((left, right) => {
+        const a = left.getBoundingClientRect();
+        const b = right.getBoundingClientRect();
+        return b.width * b.height - a.width * a.height;
+    });
+    if (labelled[0]) return labelled[0];
+
+    // The current viewer can be an unlabelled fixed WebView layer. Walk up from
+    // rendered media and accept only a large fixed/absolute container so this
+    // cannot accidentally attach a status action to a normal message bubble.
+    const viewportArea = Math.max(1, window.innerWidth * window.innerHeight);
+    for (const media of [...document.querySelectorAll<HTMLVideoElement | HTMLImageElement>("video, img")]) {
+        if (!isVisible(media) || !isRenderableMediaSource(mediaSource(media))) continue;
+        let candidate = media.parentElement;
+        for (let depth = 0; candidate && depth < 10; depth += 1, candidate = candidate.parentElement) {
+            const style = getComputedStyle(candidate);
+            const rect = candidate.getBoundingClientRect();
+            const area = rect.width * rect.height;
+            if (
+                (style.position === "fixed" || style.position === "absolute") &&
+                area >= viewportArea * 0.45 &&
+                rect.width >= window.innerWidth * 0.45 &&
+                rect.height >= window.innerHeight * 0.65 &&
+                mediaIn(candidate)
+            ) {
+                return candidate;
+            }
+        }
+    }
+    return undefined;
+}
+
+function statusActionContainer(modal: HTMLElement): HTMLElement | undefined {
+    const header = modal.querySelector<HTMLElement>("header");
+    const toolbar =
+        header?.querySelector<HTMLElement>("[role='toolbar']") ||
+        modal.querySelector<HTMLElement>("[role='toolbar']");
+    if (toolbar && isVisibleElement(toolbar)) return toolbar;
+
+    const candidates = [...(header || modal).querySelectorAll<HTMLElement>("div, span")]
+        .map(element => ({
+            element,
+            buttons: [...element.children].filter(child => child.matches("button, [role='button']")).length
+        }))
+        .filter(candidate => candidate.buttons > 0 && isVisibleElement(candidate.element));
+    candidates.sort((left, right) => {
+        if (right.buttons !== left.buttons) return right.buttons - left.buttons;
+        const a = left.element.getBoundingClientRect();
+        const b = right.element.getBoundingClientRect();
+        return a.width * a.height - b.width * b.height;
+    });
+    return (
+        candidates[0]?.element ||
+        header ||
+        modal.querySelector<HTMLElement>("button")?.parentElement ||
+        undefined
     );
 }
 
@@ -361,14 +431,17 @@ function hookStatusViewer(ctx: PluginContext): void {
         }
 
         const modal = statusModal();
-        if (!modal) return;
+        if (!modal) {
+            document.querySelectorAll(".wf-dl-btn--status").forEach(button => {
+                button.remove();
+            });
+            return;
+        }
 
-        const actions = modal.querySelector(
-            "header div:last-child, div[role='toolbar'], div[style*='z-index']:has(button)"
-        );
+        const actions = statusActionContainer(modal);
         if (!actions || actions.querySelector(".wf-dl-btn--status")) return;
 
-        const button = makeButton("Save this status", "wf-dl-btn--status wf-dl-btn--overlay");
+        const button = makeButton("Download status", "wf-dl-btn--status wf-dl-btn--overlay");
         button.addEventListener("click", async event => {
             event.preventDefault();
             event.stopPropagation();
@@ -508,68 +581,49 @@ function fullProfilePicture(ctx: PluginContext, jid: string): string | undefined
 function hookProfilePicture(ctx: PluginContext): void {
     const scan = () => {
         if (ctx.settings.profilePictures !== true) {
-            for (const r of document.querySelectorAll(".wf-dl-row")) r.remove();
+            for (const r of document.querySelectorAll(".wf-profile-avatar-action")) r.remove();
             return;
         }
 
-        const drawer = document.querySelector(
-            "#app [role='region']:has(header span[dir='auto']), div[data-testid='contact-info-drawer'], div[data-testid='chat-info-drawer']"
-        );
+        const drawer = findInfoSurface();
         if (!drawer) return;
 
-        const jid = activeChatJid(ctx);
-        const existing = drawer.querySelector<HTMLElement>(".wf-dl-row");
-        if (existing && existing.dataset.wfJid === jid) return;
+        const jid = targetJidFromInfoSurface(drawer) || activeChatJid(ctx);
+        const image = avatarImageIn(drawer);
+        const existing = drawer.querySelector<HTMLElement>(".wf-profile-avatar-action");
+        if (!image || !jid) {
+            existing?.remove();
+            return;
+        }
+
+        const host = avatarOverlayHost(image, drawer);
+        if (!host) {
+            existing?.remove();
+            return;
+        }
+
+        if (existing && existing.dataset.wfJid === jid && existing.parentElement === host) return;
         existing?.remove();
 
-        if (!jid) return;
-
-        const container = drawer.querySelector("div[role='list'], div:has(> div[role='button'])");
-        if (!container) return;
-
-        const row = document.createElement("div");
-        row.className = "wf-dl-row";
-        row.dataset.wfJid = jid;
-        row.setAttribute("role", "button");
-        row.tabIndex = 0;
-        row.innerHTML = `
-            <div class="wf-dl-row-icon">${DOWNLOAD_ICON}</div>
-            <div class="wf-dl-row-text">
-                <span class="wf-dl-row-title">Save profile picture</span>
-                <span class="wf-dl-row-sub">The full-size original, not the small crop</span>
-            </div>
-        `;
+        host.classList.add("wf-profile-avatar-host");
+        const button = makeButton("Download profile picture", "wf-profile-avatar-action");
+        button.dataset.wfJid = jid;
+        button.title = "Download profile picture (full resolution)";
 
         const activate = async () => {
-            const title = row.querySelector<HTMLElement>(".wf-dl-row-sub");
-            const source = fullProfilePicture(ctx, jid) ?? mediaSource(drawer.querySelector("img"));
-
-            if (!isRenderableMediaSource(source || "")) {
-                if (title) title.textContent = "No picture to save — this chat has none set";
-                return;
-            }
+            const source = fullProfilePicture(ctx, jid) ?? mediaSource(image);
+            if (!isRenderableMediaSource(source || "")) return;
             const who = drawer.querySelector("header span[dir='auto']")?.textContent?.trim() ?? "Contact";
-            const ok = await saveFrom(ctx, source, "Avatar", who, "jpg");
-            if (title) {
-                title.textContent = ok ? "Saved" : "Could not save that one";
-                setTimeout(() => {
-                    title.textContent = "The full-size original, not the small crop";
-                }, 1800);
-            }
+            await runSave(button, () => saveFrom(ctx, source, "Avatar", who, "jpg"));
         };
 
-        row.addEventListener("click", event => {
+        button.addEventListener("click", event => {
             event.preventDefault();
             event.stopPropagation();
             void activate();
         });
-        row.addEventListener("keydown", event => {
-            if (event.key !== "Enter" && event.key !== " ") return;
-            event.preventDefault();
-            void activate();
-        });
 
-        container.append(row);
+        host.append(button);
     };
 
     ctx.interval(scan, 1000);
@@ -622,24 +676,34 @@ div.message-out:hover .wf-dl-btn--inline,
 .wf-dl-btn--inline:focus-visible { opacity: 1; }
 .wf-dl-btn--inline:hover { color: var(--primary, #00a884); background: var(--background-default-hover, rgba(255,255,255,0.08)); }
 
-/* A row in the Contact Info drawer, matching the rows WhatsApp puts there. */
-.wf-dl-row {
-    display: flex;
-    align-items: center;
-    gap: 16px;
-    padding: 12px 18px;
-    cursor: pointer;
-    transition: background-color 120ms ease;
+/* Small, obvious control anchored to the avatar instead of a noisy drawer row. */
+.wf-profile-avatar-host {
+    position: relative !important;
+    overflow: visible !important;
 }
-.wf-dl-row:hover { background-color: var(--background-default-hover, rgba(255, 255, 255, 0.06)); }
-.wf-dl-row:focus-visible { outline: 2px solid var(--primary, #00a884); outline-offset: -2px; }
-.wf-dl-row-icon { color: var(--text-secondary, #8696a0); display: flex; align-items: center; }
-.wf-dl-row-text { display: flex; flex-direction: column; gap: 2px; }
-.wf-dl-row-title { font-size: 14px; color: var(--text-primary, #e9edef); font-weight: 500; }
-.wf-dl-row-sub { font-size: 12px; color: var(--text-muted, #667781); }
+.wf-profile-avatar-action {
+    position: absolute;
+    right: 4px;
+    bottom: 4px;
+    z-index: 2;
+    width: 30px;
+    height: 30px;
+    margin: 0;
+    border: 1px solid rgba(255, 255, 255, 0.24);
+    background: rgba(17, 19, 21, 0.82);
+    color: #fff;
+    opacity: 0.96;
+}
+.wf-profile-avatar-action:hover,
+.wf-profile-avatar-action:focus-visible {
+    background: var(--primary, #00a884);
+    color: #071b13;
+    outline: none;
+}
+.wf-profile-avatar-action svg { width: 16px; height: 16px; }
 
 @media (prefers-reduced-motion: reduce) {
-    .wf-dl-btn, .wf-dl-btn--inline, .wf-dl-row { transition: none; }
+    .wf-dl-btn, .wf-dl-btn--inline { transition: none; }
     .wf-dl-btn:active { transform: none; }
 }
 `);

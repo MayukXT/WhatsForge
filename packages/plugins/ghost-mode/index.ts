@@ -1,5 +1,6 @@
 import { definePlugin, type PluginContext, SCOPE_OPTIONS } from "@whatsforge/core";
 import { jidOf } from "../shared/safety";
+import { chatJidFromRow, chatModelFromRow } from "../shared/surfaces";
 
 /**
  * Ghost Mode & Stealth.
@@ -9,8 +10,10 @@ import { jidOf } from "../shared/safety";
  * internal chat action modules to suppress those outgoing signals, giving you
  * complete stealth control.
  *
- * It also provides a discrete "Mark as Read" action in the chat header and
- * chat list row when manual read receipts are enabled.
+ * It also provides a discrete "Mark as Read" action in the unread slot of a
+ * chat-list row when manual read receipts are enabled. Keeping the action in
+ * the list avoids changing the active conversation header and makes the target
+ * unambiguous.
  */
 export default definePlugin({
     id: "ghost-mode",
@@ -32,19 +35,26 @@ export default definePlugin({
     ],
     permissions: ["ui", "presence:write", "messages:read"],
     accountRisk: "critical",
-    caveat: "CRITICAL ACCOUNT-SAFETY WARNING: This changes presence/read-receipt behavior and has a low but non-zero account-risk. WhatsApp can change or enforce it server-side; phone activity can still send ticks. Disable it if WhatsApp reports an issue.",
+    caveat: "CRITICAL ACCOUNT-SAFETY WARNING: This changes presence/read-receipt behavior and has a low but non-zero risk of account restriction or ban. WhatsApp can change or enforce it server-side; phone activity can still send ticks. Disable it if WhatsApp reports an issue.",
     compatibility: ctx => {
         const presence = ctx.alias("presenceActions");
-        const hasPresence = ["markComposing", "markRecording"].some(
-            method => typeof presence?.[method] === "function"
-        );
-        if (!hasPresence) return "presence actions are unavailable; no stealth hooks are installed";
+        // WhatsApp lazy-loads presence modules. An unresolved alias is
+        // transient; start safely and let the retrying installer bind it when
+        // the user first opens a composer or recorder.
+        if (presence) {
+            const hasPresence = ["markComposing", "markRecording"].some(
+                method => typeof presence[method] === "function"
+            );
+            if (!hasPresence) return "presence actions are unavailable; no stealth hooks are installed";
+        }
         if (ctx.settings.manualReadReceipts === true) {
             const unread = ctx.alias("unreadActions");
-            const hasUnread = ["sendSeen", "sendSeenDebounced", "markSeen"].some(
-                method => typeof unread?.[method] === "function"
-            );
-            if (!hasUnread) return "manual read-receipt actions are unavailable";
+            if (unread) {
+                const hasUnread = ["sendSeen", "sendSeenDebounced", "markSeen"].some(
+                    method => typeof unread[method] === "function"
+                );
+                if (!hasUnread) return "manual read-receipt actions are unavailable";
+            }
         }
         return true;
     },
@@ -68,18 +78,20 @@ export default definePlugin({
             hint: "Never send blue checkmarks when opening chats. Adds a manual 'Mark as Read' button.",
             default: false
         },
-        showInChatHeader: {
-            type: "boolean",
-            label: "Show 'Mark as Read' in chat header",
-            hint: "Adds a double-tick button in the active conversation header.",
-            default: true,
-            when: values => values.manualReadReceipts === true
-        },
         showInChatListRow: {
             type: "boolean",
             label: "Show 'Mark as Read' on chat list hover",
             hint: "Displays a double-tick action when hovering a conversation in the list.",
             default: true,
+            parent: "manualReadReceipts",
+            when: values => values.manualReadReceipts === true
+        },
+        keepUnreadAfterViewing: {
+            type: "boolean",
+            label: "Keep chats unread while receipts are held",
+            hint: "Keeps the green unread count after you view a chat; it never sends a read receipt.",
+            default: true,
+            parent: "manualReadReceipts",
             when: values => values.manualReadReceipts === true
         },
         markOnSend: {
@@ -87,22 +99,58 @@ export default definePlugin({
             label: "Mark read automatically on send",
             hint: "Sends the read receipt when you send a reply in that conversation.",
             default: true,
+            parent: "manualReadReceipts",
             when: values => values.manualReadReceipts === true
         },
         ...SCOPE_OPTIONS
     },
 
     start(ctx) {
-        hookPresenceActions(ctx);
-        hookReadReceipts(ctx);
+        ghostModeActive = true;
+        ctx.dispose(() => {
+            ghostModeActive = false;
+        });
+        const bindings = new WeakMap<object, Set<string>>();
+        const installHooks = () => {
+            hookPresenceActions(ctx, bindings);
+            hookReadReceipts(ctx, bindings);
+        };
+        installHooks();
+        // Presence/read modules are often registered only after the first
+        // relevant WhatsApp surface is opened. Retrying is cheap, idempotent,
+        // and means startup order cannot permanently disable a plugin.
+        ctx.interval(installHooks, 1000);
         markReadWhenYouReply(ctx);
-        injectHeaderMarkReadButton(ctx);
         injectChatListMarkReadButtons(ctx);
         injectStyles(ctx);
+    },
+
+    stop() {
+        // The core teardown removes hooks/listeners as well. This extra gate is
+        // intentional: if WhatsApp swaps a private module object between start
+        // and stop, an old dispatcher cannot keep suppressing receipts.
+        ghostModeActive = false;
     }
 });
 
 let manualSendTrigger = false;
+let ghostModeActive = false;
+const locallyReadWhileHeld = new Set<string>();
+
+function jidForChat(value: unknown): string {
+    if (typeof value === "string") return jidOf(value);
+    if (!value || typeof value !== "object") return "";
+    const object = value as Record<string, unknown>;
+    return jidOf(value) || jidOf(object.id) || jidOf(object.remote);
+}
+
+function chatActionTarget(ctx: PluginContext, value: unknown): unknown {
+    const jid = jidForChat(value);
+    if (!jid) return value;
+
+    const chats = ctx.alias("chats") as { ChatCollection?: { get?: (id: string) => unknown } } | undefined;
+    return chats?.ChatCollection?.get?.(jid) ?? value ?? jid;
+}
 
 /**
  * "Mark read automatically on send", without a hook on the send path.
@@ -114,6 +162,7 @@ let manualSendTrigger = false;
  */
 function markReadWhenYouReply(ctx: PluginContext): void {
     ctx.onMessage("added", msg => {
+        if (!ghostModeActive) return;
         if (ctx.settings.manualReadReceipts !== true || ctx.settings.markOnSend !== true) return;
 
         const id = msg.id as Record<string, unknown> | undefined;
@@ -124,19 +173,23 @@ function markReadWhenYouReply(ctx: PluginContext): void {
     });
 }
 
-function hookPresenceActions(ctx: PluginContext): void {
+function hookPresenceActions(ctx: PluginContext, bindings: WeakMap<object, Set<string>>): void {
     const presenceModule = ctx.alias("presenceActions");
     if (!presenceModule) {
-        ctx.log.warn("presenceActions module did not resolve; typing suppression inactive");
+        ctx.log.debug("presenceActions module is not loaded yet; typing suppression will retry");
         return;
     }
 
+    const bound = bindings.get(presenceModule) ?? new Set<string>();
+    bindings.set(presenceModule, bound);
+
     // Wrap markComposing (typing...)
-    if (typeof presenceModule.markComposing === "function") {
+    if (typeof presenceModule.markComposing === "function" && !bound.has("markComposing")) {
         ctx.wrap(
             presenceModule,
             "markComposing",
             (original, ...args) => {
+                if (!ghostModeActive) return original(...args);
                 const chat = args[0];
                 if (ctx.settings.suppressTyping === true && ctx.inScope(chat)) {
                     ctx.log.debug("suppressed markComposing");
@@ -146,14 +199,16 @@ function hookPresenceActions(ctx: PluginContext): void {
             },
             "presenceActions.markComposing"
         );
+        bound.add("markComposing");
     }
 
     // Wrap markRecording (recording audio...)
-    if (typeof presenceModule.markRecording === "function") {
+    if (typeof presenceModule.markRecording === "function" && !bound.has("markRecording")) {
         ctx.wrap(
             presenceModule,
             "markRecording",
             (original, ...args) => {
+                if (!ghostModeActive) return original(...args);
                 const chat = args[0];
                 if (ctx.settings.suppressAudioRecording === true && ctx.inScope(chat)) {
                     ctx.log.debug("suppressed markRecording");
@@ -163,10 +218,11 @@ function hookPresenceActions(ctx: PluginContext): void {
             },
             "presenceActions.markRecording"
         );
+        bound.add("markRecording");
     }
 }
 
-function hookReadReceipts(ctx: PluginContext): void {
+function hookReadReceipts(ctx: PluginContext, bindings: WeakMap<object, Set<string>>): void {
     // Not on `sendMessage`, which is the obvious guess and where this used to
     // look: `WAWebSendMsgChatAction` exports only addAndSendMsgToChat,
     // resendMsgToChat and addVoipCallLogMsgToChat. sendSeen and friends live on
@@ -174,21 +230,34 @@ function hookReadReceipts(ctx: PluginContext): void {
     // and manual read receipts did nothing at all.
     const unread = ctx.alias("unreadActions");
     if (!unread) {
-        ctx.log.warn("unreadActions module did not resolve; manual read receipts inactive");
+        ctx.log.debug("unreadActions module is not loaded yet; read-receipt suppression will retry");
         return;
     }
+
+    const bound = bindings.get(unread) ?? new Set<string>();
+    bindings.set(unread, bound);
 
     // sendSeenDebounced is the one WhatsApp actually calls when you open a chat;
     // the others are here because any of them reaching the socket sends a tick.
     for (const method of ["sendSeen", "sendSeenDebounced", "markSeen"]) {
-        if (typeof unread[method] !== "function") continue;
+        if (typeof unread[method] !== "function" || bound.has(method)) continue;
         ctx.wrap(
             unread,
             method,
             (original, ...args) => {
+                if (!ghostModeActive) return original(...args);
                 if (manualSendTrigger) return original(...args);
                 const chat = args[0];
                 if (ctx.settings.manualReadReceipts === true && ctx.inScope(chat)) {
+                    const jid = jidForChat(chat);
+                    if (jid && ctx.settings.keepUnreadAfterViewing === false) {
+                        // WhatsApp's public action is all-or-nothing: the same
+                        // call that clears its local unread state also sends the
+                        // receipt. Keep the native call suppressed and hide only
+                        // the local badge when the user explicitly asks for it.
+                        // No model mutation or private socket call is attempted.
+                        locallyReadWhileHeld.add(jid);
+                    }
                     ctx.log.debug(`suppressed automatic ${method}`);
                     return Promise.resolve();
                 }
@@ -196,6 +265,7 @@ function hookReadReceipts(ctx: PluginContext): void {
             },
             `unreadActions.${method}`
         );
+        bound.add(method);
     }
 }
 
@@ -207,22 +277,30 @@ function hookReadReceipts(ctx: PluginContext): void {
  * boolean only because the call it guards is synchronous — the promise it returns
  * settles later, but the wrapper has already run by then.
  */
-export function sendManualReadReceipt(ctx: PluginContext, chatOrJid: unknown): void {
+export function sendManualReadReceipt(ctx: PluginContext, chatOrJid: unknown): boolean {
+    if (!ghostModeActive) return false;
     const unread = ctx.alias("unreadActions");
-    if (!unread) return;
+    if (!unread) return false;
 
     const send = ["sendSeen", "markSeen", "sendSeenDebounced"].find(m => typeof unread[m] === "function");
     if (!send) {
         ctx.log.warn("no send-seen function on unreadActions; cannot mark this chat read");
-        return;
+        return false;
     }
+
+    const target = chatActionTarget(ctx, chatOrJid);
+    const jid = jidForChat(target) || jidForChat(chatOrJid);
+    if (!target && !jid) return false;
 
     manualSendTrigger = true;
     try {
-        (unread[send] as (c: unknown) => unknown)(chatOrJid);
+        (unread[send] as (this: unknown, c: unknown) => unknown).call(unread, target || jid);
+        if (jid) locallyReadWhileHeld.delete(jid);
         ctx.log.debug(`sent read receipts via ${send}`);
+        return true;
     } catch (err) {
         ctx.log.error("failed to send manual read receipt", err);
+        return false;
     } finally {
         manualSendTrigger = false;
     }
@@ -230,90 +308,77 @@ export function sendManualReadReceipt(ctx: PluginContext, chatOrJid: unknown): v
 
 const DOUBLE_CHECK_SVG = `<svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true"><path d="m18 7-8.5 8.5-4-4L4 13l5.5 5.5L20 8.5 18 7Zm-4.5 0-1.4 1.4 4.4 4.4L18 11.4 13.5 7Z"/></svg>`;
 
-function injectHeaderMarkReadButton(ctx: PluginContext): void {
-    const scan = () => {
-        if (ctx.settings.manualReadReceipts !== true || ctx.settings.showInChatHeader !== true) {
-            document.querySelector(".wf-mark-read-header-btn")?.remove();
-            return;
-        }
-
-        const mainHeader = document.querySelector("#main header");
-        if (!mainHeader || mainHeader.querySelector(".wf-mark-read-header-btn")) return;
-
-        const actionContainer = mainHeader.querySelector("div:last-child");
-        if (!actionContainer) return;
-
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "wf-mark-read-header-btn";
-        btn.setAttribute("aria-label", "Mark chat as read");
-        btn.setAttribute("title", "Mark chat as read (send blue ticks)");
-        btn.innerHTML = DOUBLE_CHECK_SVG;
-
-        btn.addEventListener("click", event => {
-            event.preventDefault();
-            event.stopPropagation();
-
-            const chats = ctx.alias("chats");
-            const activeChat = (chats as Record<string, unknown> | undefined)?.ChatCollection;
-            const current = (activeChat as { getActive?: () => unknown } | undefined)?.getActive?.();
-            if (current) {
-                sendManualReadReceipt(ctx, current);
-                btn.classList.add("sent");
-                setTimeout(() => btn.classList.remove("sent"), 1200);
-            }
-        });
-
-        actionContainer.prepend(btn);
-    };
-
-    ctx.interval(scan, 1000);
-}
-
 function injectChatListMarkReadButtons(ctx: PluginContext): void {
     const scan = () => {
-        const rows = document.querySelectorAll<HTMLElement>("#pane-side [role='listitem']");
+        const rows = document.querySelectorAll<HTMLElement>("#pane-side [role='row']");
         if (ctx.settings.manualReadReceipts !== true || ctx.settings.showInChatListRow !== true) {
             document.querySelectorAll(".wf-mark-read-row-btn").forEach(button => {
                 button.remove();
             });
+            document.querySelectorAll(".wf-mark-read-slot-host, .wf-local-read").forEach(element => {
+                element.classList.remove("wf-mark-read-slot-host", "wf-local-read");
+            });
+            document.querySelectorAll(".wf-mark-read-ready").forEach(element => {
+                element.classList.remove("wf-mark-read-ready");
+            });
             return;
         }
 
-        const chats = ctx.alias("chats") as
-            | { ChatCollection?: { get?: (id: string) => unknown } }
-            | undefined;
         for (const row of rows) {
+            const unreadBadge = row.querySelector<HTMLElement>("[data-testid='icon-unread-count']");
+            const jid = chatJidFromRow(row);
+            row.classList.toggle("wf-local-read", Boolean(jid && locallyReadWhileHeld.has(jid)));
+            row.classList.toggle("wf-mark-read-ready", Boolean(unreadBadge && jid));
+
+            // The action deliberately lives beside an existing unread count.
+            // This keeps the list quiet and makes it impossible to mark the
+            // wrong row after WhatsApp virtualizes or reorders the list.
+            if (!unreadBadge || !jid) {
+                row.querySelector(".wf-mark-read-row-btn")?.remove();
+                continue;
+            }
+
             if (row.querySelector(".wf-mark-read-row-btn")) continue;
-            const rowId =
-                row.getAttribute("data-id") || row.querySelector("[data-id]")?.getAttribute("data-id") || "";
-            const jid = jidOf(rowId);
-            if (!jid) continue;
 
             const button = document.createElement("button");
             button.type = "button";
             button.className = "wf-mark-read-row-btn";
-            button.setAttribute("aria-label", "Mark chat as read");
+            button.setAttribute("aria-label", "Mark chat as read and send blue ticks");
             button.title = "Mark chat as read (send blue ticks)";
             button.innerHTML = DOUBLE_CHECK_SVG;
             button.addEventListener("click", event => {
                 event.preventDefault();
                 event.stopPropagation();
-                const target = chats?.ChatCollection?.get?.(jid) ?? jid;
-                sendManualReadReceipt(ctx, target);
-                button.classList.add("sent");
-                setTimeout(() => button.classList.remove("sent"), 1200);
+                const target = chatModelFromRow(row) ?? jid;
+                const sent = sendManualReadReceipt(ctx, target);
+                button.classList.toggle("sent", sent);
+                button.classList.toggle("failed", !sent);
+                button.title = sent
+                    ? "Read receipt sent"
+                    : "Could not mark this chat as read — WhatsApp action unavailable";
+                setTimeout(() => {
+                    button.classList.remove("sent", "failed");
+                    button.title = "Mark chat as read (send blue ticks)";
+                }, 1600);
             });
 
-            const host = row.querySelector<HTMLElement>("[role='gridcell']:last-child") ?? row;
+            const host = unreadBadge.parentElement ?? row;
+            host.classList.add("wf-mark-read-slot-host");
             host.append(button);
         }
     };
 
     ctx.interval(scan, 1000);
     ctx.dispose(() => {
+        locallyReadWhileHeld.clear();
         document.querySelectorAll(".wf-mark-read-row-btn").forEach(button => {
             button.remove();
+        });
+        document.querySelectorAll(".wf-mark-read-slot-host, .wf-local-read").forEach(element => {
+            element.classList.remove("wf-mark-read-slot-host", "wf-local-read");
+        });
+        document.querySelectorAll(".wf-mark-read-ready").forEach(element => {
+            element.classList.remove("wf-mark-read-ready");
         });
     });
 }
@@ -326,54 +391,54 @@ function injectStyles(ctx: PluginContext): void {
         });
     });
     ctx.style(`
-.wf-mark-read-header-btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 36px;
-    height: 36px;
-    border-radius: 50%;
-    border: none;
-    background: transparent;
-    color: var(--text-secondary, #8696a0);
-    cursor: pointer;
-    transition: transform 120ms cubic-bezier(0.16, 1, 0.3, 1), color 120ms ease, background-color 120ms ease;
-    margin-right: 4px;
-}
-.wf-mark-read-header-btn:hover {
-    color: var(--primary, #00a884);
-    background: var(--background-default-hover, rgba(255, 255, 255, 0.08));
-}
-.wf-mark-read-header-btn:active {
-    transform: scale(0.95);
-}
-.wf-mark-read-header-btn.sent {
-    color: var(--primary, #00a884);
-    animation: wf-mark-read-pulse 400ms cubic-bezier(0.16, 1, 0.3, 1);
-}
 .wf-mark-read-row-btn {
     display: inline-flex;
     align-items: center;
     justify-content: center;
     width: 28px;
     height: 28px;
-    margin-left: 4px;
+    position: absolute;
+    inset: 50% 0 auto auto;
+    transform: translateY(-50%);
     border: none;
     border-radius: 50%;
-    background: transparent;
+    background: var(--background-default, #202c33);
     color: var(--text-secondary, #8696a0);
     cursor: pointer;
     opacity: 0;
-    transition: opacity 120ms ease, color 120ms ease, background-color 120ms ease;
+    pointer-events: none;
+    transition: opacity 120ms ease, color 120ms ease, background-color 120ms ease, transform 120ms ease;
+    z-index: 1;
 }
-[role="listitem"]:hover .wf-mark-read-row-btn,
-.wf-mark-read-row-btn:focus-visible { opacity: 1; }
+#pane-side [role="row"] [data-testid="icon-unread-count"] { transition: visibility 120ms ease; }
+#pane-side [role="row"].wf-mark-read-ready:hover .wf-mark-read-row-btn,
+#pane-side [role="row"].wf-mark-read-ready:focus-within .wf-mark-read-row-btn,
+.wf-mark-read-row-btn:focus-visible {
+    opacity: 1;
+    pointer-events: auto;
+}
+#pane-side [role="row"].wf-mark-read-ready:hover [data-testid="icon-unread-count"],
+#pane-side [role="row"].wf-mark-read-ready:focus-within [data-testid="icon-unread-count"],
+#pane-side [role="row"].wf-local-read [data-testid="icon-unread-count"] { visibility: hidden; }
+.wf-mark-read-slot-host {
+    position: relative;
+    min-width: 28px;
+    min-height: 28px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+}
 .wf-mark-read-row-btn:hover { color: var(--primary, #00a884); background: var(--background-default-hover, rgba(255,255,255,0.08)); }
-.wf-mark-read-row-btn.sent { color: var(--primary, #00a884); }
+.wf-mark-read-row-btn.sent { color: var(--primary, #00a884); animation: wf-mark-read-pulse 400ms cubic-bezier(0.16, 1, 0.3, 1); }
+.wf-mark-read-row-btn.failed { color: var(--wds-cool-gray-negative, #ea4335); }
 @keyframes wf-mark-read-pulse {
     0% { transform: scale(0.95); }
     50% { transform: scale(1.15); }
     100% { transform: scale(1); }
+}
+@media (prefers-reduced-motion: reduce) {
+    .wf-mark-read-row-btn { transition: none; }
+    .wf-mark-read-row-btn.sent { animation: none; }
 }
 `);
 }

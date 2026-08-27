@@ -1,0 +1,284 @@
+/**
+ * Defensive DOM bridges shared by plugins that add actions to WhatsApp-owned
+ * surfaces. These are deliberately optional: if a release removes the
+ * anchor, the plugin leaves the native UI alone instead of guessing.
+ */
+import { jidOf, safeJid } from "./safety";
+
+type UnknownRecord = Record<string, unknown>;
+
+const INFO_SURFACE_SELECTORS = [
+    "div[data-testid='chat-info-drawer']",
+    "div[data-testid='contact-info-drawer']",
+    "#app [role='complementary']",
+    "#app [role='region']"
+];
+
+const TARGET_ATTRIBUTES = [
+    "data-jid",
+    "data-contact-jid",
+    "data-contact-id",
+    "data-user-jid",
+    "data-participant-jid",
+    "data-id"
+] as const;
+
+const TARGET_KEYS = [
+    "jid",
+    "wid",
+    "participant",
+    "contact",
+    "user",
+    "chat",
+    "id",
+    "data",
+    "model",
+    "item"
+] as const;
+
+function record(value: unknown): UnknownRecord | undefined {
+    return value && typeof value === "object" ? (value as UnknownRecord) : undefined;
+}
+
+/** Visibility check that stays safe while WhatsApp is replacing a subtree. */
+export function isVisibleElement(element: Element | null): element is HTMLElement {
+    if (!element) return false;
+    const node = element as HTMLElement;
+    try {
+        if (!node.isConnected) return false;
+        const style = getComputedStyle(node);
+        const rect = node.getBoundingClientRect();
+        return style.display !== "none" && style.visibility !== "hidden" && rect.width > 0 && rect.height > 0;
+    } catch {
+        // A half-constructed WebView node is not a reason to crash a plugin.
+        return true;
+    }
+}
+
+function infoLike(element: HTMLElement): boolean {
+    const testid = element.getAttribute("data-testid") || "";
+    if (testid === "chat-info-drawer" || testid === "contact-info-drawer") return true;
+    return Boolean(
+        element.querySelector("header, [data-testid='contact-info-header']") && element.querySelector("img")
+    );
+}
+
+/** Finds the current Contact Info/Chat Info drawer without depending on CSS modules. */
+export function findInfoSurface(): HTMLElement | undefined {
+    if (typeof document === "undefined") return undefined;
+
+    for (const selector of INFO_SURFACE_SELECTORS) {
+        let candidates: NodeListOf<HTMLElement>;
+        try {
+            candidates = document.querySelectorAll<HTMLElement>(selector);
+        } catch {
+            continue;
+        }
+        for (const candidate of candidates) {
+            if (isVisibleElement(candidate) && infoLike(candidate)) return candidate;
+        }
+    }
+    return undefined;
+}
+
+function attributeJid(element: Element | null): string {
+    if (!element) return "";
+    for (const attribute of TARGET_ATTRIBUTES) {
+        const value = safeJid(element.getAttribute(attribute) || "");
+        if (value) return value;
+    }
+    return "";
+}
+
+function jidFromValue(value: unknown, depth = 0, seen = new Set<object>()): string {
+    try {
+        const direct = jidOf(value);
+        if (direct) return direct;
+    } catch {
+        return "";
+    }
+
+    if (depth >= 3) return "";
+    const object = record(value);
+    if (!object || seen.has(object)) return "";
+    seen.add(object);
+
+    for (const key of TARGET_KEYS) {
+        let nested: unknown;
+        try {
+            nested = object[key];
+        } catch {
+            continue;
+        }
+        const found = jidFromValue(nested, depth + 1, seen);
+        if (found) return found;
+    }
+    return "";
+}
+
+function reactFiber(element: Element): UnknownRecord | undefined {
+    try {
+        const key = Object.getOwnPropertyNames(element).find(name => name.startsWith("__reactFiber"));
+        const fiber = key ? (element as unknown as UnknownRecord)[key] : undefined;
+        return record(fiber);
+    } catch {
+        return undefined;
+    }
+}
+
+function reactProps(fiber: UnknownRecord): UnknownRecord | undefined {
+    return record(fiber.memoizedProps) || record(fiber.pendingProps);
+}
+
+/**
+ * Gets a target JID from React's own local props only as a last-resort bridge.
+ * It is isolated and guarded because React's private property names are not a
+ * public API; a future rename simply hides the optional action.
+ */
+export function reactTargetJid(element: Element | null): string {
+    if (!element) return "";
+    let fiber = reactFiber(element);
+    for (let depth = 0; fiber && depth < 12; depth += 1) {
+        const props = reactProps(fiber);
+        if (props) {
+            for (const key of TARGET_KEYS) {
+                let value: unknown;
+                try {
+                    value = props[key];
+                } catch {
+                    continue;
+                }
+                const found = jidFromValue(value);
+                if (found) return found;
+            }
+        }
+        fiber = record(fiber.return);
+    }
+    return "";
+}
+
+function directTargetJid(element: Element): string {
+    const own = attributeJid(element);
+    if (own) return own;
+
+    for (const descendant of element.querySelectorAll<HTMLElement>(
+        "[data-jid], [data-contact-jid], [data-contact-id], [data-user-jid], [data-participant-jid]"
+    )) {
+        const found = attributeJid(descendant);
+        if (found) return found;
+    }
+    return "";
+}
+
+/**
+ * Resolves the person represented by an open info surface. Header/hero nodes
+ * are checked before the drawer root so a group member drawer cannot silently
+ * fall back to the group chat model.
+ */
+export function targetJidFromInfoSurface(surface: HTMLElement): string {
+    const header = surface.querySelector<HTMLElement>("[data-testid='contact-info-header'], header");
+    const avatar = [...surface.querySelectorAll<HTMLImageElement>("img")].find(
+        image => image.naturalWidth > 8
+    );
+    const candidates = [header, avatar, avatar?.parentElement, surface].filter(
+        (element): element is HTMLElement => Boolean(element)
+    );
+
+    for (const candidate of candidates) {
+        const direct = directTargetJid(candidate);
+        if (direct) return direct;
+        const react = reactTargetJid(candidate);
+        if (react) return react;
+    }
+    return "";
+}
+
+function fiberProps(element: Element): UnknownRecord[] {
+    const output: UnknownRecord[] = [];
+    let fiber = reactFiber(element);
+    for (let depth = 0; fiber && depth < 12; depth += 1) {
+        const props = reactProps(fiber);
+        if (props) output.push(props);
+        fiber = record(fiber.return);
+    }
+    return output;
+}
+
+function modelLooksLikeChat(value: unknown): value is UnknownRecord {
+    const object = record(value);
+    return Boolean(object && (jidOf(object.id) || jidOf(object)));
+}
+
+/** Returns WhatsApp's actual chat model from the current virtualized row when available. */
+export function chatModelFromRow(row: HTMLElement): UnknownRecord | undefined {
+    for (const props of fiberProps(row)) {
+        const data = record(props.data);
+        const candidates = [data?.data, data?.chat, props.chat, props.item, props.data];
+        for (const candidate of candidates) {
+            if (modelLooksLikeChat(candidate)) return candidate;
+        }
+    }
+    return undefined;
+}
+
+function jidInString(value: unknown): string {
+    if (typeof value !== "string") return "";
+    const match = value.match(/[A-Za-z0-9._:-]+@[A-Za-z0-9._:-]+/);
+    return safeJid(match?.[0] || "") || "";
+}
+
+/** Resolves a current chat row even on builds that omit data-id from the DOM. */
+export function chatJidFromRow(row: HTMLElement): string {
+    const direct = directTargetJid(row);
+    if (direct) return direct;
+
+    const model = chatModelFromRow(row);
+    const modelJid = jidOf(model?.id) || jidOf(model);
+    if (modelJid) return modelJid;
+
+    for (const props of fiberProps(row)) {
+        const data = record(props.data);
+        const found = jidInString(data?.itemKey) || jidInString(props.itemKey);
+        if (found) return found;
+    }
+    return "";
+}
+
+/** Chooses the smallest sensible non-button wrapper for an avatar overlay. */
+export function avatarOverlayHost(image: HTMLImageElement, surface: HTMLElement): HTMLElement | undefined {
+    const nativeButton = image.closest("button");
+    const imageRect = image.getBoundingClientRect();
+    const candidates = [
+        nativeButton?.parentElement,
+        image.parentElement,
+        image.parentElement?.parentElement
+    ].filter((candidate): candidate is HTMLElement => {
+        if (!candidate || candidate === surface || !surface.contains(candidate)) return false;
+        if (candidate === nativeButton || candidate.tagName === "BUTTON") return false;
+        const rect = candidate.getBoundingClientRect();
+        return rect.width >= imageRect.width && rect.height >= imageRect.height;
+    });
+
+    candidates.sort((left, right) => {
+        const a = left.getBoundingClientRect();
+        const b = right.getBoundingClientRect();
+        return a.width * a.height - b.width * b.height;
+    });
+    return (
+        candidates[0] ||
+        (image.parentElement?.tagName === "BUTTON" ? undefined : image.parentElement || undefined)
+    );
+}
+
+/** Picks the largest rendered image in an info header, ignoring emoji images. */
+export function avatarImageIn(surface: HTMLElement): HTMLImageElement | undefined {
+    const images = [...surface.querySelectorAll<HTMLImageElement>("img")].filter(
+        image => isVisibleElement(image) && image.naturalWidth > 8
+    );
+    images.sort((left, right) => {
+        const a = left.getBoundingClientRect();
+        const b = right.getBoundingClientRect();
+        return b.width * b.height - a.width * a.height;
+    });
+    return images[0];
+}

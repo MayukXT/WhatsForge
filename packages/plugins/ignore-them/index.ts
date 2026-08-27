@@ -1,5 +1,11 @@
 import { definePlugin, type PluginContext } from "@whatsforge/core";
 import { isMessageBubble, jidOf, safeJid, senderJid } from "../shared/safety";
+import {
+    findInfoSurface,
+    isVisibleElement,
+    reactTargetJid,
+    targetJidFromInfoSurface
+} from "../shared/surfaces";
 
 /**
  * IgnoreThem (Discord-style User Ignore).
@@ -27,8 +33,13 @@ export default definePlugin({
         "collapse messages"
     ],
     permissions: ["ui", "chats:read", "messages:read"],
-    compatibility: ctx =>
-        ctx.alias("messages")?.MsgCollection ? true : "WhatsApp's message collection is unavailable",
+    compatibility: ctx => {
+        const messages = ctx.alias("messages");
+        // Message modules are lazy in the desktop client. Let the DOM scan
+        // retry while the module is absent; only a resolved, incompatible
+        // export should be reported as unsupported.
+        return !messages || messages.MsgCollection ? true : "WhatsApp's message collection is unavailable";
+    },
 
     settings: {
         collapseInGroups: {
@@ -47,6 +58,7 @@ export default definePlugin({
     start(ctx) {
         hookIgnoredMessages(ctx);
         hookContactInfoIgnoreToggle(ctx);
+        hookContextMenuIgnoreToggle(ctx);
         injectStyles(ctx);
     }
 });
@@ -179,51 +191,45 @@ function hookIgnoredMessages(ctx: PluginContext): void {
 
 function hookContactInfoIgnoreToggle(ctx: PluginContext): void {
     const scan = () => {
-        const contactDrawer = document.querySelector(
-            "#app [role='region']:has(header span[dir='auto']), div[data-testid='contact-info-drawer']"
-        );
-        if (!contactDrawer) return;
+        const contactDrawer = findInfoSurface();
+        if (!contactDrawer) {
+            document.querySelectorAll(".wf-contact-ignore-row").forEach(row => {
+                row.remove();
+            });
+            return;
+        }
 
-        const chats = ctx.alias("chats");
-        const activeChat = (chats as Record<string, unknown> | undefined)?.ChatCollection;
-        const current = (
-            activeChat as { getActive?: () => Record<string, unknown> } | undefined
-        )?.getActive?.();
-        const jid = jidOf(current?.id) || jidOf(current);
-        if (!jid) return;
-
+        const jid = infoTargetJid(ctx, contactDrawer);
         const existing = contactDrawer.querySelector<HTMLElement>(".wf-contact-ignore-row");
-        if (existing?.dataset.wfJid === jid) return;
+        if (!jid) {
+            existing?.remove();
+            return;
+        }
+
+        if (existing?.dataset.wfJid === jid) {
+            updateIgnoreAction(existing, jid);
+            return;
+        }
         existing?.remove();
 
-        const container = contactDrawer.querySelector("div[role='list'], div:has(> div[role='button'])");
+        const container = findInfoActionContainer(contactDrawer);
         if (!container) return;
 
-        const isIgnored = isUserIgnored(jid);
-
-        const row = document.createElement("div");
-        row.className = "wf-contact-ignore-row";
-        row.dataset.wfJid = jid;
-        row.setAttribute("role", "button");
-        row.innerHTML = `
-            <div class="wf-row-icon">${EYE_OFF_SVG}</div>
-            <div class="wf-row-content">
-                <span class="wf-row-title">${isIgnored ? "Unignore User" : "Ignore User"}</span>
-                <span class="wf-row-subtitle">${isIgnored ? "Messages currently collapsed" : "Collapse this user's messages in chat"}</span>
-            </div>
-        `;
-
+        const row = createIgnoreAction("wf-contact-ignore-row", jid);
         row.addEventListener("click", event => {
             event.preventDefault();
             event.stopPropagation();
-            const nowIgnored = toggleIgnoreUser(jid);
-            row.querySelector(".wf-row-title")!.textContent = nowIgnored ? "Unignore User" : "Ignore User";
-            row.querySelector(".wf-row-subtitle")!.textContent = nowIgnored
-                ? "Messages currently collapsed"
-                : "Collapse this user's messages in chat";
+            toggleIgnoreUser(jid);
+            updateIgnoreAction(row, jid);
+        });
+        row.addEventListener("keydown", event => {
+            if (event.key !== "Enter" && event.key !== " ") return;
+            event.preventDefault();
+            toggleIgnoreUser(jid);
+            updateIgnoreAction(row, jid);
         });
 
-        container.appendChild(row);
+        container.append(row);
     };
 
     ctx.interval(scan, 1000);
@@ -233,6 +239,253 @@ function hookContactInfoIgnoreToggle(ctx: PluginContext): void {
             r.remove();
         }
     });
+}
+
+function activeChat(ctx: PluginContext): Record<string, unknown> | undefined {
+    const chats = ctx.alias("chats");
+    const collection = (chats as Record<string, unknown> | undefined)?.ChatCollection;
+    return (collection as { getActive?: () => Record<string, unknown> } | undefined)?.getActive?.();
+}
+
+/** Never fall back to a group JID: ignore is a person-level feature. */
+function infoTargetJid(ctx: PluginContext, surface: HTMLElement): string {
+    const surfaceTarget = targetJidFromInfoSurface(surface);
+    if (surfaceTarget) return surfaceTarget;
+
+    const current = activeChat(ctx);
+    const currentJid = jidOf(current?.id) || jidOf(current);
+    const isGroup = current?.isGroup === true || currentJid.endsWith("@g.us");
+    return isGroup ? "" : currentJid;
+}
+
+function isNativeAction(element: Element): boolean {
+    return element.matches("button, [role='button']");
+}
+
+/** Finds a native row container without relying on WhatsApp's generated classes. */
+function findInfoActionContainer(surface: HTMLElement): HTMLElement | undefined {
+    const containers = [...surface.querySelectorAll<HTMLElement>("div, section")]
+        .filter(element => !element.closest("header"))
+        .map(element => {
+            const count = [...element.children].filter(isNativeAction).length;
+            return { element, count };
+        })
+        .filter(candidate => candidate.count > 0);
+
+    containers.sort((left, right) => {
+        if (right.count !== left.count) return right.count - left.count;
+        const a = left.element.getBoundingClientRect();
+        const b = right.element.getBoundingClientRect();
+        return a.width * a.height - b.width * b.height;
+    });
+
+    return containers[0]?.element;
+}
+
+function createIgnoreAction(className: string, jid: string): HTMLElement {
+    const row = document.createElement("div");
+    row.className = className;
+    row.dataset.wfJid = jid;
+    row.setAttribute("role", "button");
+    row.tabIndex = 0;
+
+    const icon = document.createElement("div");
+    icon.className = "wf-row-icon";
+    icon.innerHTML = EYE_OFF_SVG;
+    const content = document.createElement("div");
+    content.className = "wf-row-content";
+    const title = document.createElement("span");
+    title.className = "wf-row-title";
+    const subtitle = document.createElement("span");
+    subtitle.className = "wf-row-subtitle";
+    content.append(title, subtitle);
+    row.append(icon, content);
+    updateIgnoreAction(row, jid);
+    return row;
+}
+
+function updateIgnoreAction(row: HTMLElement, jid: string): void {
+    const ignored = isUserIgnored(jid);
+    const title = row.querySelector<HTMLElement>(".wf-row-title");
+    const subtitle = row.querySelector<HTMLElement>(".wf-row-subtitle");
+    if (title) title.textContent = ignored ? "Unignore user" : "Ignore user";
+    if (subtitle)
+        subtitle.textContent = ignored ? "Messages currently collapsed" : "Collapse this user's messages";
+    row.setAttribute("aria-label", ignored ? "Unignore user" : "Ignore user");
+    row.title = ignored ? "Unignore user" : "Ignore user";
+}
+
+interface IgnoreContextTarget {
+    jid: string;
+    anchor: HTMLElement;
+}
+
+function contextTargetFromEvent(ctx: PluginContext, event: MouseEvent): IgnoreContextTarget | undefined {
+    const path = (typeof event.composedPath === "function" ? event.composedPath() : [event.target]).filter(
+        (value): value is Element => value instanceof Element
+    );
+    const messages = ctx.alias("messages") as
+        | { MsgCollection?: { get?: (id: string) => Record<string, unknown> | undefined } }
+        | undefined;
+
+    for (const element of path) {
+        const bubble = element.closest<HTMLElement>("div[data-id]");
+        if (!isMessageBubble(bubble)) continue;
+        const model = messages?.MsgCollection?.get?.(bubble.getAttribute("data-id") || "");
+        const jid = senderJid(model);
+        if (jid) return { jid, anchor: bubble };
+    }
+
+    // A few desktop releases put the avatar component outside the message
+    // bubble. React props are a guarded fallback for those builds.
+    for (const element of path) {
+        if (
+            element.tagName !== "IMG" &&
+            !element.matches("[data-testid*='avatar' i], [aria-label*='profile picture' i]")
+        )
+            continue;
+        const jid = reactTargetJid(element);
+        const anchor = element.closest<HTMLElement>("div[data-id]") || (element as HTMLElement);
+        if (jid && anchor instanceof HTMLElement) return { jid, anchor };
+    }
+    return undefined;
+}
+
+function hookContextMenuIgnoreToggle(ctx: PluginContext): void {
+    let pending: IgnoreContextTarget | undefined;
+    let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
+    let customMenu: HTMLElement | undefined;
+
+    const closeCustom = () => {
+        customMenu?.remove();
+        customMenu = undefined;
+    };
+
+    const closeAll = () => {
+        closeCustom();
+        document.querySelectorAll(".wf-ignore-menu-item").forEach(item => {
+            item.remove();
+        });
+        pending = undefined;
+        if (fallbackTimer !== undefined) {
+            clearTimeout(fallbackTimer);
+            fallbackTimer = undefined;
+        }
+    };
+
+    const nativeMenu = (): HTMLElement | undefined =>
+        [
+            ...document.querySelectorAll<HTMLElement>(
+                "[role='menu'], [data-testid*='context-menu'], [data-testid*='contextmenu']"
+            )
+        ]
+            .filter(menu => !menu.classList.contains("wf-ignore-context-menu") && isVisibleElement(menu))
+            .sort(
+                (left, right) => right.getBoundingClientRect().width - left.getBoundingClientRect().width
+            )[0];
+
+    const mountNative = (): boolean => {
+        if (!pending) return false;
+        const menu = nativeMenu();
+        if (!menu) return false;
+        closeCustom();
+        const existing = menu.querySelector<HTMLElement>(".wf-ignore-menu-item");
+        if (existing?.dataset.wfJid === pending.jid) {
+            updateIgnoreMenuItem(existing, pending.jid);
+            return true;
+        }
+        existing?.remove();
+
+        const item = createIgnoreMenuItem(pending.jid, closeAll);
+        menu.append(item);
+        return true;
+    };
+
+    const showFallback = (x: number, y: number) => {
+        if (!pending || nativeMenu()) return;
+        closeCustom();
+
+        const menu = document.createElement("div");
+        menu.className = "wf-ignore-context-menu";
+        menu.setAttribute("role", "menu");
+        menu.style.left = `${Math.max(8, Math.min(x, window.innerWidth - 236))}px`;
+        menu.style.top = `${Math.max(8, Math.min(y, window.innerHeight - 60))}px`;
+        menu.append(createIgnoreMenuItem(pending.jid, closeAll));
+        document.body.append(menu);
+        customMenu = menu;
+    };
+
+    ctx.listen(document, "contextmenu", event => {
+        const mouse = event as MouseEvent;
+        const target = contextTargetFromEvent(ctx, mouse);
+        if (!target) {
+            closeAll();
+            return;
+        }
+        closeCustom();
+        pending = target;
+        if (fallbackTimer !== undefined) clearTimeout(fallbackTimer);
+        fallbackTimer = setTimeout(() => {
+            fallbackTimer = undefined;
+            if (!mountNative()) showFallback(mouse.clientX, mouse.clientY);
+        }, 180);
+    });
+
+    ctx.listen(
+        document,
+        "pointerdown",
+        event => {
+            if (customMenu && !customMenu.contains(event.target as Node)) closeAll();
+        },
+        { capture: true }
+    );
+    ctx.listen(document, "keydown", event => {
+        if ((event as KeyboardEvent).key === "Escape") closeAll();
+    });
+    ctx.listen(window, "blur", closeAll);
+
+    const scanMenus = () => {
+        if (pending) mountNative();
+    };
+    ctx.interval(scanMenus, 220);
+    ctx.observe(document.body || document.documentElement, { childList: true, subtree: true }, scanMenus);
+
+    ctx.dispose(() => {
+        closeAll();
+        document.querySelectorAll(".wf-ignore-menu-item, .wf-ignore-context-menu").forEach(item => {
+            item.remove();
+        });
+    });
+}
+
+function createIgnoreMenuItem(jid: string, close: () => void): HTMLElement {
+    const item = document.createElement("div");
+    item.className = "wf-ignore-menu-item";
+    item.dataset.wfJid = jid;
+    item.setAttribute("role", "menuitem");
+    item.tabIndex = -1;
+    const icon = document.createElement("span");
+    icon.className = "wf-ignore-menu-icon";
+    icon.innerHTML = EYE_OFF_SVG;
+    const label = document.createElement("span");
+    label.className = "wf-ignore-menu-label";
+    item.append(icon, label);
+    updateIgnoreMenuItem(item, jid);
+    item.addEventListener("click", event => {
+        event.preventDefault();
+        event.stopPropagation();
+        toggleIgnoreUser(jid);
+        close();
+    });
+    return item;
+}
+
+function updateIgnoreMenuItem(item: HTMLElement, jid: string): void {
+    const ignored = isUserIgnored(jid);
+    const label = item.querySelector<HTMLElement>(".wf-ignore-menu-label");
+    if (label) label.textContent = ignored ? "Unignore user" : "Ignore user";
+    item.setAttribute("aria-label", ignored ? "Unignore user" : "Ignore user");
+    item.title = ignored ? "Unignore user" : "Ignore user";
 }
 
 function injectStyles(ctx: PluginContext): void {
@@ -288,5 +541,41 @@ function injectStyles(ctx: PluginContext): void {
 .wf-contact-ignore-row .wf-row-content { display: flex; flex-direction: column; gap: 2px; }
 .wf-contact-ignore-row .wf-row-title { font-size: 14px; color: var(--text-primary, #e9edef); font-weight: 500; }
 .wf-contact-ignore-row .wf-row-subtitle { font-size: 12px; color: var(--text-muted, #667781); }
+
+/* Native WhatsApp context menus and the bounded fallback use the same action
+   so the feature remains available when a release changes its menu portal. */
+.wf-ignore-menu-item {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-height: 42px;
+    padding: 8px 16px;
+    color: var(--text-primary, #e9edef);
+    cursor: pointer;
+    user-select: none;
+}
+.wf-ignore-menu-item:hover,
+.wf-ignore-menu-item:focus-visible {
+    background: var(--background-default-hover, rgba(255, 255, 255, 0.08));
+    outline: none;
+}
+.wf-ignore-menu-icon { display: inline-flex; color: var(--wds-cool-gray-negative, #ea4335); }
+.wf-ignore-menu-label { white-space: nowrap; font-size: 14px; }
+.wf-ignore-context-menu {
+    position: fixed;
+    z-index: 1000;
+    min-width: 220px;
+    overflow: hidden;
+    padding: 4px 0;
+    border: 1px solid var(--border-default, rgba(255, 255, 255, 0.16));
+    border-radius: 8px;
+    background: var(--menu-background, #233138);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32);
+}
+.wf-ignore-context-menu .wf-ignore-menu-item {
+    width: 100%;
+    border: 0;
+    background: transparent;
+}
 `);
 }
