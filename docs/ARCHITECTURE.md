@@ -11,7 +11,7 @@ That single fact shapes the whole design. There is no local script bundle to edi
 1. **Nothing WhatsApp ships is modified.** Not the installed package, not the files on disk, not a single byte of the JavaScript or CSS the servers send. WhatsApp's own integrity checks stay intact and keep passing.
 2. **Everything is reversible.** Enabling and disabling a plugin takes effect immediately, without restarting WhatsApp, because every hook is a wrapper that can be unwrapped.
 3. **It has to look like it belongs.** WhatsForge's interface is built from WhatsApp's own React components and styled with WhatsApp's own design tokens. Themes, text size, language and right-to-left layouts follow automatically, because there is no parallel styling system to keep in sync.
-4. **Failure is contained.** A plugin that breaks turns itself off. It does not take WhatsApp with it, and it never lets an exception escape into WhatsApp's code.
+4. **Failure is contained.** A plugin that breaks turns itself off. It does not take WhatsApp with it, and it never lets an exception escape into WhatsApp's code. DOM-start races, timers, listeners, and observers are guarded at the shared context boundary.
 5. **Nothing leaves your machine.** No telemetry, no analytics, no accounts. Settings are local.
 
 ## The three layers
@@ -58,7 +58,7 @@ Loads before WhatsApp's own scripts and sets up, in order:
 
 **Hook engine.** The primary way plugins change behaviour: wrap a function on a module's exports, keep the original, restore it on unhook. Wrappers are exception-tight and individually attributed, so a misbehaving plugin is identifiable and removable at runtime.
 
-**UI anchor registry.** Named mount points — `nav.rail`, `chat.header`, `chat.composer`, `message.contextMenu`, `message.hoverActions`, `chatList.item`, `settings.tab` — resolved once by core and handed to plugins as React slots. Plugins never write a CSS selector, so a WhatsApp redesign is one fix in core rather than a fix in every plugin.
+**UI anchor registry.** Core-owned named mount points are preferred where available. Some first-party media and compatibility surfaces currently use narrowly scoped guarded DOM selectors because WhatsApp does not expose every native slot; they fail closed and are cleaned up on stop rather than affecting core.
 
 **Design token bridge.** Reads WhatsApp's CSS custom properties so plugin styles reference the same colours, radii and spacing the host uses.
 
@@ -66,7 +66,16 @@ Loads before WhatsApp's own scripts and sets up, in order:
 
 **Plugin manager.** Resolves dependencies, enforces declared permissions, starts plugins at the right lifecycle stage, and isolates failures.
 
-**Version gate.** Core records the WhatsApp Web build it has been validated against. Outside that range plugins do not load — the WhatsForge panel still opens and explains why. Half-working is worse than off.
+**Capability gate.** Plugins probe the WhatsApp exports and shapes they require before starting. If a capability is missing, the plugin stays installed but inert and the WhatsForge panel explains why. Half-working is worse than off.
+
+**Panel stability.** The WhatsForge panel uses a fixed responsive navigation
+width, keeps the native rail measurement stable during one open session, and
+reconciles its mount if WhatsApp replaces the main-region DOM during a React
+render. A real window resize is the only normal event that recalculates the
+native rail inset. The rail also listens to WhatsApp's active-chat model event,
+so a chat opened by a native notification cannot remain hidden behind the panel;
+a conversation-header observer is a guarded fallback when that private event
+surface changes.
 
 ### Plugins
 

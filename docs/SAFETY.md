@@ -22,15 +22,17 @@ That places the baseline well below a modified app. It is not zero, and the hone
 
 **Nothing WhatsApp ships is altered.** Not the installed package, not files on disk, not the JavaScript or CSS the servers send. WhatsApp's integrity verification continues to pass, which is both the point and a useful signal — if it ever stopped passing, that would be a bug.
 
-**Sending is a permission, not an assumption.** A plugin that can send messages says so in its manifest. It arrives disabled, requires a confirmation that spells out the risk, and is rate-limited by WhatsForge itself with a ceiling no plugin can raise. Sending to multiple recipients is not supported.
+**Sending is a permission, not an assumption.** No first-party plugin requests `messages:send`, and no shipped plugin calls WhatsApp's outgoing message action. The permission remains a separate high-risk surface that requires review before it is added.
 
-**Risk is visible.** Every plugin shows a level — safe, caution, or risky — computed from the permissions it declares, not from what its author claims.
+**Risk is visible.** Every plugin shows a level — safe, caution, or risky — computed from declared permissions plus an explicit account-risk marker. The marker can only raise the warning: ghost mode is critical/high-risk, and local media/pin exceptions are caution-level.
 
 **No pretending to WhatsApp's servers.** Features like hiding read receipts or online status are implemented only where WhatsApp itself supports suppressing that signal. Faking it locally while the server believes otherwise creates inconsistencies that are both detectable and user-hostile, so those features are not shipped.
 
 **Failure contained.** Every hook catches its own errors. A plugin that misbehaves turns itself off; it does not break WhatsApp and does not generate error reports on WhatsApp's side.
 
-**Version gating.** WhatsForge knows which WhatsApp Web builds it has been validated against. On anything outside that range, plugins do not load and the panel says why. A mod that half-works is more dangerous than one that is off.
+**Compatibility gating.** Plugins that depend on private WhatsApp modules run a side-effect-free capability probe first. If an export or required shape is missing, the plugin stays installed with its settings intact but remains inert and the panel reports why. This is capability gating, not a promise that an unknown future WhatsApp build is supported.
+
+**Settings recovery.** The local settings store keeps a last-good snapshot before each write. If a WebView/storage interruption or malformed state is encountered, the store restores that snapshot automatically; the panel's explicit export remains the portable backup.
 
 **Local only.** No telemetry, no analytics, no crash reporting, no accounts. A plugin that wants network access must name the host it will contact, and you see it.
 

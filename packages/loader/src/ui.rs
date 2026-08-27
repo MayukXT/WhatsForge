@@ -28,6 +28,8 @@ const INDEX: &str = include_str!("ui/index.html");
 const LOGO: &str = include_str!(concat!(env!("OUT_DIR"), "/logo.b64"));
 const WINDOW_RGBA: &[u8] = include_bytes!(env!("WF_WINDOW_RGBA"));
 const WINDOW_ICON_SIZE: u32 = 64;
+/// Fixed. Only the height follows the page.
+const WIDTH: f64 = 480.0;
 
 pub enum Start {
     Auto,
@@ -74,6 +76,8 @@ enum Wake {
     Installed { restart: Restart },
     Removed,
     Restarted(Result<(), String>),
+    /// Start/quit/restart driven from the manage page, which stays on the page.
+    WaDone(Result<(), String>),
     PickFolder,
 }
 
@@ -100,6 +104,9 @@ struct App {
     show_hint: bool,
     installed: Option<PathBuf>,
     wa: whatsapp::State,
+    /// Set while a start/quit/restart from the manage page is in flight, so the
+    /// row can say so instead of looking like nothing happened.
+    wa_busy: Option<&'static str>,
 }
 
 impl App {
@@ -129,6 +136,7 @@ impl App {
             show_hint: true,
             installed,
             wa,
+            wa_busy: None,
         }
     }
 
@@ -137,70 +145,76 @@ impl App {
         self.installed = paths::installed_dir();
     }
 
+    /// The ready page shows only what the user could not have known: which
+    /// WhatsApp was found, and whether Windows will interrupt them.
     fn facts(&self) -> Vec<Value> {
-        let mut facts = vec![json!({
-            "mark": if self.wa.installed { "ok" } else { "bad" },
-            "name": "WhatsApp Desktop",
-            "value": self.wa.version.clone().unwrap_or_else(|| {
-                if self.wa.installed { "installed".into() } else { "not found".into() }
-            })
-        })];
-
-        facts.push(match policy::status() {
-            policy::Status::Present => json!({
-                "mark": "ok", "name": "Permission to load plugins", "value": "already granted"
+        vec![
+            json!({
+                "mark": if self.wa.installed { "ok" } else { "bad" },
+                "name": "WhatsApp Desktop",
+                "value": self.wa.version.clone().unwrap_or_else(|| "not found".into())
             }),
-            policy::Status::Partial => json!({
-                "mark": "pending", "name": "Permission to load plugins", "value": "needs repairing"
-            }),
-            policy::Status::Missing => json!({
-                "mark": "pending", "name": "Permission to load plugins", "value": "Windows will ask"
-            }),
-        });
-
-        facts.push(json!({
-            "mark": if self.installed.is_some() { "ok" } else { "pending" },
-            "name": "WhatsForge",
-            "value": match &self.installed {
-                Some(_) => format!("version {}", env!("CARGO_PKG_VERSION")),
-                None => "not installed yet".to_string(),
-            }
-        }));
-        facts
+            match policy::status() {
+                policy::Status::Present => json!({
+                    "mark": "ok", "name": "Plugin permission", "value": "granted"
+                }),
+                policy::Status::Partial => json!({
+                    "mark": "pending", "name": "Plugin permission", "value": "needs repair"
+                }),
+                policy::Status::Missing => json!({
+                    "mark": "pending", "name": "Plugin permission", "value": "Windows asks"
+                }),
+            },
+        ]
     }
 
     fn installed_facts(&self) -> Vec<Value> {
         let record = self.installed.as_deref().and_then(paths::read_record);
         let running = win::is_claimed(paths::LOADER_MUTEX);
 
+        // WhatsApp is the one row a person may need to act on, so it carries the
+        // action instead of making them go and find the app themselves.
+        let (wa_mark, wa_value, wa_acts) = match self.wa_busy {
+            Some(word) => ("busy", word.to_string(), vec![]),
+            None if !self.wa.running => (
+                "pending",
+                "closed".to_string(),
+                vec![button("Start", "wa-start")],
+            ),
+            None if self.wa.debug_ready => (
+                "ok",
+                "accepting plugins".to_string(),
+                vec![button("Quit", "wa-quit"), button("Restart", "wa-restart")],
+            ),
+            None => (
+                "pending",
+                "restart needed".to_string(),
+                vec![button("Restart", "wa-restart")],
+            ),
+        };
+
         vec![
+            json!({
+                "mark": if running { "ok" } else { "pending" },
+                "name": "WhatsForge",
+                "value": if running { "running" } else { "not running" }
+            }),
+            json!({
+                "mark": wa_mark,
+                "name": "WhatsApp",
+                "value": wa_value,
+                "acts": wa_acts
+            }),
             json!({
                 "mark": "ok",
                 "name": "Version",
-                "value": record.as_ref().map(|r| r.version.clone())
-                    .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
-            }),
-            json!({
-                "mark": if running { "ok" } else { "pending" },
-                "name": "Running",
-                "value": if running { "yes, in the tray" } else { "no" }
-            }),
-            json!({
-                "mark": if self.wa.debug_ready { "ok" } else { "pending" },
-                "name": "WhatsApp",
-                "value": if !self.wa.running {
-                    "closed"
-                } else if self.wa.debug_ready {
-                    "accepting plugins"
-                } else {
-                    "restart needed"
-                }
-            }),
-            json!({
-                "mark": "ok",
-                "name": "Plugin runtime",
-                "value": record.as_ref().map(|r| r.core_build_id.clone())
-                    .unwrap_or_else(|| install::core_build_id().to_string())
+                "value": format!(
+                    "{} · {}",
+                    record.as_ref().map(|r| r.version.clone())
+                        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string()),
+                    record.as_ref().map(|r| r.core_build_id.clone())
+                        .unwrap_or_else(|| install::core_build_id().to_string())
+                )
             }),
         ]
     }
@@ -214,20 +228,16 @@ impl App {
                     "facts": self.facts(),
                     "dir": self.dir.display().to_string(),
                     "autostart": self.autostart,
-                    "note": match policy::status() {
-                        policy::Status::Present =>
-                            "WhatsApp is already set up to accept plugins, so Windows will not ask this time.",
-                        _ => "Windows asks for permission once, to let WhatsForge connect to WhatsApp.",
-                    },
                     "go": button("Install", "install")
                 }),
             ),
             Page::Installed => (
                 "installed",
                 json!({
-                    "lede": self.dir.display().to_string(),
+                    "dir": self.dir.display().to_string(),
                     "facts": self.installed_facts(),
                     "autostart": install::autostart_enabled(),
+                    "error": self.error,
                     "left": danger("Uninstall", "uninstall"),
                     "alt": button("Repair", "repair"),
                     "go": button("Close", "close")
@@ -237,16 +247,17 @@ impl App {
                 "remove",
                 json!({
                     "alt": button("Keep it", "back"),
-                    "go": button("Remove WhatsForge", "confirm-remove")
+                    "go": danger("Remove", "confirm-remove")
                 }),
             ),
             Page::Work => {
+                let removing = self.retry == "confirm-remove";
                 let mut model = json!({
-                    "title": if self.retry == "install" { "Installing" } else { "Removing" },
-                    "lede": if self.error.is_some() {
-                        "Nothing was left half-done — you can try again."
-                    } else {
-                        "This takes a few seconds."
+                    "title": match (&self.error, removing) {
+                        (Some(_), false) => "Install failed",
+                        (Some(_), true) => "Could not finish",
+                        (None, false) => "Installing",
+                        (None, true) => "Removing",
                     },
                     "steps": self.steps.iter().map(|step| json!({
                         "mark": step.mark, "name": step.name, "detail": step.detail
@@ -263,7 +274,7 @@ impl App {
             Page::Restart => (
                 "restart",
                 json!({
-                    "alt": button("I'll do it myself", "skip-restart"),
+                    "alt": button("Later", "skip-restart"),
                     "go": button("Restart WhatsApp", "restart")
                 }),
             ),
@@ -314,7 +325,7 @@ fn show(start: Start) -> anyhow::Result<()> {
     let icon = Icon::from_rgba(WINDOW_RGBA.to_vec(), WINDOW_ICON_SIZE, WINDOW_ICON_SIZE).ok();
     let window = WindowBuilder::new()
         .with_title("WhatsForge Setup")
-        .with_inner_size(LogicalSize::new(560.0, 648.0))
+        .with_inner_size(LogicalSize::new(WIDTH, 420.0))
         .with_resizable(false)
         .with_maximizable(false)
         .with_decorations(false)
@@ -322,19 +333,7 @@ fn show(start: Start) -> anyhow::Result<()> {
         .with_visible(false)
         .build(&event_loop)?;
 
-    // Centre by hand: tao has no "centre on the active monitor" builder option,
-    // and a window that opens in the top-left corner looks broken.
-    if let Some(monitor) = window.current_monitor() {
-        let screen = monitor.size();
-        let origin = monitor.position();
-        let size = window.outer_size();
-        window.set_outer_position(tao::dpi::PhysicalPosition::new(
-            origin.x + (screen.width as i32 - size.width as i32) / 2,
-            origin.y + (screen.height as i32 - size.height as i32) / 2,
-        ));
-    }
     win::round_corners(window_handle(&window));
-    window.set_visible(true);
 
     let proxy = event_loop.create_proxy();
     let ipc_proxy = proxy.clone();
@@ -360,9 +359,18 @@ fn show(start: Start) -> anyhow::Result<()> {
         .build(&window)?;
 
     let mut app = App::new(&start);
+    // The page reports the height it needs; until it has, the window stays
+    // hidden so nobody watches it resize itself into shape. If the page never
+    // reports — a broken WebView2 — the deadline shows it anyway.
+    let mut height = 0.0f64;
+    let give_up = std::time::Instant::now() + std::time::Duration::from_millis(1500);
 
     event_loop.run(move |event, _, control_flow| {
-        *control_flow = ControlFlow::Wait;
+        *control_flow = if height > 0.0 {
+            ControlFlow::Wait
+        } else {
+            ControlFlow::WaitUntil(give_up)
+        };
 
         let push = |app: &App| {
             let model = app.model().to_string();
@@ -372,11 +380,41 @@ fn show(start: Start) -> anyhow::Result<()> {
         };
 
         match event {
+            Event::NewEvents(tao::event::StartCause::ResumeTimeReached { .. }) => {
+                if height == 0.0 {
+                    log::warn("ui", "the page never reported its size — showing the window anyway");
+                    height = 420.0;
+                    centre(&window);
+                    window.set_visible(true);
+                }
+            }
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
                 *control_flow = ControlFlow::Exit;
             }
             Event::UserEvent(Wake::Action(action, value)) => {
                 match action.as_str() {
+                    "height" => {
+                        let wanted = value.as_f64().unwrap_or_default().clamp(280.0, 760.0);
+                        if (wanted - height).abs() < 1.0 {
+                            return;
+                        }
+                        let first = height == 0.0;
+                        // Grow from the middle: a window that only extends
+                        // downwards reads as drifting off centre.
+                        let shift = ((wanted - height) * window.scale_factor() / 2.0) as i32;
+                        let before = window.outer_position().ok();
+                        height = wanted;
+                        window.set_inner_size(LogicalSize::new(WIDTH, wanted));
+                        if first {
+                            centre(&window);
+                            window.set_visible(true);
+                        } else if let Some(at) = before {
+                            window.set_outer_position(tao::dpi::PhysicalPosition::new(
+                                at.x,
+                                at.y - shift,
+                            ));
+                        }
+                    }
                     "ready" => {
                         let _ = webview.evaluate_script(&format!("window.wfLogo('{LOGO}')"));
                         push(&app);
@@ -417,6 +455,7 @@ fn show(start: Start) -> anyhow::Result<()> {
                     }
                     "back" => {
                         app.refresh();
+                        app.error = None;
                         app.page = if app.installed.is_some() { Page::Installed } else { Page::Ready };
                         push(&app);
                     }
@@ -450,8 +489,7 @@ fn show(start: Start) -> anyhow::Result<()> {
                     "skip-restart" => {
                         app.refresh();
                         app.done_title = "WhatsForge is installed".into();
-                        app.done_lede =
-                            "It appears the next time you start WhatsApp. Nothing else to do.".into();
+                        app.done_lede = "It appears the next time you start WhatsApp.".into();
                         app.show_hint = true;
                         app.page = Page::Done;
                         push(&app);
@@ -460,6 +498,29 @@ fn show(start: Start) -> anyhow::Result<()> {
                         if let Err(err) = whatsapp::launch() {
                             log::warn("ui", format!("could not start WhatsApp: {err:#}"));
                         }
+                    }
+                    // The manage page drives WhatsApp in place: no page change, no
+                    // going and finding the app in the tray.
+                    "wa-start" | "wa-quit" | "wa-restart" => {
+                        // `action` is what the outer match is borrowing, so the
+                        // thread gets a 'static tag rather than the String.
+                        let what = match action.as_str() {
+                            "wa-start" => "starting",
+                            "wa-quit" => "closing",
+                            _ => "restarting",
+                        };
+                        app.wa_busy = Some(what);
+                        push(&app);
+                        let proxy = proxy.clone();
+                        std::thread::spawn(move || {
+                            let outcome = match what {
+                                "starting" => whatsapp::start(),
+                                "closing" => whatsapp::stop(),
+                                _ => whatsapp::restart(),
+                            };
+                            let _ = proxy
+                                .send_event(Wake::WaDone(outcome.map_err(|e| format!("{e:#}"))));
+                        });
                     }
                     "open-log" => {
                         let _ = win::shell_open(&paths::log_path().display().to_string());
@@ -502,15 +563,12 @@ fn show(start: Start) -> anyhow::Result<()> {
                     Restart::Needed => app.page = Page::Restart,
                     Restart::Closed => {
                         app.done_title = "WhatsForge is installed".into();
-                        app.done_lede =
-                            "Open WhatsApp when you are ready — WhatsForge attaches on its own.".into();
+                        app.done_lede = "Open WhatsApp when you are ready.".into();
                         app.page = Page::Done;
                     }
                     Restart::NotNeeded => {
                         app.done_title = "WhatsForge is ready".into();
-                        app.done_lede =
-                            "WhatsApp is reloading itself now. It runs in the tray and starts with Windows."
-                                .into();
+                        app.done_lede = "WhatsApp is reloading itself now.".into();
                         app.page = Page::Done;
                     }
                 }
@@ -530,18 +588,29 @@ fn show(start: Start) -> anyhow::Result<()> {
                             step.mark = "bad";
                         }
                         app.error = Some(format!(
-                            "{message}. WhatsForge is installed either way — closing WhatsApp yourself and \
-                             opening it again finishes the job."
+                            "{message}. WhatsForge is installed either way — closing WhatsApp \
+                             yourself and opening it again finishes the job."
                         ));
                     }
                 }
                 push(&app);
             }
+            Event::UserEvent(Wake::WaDone(outcome)) => {
+                app.wa_busy = None;
+                app.refresh();
+                app.error = match outcome {
+                    Ok(()) => None,
+                    Err(message) => {
+                        log::warn("ui", format!("whatsapp control failed: {message}"));
+                        Some(message)
+                    }
+                };
+                push(&app);
+            }
             Event::UserEvent(Wake::Removed) => {
                 app.refresh();
                 app.done_title = "WhatsForge has been removed".into();
-                app.done_lede =
-                    "WhatsApp is back to how it was. Restart it once to drop the last of it.".into();
+                app.done_lede = "Restart WhatsApp once to drop the last of it.".into();
                 app.show_hint = false;
                 app.page = Page::Done;
                 push(&app);
@@ -555,6 +624,19 @@ fn show(start: Start) -> anyhow::Result<()> {
 fn window_handle(window: &tao::window::Window) -> windows::Win32::Foundation::HWND {
     use tao::platform::windows::WindowExtWindows;
     windows::Win32::Foundation::HWND(window.hwnd() as _)
+}
+
+/// tao has no "centre on the active monitor" builder option, and a window that
+/// opens in the top-left corner looks broken.
+fn centre(window: &tao::window::Window) {
+    let Some(monitor) = window.current_monitor() else { return };
+    let screen = monitor.size();
+    let origin = monitor.position();
+    let size = window.outer_size();
+    window.set_outer_position(tao::dpi::PhysicalPosition::new(
+        origin.x + (screen.width as i32 - size.width as i32) / 2,
+        origin.y + (screen.height as i32 - size.height as i32) / 2,
+    ));
 }
 
 fn spawn_install(proxy: EventLoopProxy<Wake>, dir: PathBuf, autostart: bool) {

@@ -46,6 +46,19 @@ pub fn log_path() -> PathBuf {
     data_dir().join("logs").join("loader.log")
 }
 
+/// The latest configuration snapshot opened by the panel's native editor
+/// action. It is user data, kept outside the installed program directory so an
+/// update never overwrites it.
+pub fn config_preview_path() -> PathBuf {
+    data_dir().join("backups").join("whatsforge-config.json")
+}
+
+/// User-installed CSS themes. Files are discovered only from this direct folder;
+/// the loader never scans arbitrary locations or reads paths supplied by the page.
+pub fn themes_dir() -> PathBuf {
+    data_dir().join("themes")
+}
+
 /// WebView2's own scratch space for the installer window. Left to itself it
 /// creates `<exe>.WebView2` beside the executable, which means a stray folder in
 /// whatever directory the setup was downloaded to, and a window that refuses to

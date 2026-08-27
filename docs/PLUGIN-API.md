@@ -1,6 +1,6 @@
 # Plugin API
 
-> **Status: design specification.** This describes the interface WhatsForge is being built to. It is not implemented yet, and details will move as the first plugins are written against it.
+> **Status: implementation reference.** The first-party plugins use the narrower runtime surface in `packages/core/src/plugins/types.ts`; the older declarative examples below remain illustrative.
 
 A plugin is a single default-exported object. It declares what it needs and what it contributes; it does not go looking for things itself. That is what keeps plugins alive across WhatsApp releases — when WhatsApp changes, core changes, and plugins usually don't.
 
@@ -53,8 +53,8 @@ interface PluginDef {
     dependencies?: string[];           // other plugin names, started first
 
     permissions?: Permission[];        // see below — drives the risk badge and the consent prompt
-    minWhatsAppBuild?: number;         // refuse to load outside this range
-    maxWhatsAppBuild?: number;
+    accountRisk?: "none" | "low" | "critical"; // raises, never lowers, the derived risk tier
+    compatibility?(ctx: PluginContext): true | string | undefined; // reason to stay installed but inert
 
     settings?: SettingsSchema;
     hooks?: Hook[];
@@ -81,7 +81,7 @@ Declared, not requested at runtime. Core derives the plugin's risk badge from th
 | `messages:read` | observe incoming/outgoing messages in the current session | safe |
 | `messages:store` | persist message content locally | caution |
 | `chats:read` | read chat and contact metadata | safe |
-| `presence:write` | change what presence/typing/read signals this client sends | caution |
+| `presence:write` | change what presence/typing/read signals this client sends | **risky / critical warning** |
 | `messages:send` | send a message on the user's behalf | **risky** |
 | `messages:bulk` | send to more than one recipient | **refused in v1** |
 | `net:<host>` | network requests to one named host | caution |
@@ -90,7 +90,7 @@ Declared, not requested at runtime. Core derives the plugin's risk badge from th
 
 Rules core enforces, so plugins cannot get them wrong:
 
-- `messages:send` is off until the user confirms a plain-language prompt, and is rate-limited by a shared token bucket that no plugin can raise.
+- No first-party plugin requests `messages:send`; adding one requires a separate security review. The shipped plugins never call the outgoing message action.
 - `net:*` and `fs:*` must name a concrete host or folder. Wildcards are rejected at build time.
 - A plugin using an undeclared capability is stopped, not silently allowed.
 
@@ -116,11 +116,11 @@ type Find =
 find: { byName: "WAWebSendMsgChatAction" }
 ```
 
-It is also the form that makes a plugin auditable — a reviewer can read the name and know which part of WhatsApp is being touched, which matters when the permission being granted is access to someone's messages.
+It is also the form that makes a plugin auditable — a reviewer can read the name and know which part of WhatsApp is being touched, which matters when the permission being granted is access to someone's messages. The first-party plugins currently use narrowly scoped, guarded DOM selectors where a native anchor is not yet exposed; those selectors are treated as optional surfaces and are never allowed to become a dependency for the core app.
 
 `alias` points at core's curated map. Use it for anything more than one plugin needs, so that a WhatsApp rename is one fix in core rather than a fix in every plugin. `byProps`, `byCode`, `byStoreName` and `byComponent` are fallbacks — reach for them when a name has changed under you, then ask for an alias.
 
-Resolution is lazy: nothing is looked up until first use, and an unresolved find disables that plugin with an explanation in the WhatsForge panel rather than throwing.
+Resolution is lazy: nothing is looked up until first use, and an unresolved find returns `undefined`. A compatibility probe can use that result to keep the plugin installed but inert with an explanation in the panel rather than throwing.
 
 ## Changing behaviour: `hooks`
 
@@ -243,6 +243,13 @@ interface PluginContext {
 }
 ```
 
+The implementation context is safe to call at `document_start`: stylesheet
+insertion falls back to the document root and waits for the DOM if necessary;
+body classes, listeners, observers, and intervals are cleaned up and their
+runtime failures are contained to the plugin. Plugins should still guard their
+own user-triggered DOM work and treat missing WhatsApp capabilities as a normal
+inert state.
+
 ## Advanced: `patches`
 
 Rewrites a module's source before it first runs, in memory. Same idea as Vencord's patches.
@@ -255,7 +262,7 @@ patches: [{
 }]
 ```
 
-This is available because some things genuinely cannot be done by wrapping an export. It is not the default, and core does not use it, for one reason: a `match` that silently stops matching after a WhatsApp release is the single most common way a mod breaks. Prefer a hook. If you need a patch, pin `minWhatsAppBuild`/`maxWhatsAppBuild` and expect to maintain it.
+This is available because some things genuinely cannot be done by wrapping an export. It is not the default, and core does not use it, for one reason: a `match` that silently stops matching after a WhatsApp release is the single most common way a mod breaks. Prefer a hook. If you need a patch, add a capability probe and expect to maintain it; the first-party runtime does not use source patches for plugin behavior.
 
 Both hooks and patches operate on code already in memory. Neither modifies anything WhatsApp delivered, and neither adds a script element to the page.
 

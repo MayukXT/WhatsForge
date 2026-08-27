@@ -58,9 +58,9 @@ Open a terminal and run:
 It prints what it can see and needs no administrator rights:
 
 ```
-WhatsForge 0.1.0
+WhatsForge 0.1.3
   core in this binary  3385bee355e4
-  installed            yes  (0.1.0, C:\Users\you\AppData\Local\Programs\WhatsForge)
+  installed            yes  (0.1.3, C:\Users\you\AppData\Local\Programs\WhatsForge)
   starts with Windows  yes
   running              yes
   log                  C:\Users\you\AppData\Local\WhatsForge\logs\loader.log

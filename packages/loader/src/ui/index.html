@@ -5,29 +5,42 @@
 <meta name="color-scheme" content="light">
 <title>WhatsForge Setup</title>
 <style>
+/* Token names, radius scale and component anatomy follow shadcn/ui, hand-written
+   as plain CSS. This whole file is one string compiled into the Rust binary, so
+   there is no build step to run Tailwind or React through — but there is no
+   reason to invent a second naming scheme either. */
 :root {
-    --canvas: #f7f7f5;
-    --surface: #ffffff;
-    --text: #1c2b24;
-    --muted: #5e6b64;
+    --background: #f7f7f5;
+    --foreground: #1c2b24;
+    --card: #ffffff;
+    --muted: #f1f2ef;
+    --muted-foreground: #5e6b64;
+    --primary: #2a3238;
+    --primary-hover: #3a444b;
+    --primary-active: #232a2f;
+    --primary-foreground: #ffffff;
     --border: #e4e6e3;
-    --accent: #2a3238;
-    --accent-hover: #3a444b;
-    --danger: #a24b42;
-    --ok: #1f8b3a;
+    --input: #d5d9d3;
+    --ring: #2a3238;
+    --destructive: #a24b42;
+    --destructive-soft: #fbf1f0;
+    --success: #1f8b3a;
+
     --radius: 8px;
+    --radius-md: 6px;
+    --radius-sm: 4px;
+
+    /* Nothing eases in: an arriving element decelerates. */
+    --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
 }
 
 * { box-sizing: border-box; }
 
-html, body {
-    height: 100%;
-    margin: 0;
-}
+html, body { height: 100%; margin: 0; }
 
 body {
-    background: var(--canvas);
-    color: var(--text);
+    background: var(--background);
+    color: var(--foreground);
     font-family: "Segoe UI Variable Display", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
     font-size: 14px;
     line-height: 1.45;
@@ -44,68 +57,50 @@ body {
    the mousedown goes to Rust and tao does the dragging. */
 header {
     flex: 0 0 auto;
-    height: 44px;
+    height: 40px;
     display: flex;
     align-items: center;
     justify-content: flex-end;
     padding: 0 6px 0 16px;
 }
 
-#close {
-    width: 38px;
-    height: 30px;
-    border: 0;
-    border-radius: 6px;
-    background: transparent;
-    color: var(--muted);
-    font-size: 15px;
-    line-height: 1;
-    cursor: pointer;
-}
-#close:hover { background: #eceeeb; color: var(--text); }
-#close:active { background: #e2e5e1; }
-
 main {
     flex: 1 1 auto;
     overflow-y: auto;
-    padding: 4px 32px 0;
+    padding: 0 28px;
 }
 
 footer {
     flex: 0 0 auto;
-    padding: 20px 32px 28px;
+    padding: 20px 28px 24px;
     display: flex;
     align-items: center;
-    gap: 12px;
+    gap: 8px;
 }
 footer .spacer { flex: 1 1 auto; }
 
-.brand { display: flex; align-items: center; gap: 14px; margin-bottom: 26px; }
-.brand img { width: 52px; height: 52px; }
-.brand h1 { margin: 0; font-size: 21px; font-weight: 600; letter-spacing: -0.01em; }
-.brand p { margin: 2px 0 0; color: var(--muted); font-size: 13px; }
+.brand { display: flex; align-items: center; gap: 12px; margin: 0 0 22px; }
+.brand img { width: 44px; height: 44px; }
+.brand h1 { margin: 0; font-size: 18px; font-weight: 600; letter-spacing: -0.01em; }
+.brand p { margin: 1px 0 0; color: var(--muted-foreground); font-size: 13px; }
 
-h2 {
-    margin: 0 0 6px;
-    font-size: 17px;
-    font-weight: 600;
-    letter-spacing: -0.01em;
-}
+h2 { margin: 0 0 6px; font-size: 16px; font-weight: 600; letter-spacing: -0.01em; }
 
-.lede { margin: 0 0 22px; color: var(--muted); }
+/* One line, at most, per page. */
+.lede { margin: 0 0 18px; color: var(--muted-foreground); font-size: 13px; }
 
 .label {
     display: block;
-    margin-bottom: 7px;
-    font-size: 12px;
+    margin: 0 0 6px;
+    font-size: 11px;
     font-weight: 600;
-    letter-spacing: 0.02em;
+    letter-spacing: 0.04em;
     text-transform: uppercase;
-    color: var(--muted);
+    color: var(--muted-foreground);
 }
 
 .card {
-    background: var(--surface);
+    background: var(--card);
     border: 1px solid var(--border);
     border-radius: var(--radius);
     overflow: hidden;
@@ -114,29 +109,31 @@ h2 {
 .row {
     display: flex;
     align-items: center;
-    gap: 12px;
-    padding: 11px 14px;
+    gap: 10px;
+    min-height: 44px;
+    padding: 8px 12px;
     border-top: 1px solid var(--border);
 }
 .row:first-child { border-top: 0; }
 .row .name { flex: 1 1 auto; }
-.row .value { color: var(--muted); font-variant-numeric: tabular-nums; }
+.row .value { color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+.row .acts { display: flex; gap: 6px; margin-left: 2px; }
 
 /* Status marks carry a shape as well as a colour: colour-only state is
    unreadable for a good number of people, and grey-on-white is subtle. */
 .mark {
     flex: 0 0 auto;
-    width: 18px;
-    height: 18px;
+    width: 16px;
+    height: 16px;
     display: grid;
     place-items: center;
     font-size: 12px;
     line-height: 1;
 }
-.mark.ok { color: var(--ok); }
-.mark.pending { color: var(--muted); }
-.mark.bad { color: var(--danger); }
-.mark.busy { color: var(--muted); animation: spin 900ms linear infinite; }
+.mark.ok { color: var(--success); }
+.mark.pending { color: var(--muted-foreground); }
+.mark.bad { color: var(--destructive); }
+.mark.busy { color: var(--muted-foreground); animation: spin 900ms linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
 .field { display: flex; gap: 8px; align-items: stretch; }
@@ -144,11 +141,13 @@ h2 {
 .path {
     flex: 1 1 auto;
     min-width: 0;
-    padding: 9px 12px;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    color: var(--text);
+    height: 36px;
+    display: flex;
+    align-items: center;
+    padding: 0 12px;
+    background: var(--card);
+    border: 1px solid var(--input);
+    border-radius: var(--radius-md);
     font-size: 13px;
     white-space: nowrap;
     overflow: hidden;
@@ -158,189 +157,167 @@ h2 {
 }
 
 button {
-    font: inherit;
-    border-radius: var(--radius);
-    cursor: pointer;
-    transition: background-color 90ms linear, border-color 90ms linear;
-}
-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-button:disabled { cursor: default; opacity: 0.5; }
-
-.secondary {
-    padding: 9px 16px;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    color: var(--text);
-}
-.secondary:hover:not(:disabled) { background: #f2f3f1; }
-.secondary:active:not(:disabled) { background: #e9ebe8; }
-
-.primary {
-    padding: 10px 22px;
-    background: var(--accent);
-    border: 1px solid var(--accent);
-    color: #fff;
-    font-weight: 600;
     display: inline-flex;
     align-items: center;
-    gap: 9px;
-}
-.primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
-.primary:active:not(:disabled) { background: #232a2f; }
-
-.link {
-    padding: 6px 2px;
+    justify-content: center;
+    gap: 8px;
+    height: 36px;
+    padding: 0 14px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-md);
     background: none;
-    border: 0;
-    color: var(--muted);
-    text-decoration: underline;
-    text-underline-offset: 3px;
-}
-.link:hover { color: var(--text); }
-.link.danger { color: var(--danger); }
-
-.check {
-    display: flex;
-    gap: 11px;
-    align-items: flex-start;
-    margin: 20px 0 0;
+    font: inherit;
+    font-weight: 500;
+    white-space: nowrap;
     cursor: pointer;
+    transition: background-color 120ms var(--ease-out),
+                border-color 120ms var(--ease-out),
+                color 120ms var(--ease-out),
+                transform 120ms var(--ease-out);
 }
+button:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+button:disabled { cursor: default; opacity: 0.5; }
+button:active:not(:disabled) { transform: scale(0.97); }
+
+.primary { background: var(--primary); border-color: var(--primary); color: var(--primary-foreground); font-weight: 600; }
+.primary:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); }
+.primary:active:not(:disabled) { background: var(--primary-active); }
+.primary.danger { background: var(--destructive); border-color: var(--destructive); }
+.primary.danger:hover:not(:disabled) { background: #b0554b; border-color: #b0554b; }
+.primary.danger:active:not(:disabled) { background: #93433b; }
+
+.outline { background: var(--card); border-color: var(--border); color: var(--foreground); }
+.outline:hover:not(:disabled) { background: var(--muted); }
+
+.ghost { color: var(--muted-foreground); }
+.ghost:hover:not(:disabled) { background: var(--muted); color: var(--foreground); }
+.ghost.danger { color: var(--destructive); }
+.ghost.danger:hover:not(:disabled) { background: var(--destructive-soft); color: var(--destructive); }
+
+.sm { height: 28px; padding: 0 10px; font-size: 13px; border-radius: var(--radius-sm); }
+
+#close { width: 34px; height: 28px; padding: 0; color: var(--muted-foreground); font-size: 14px; }
+#close:hover { background: var(--muted); color: var(--foreground); }
+
+.check { display: flex; gap: 10px; align-items: center; margin: 16px 0 0; cursor: pointer; }
 .check input {
     appearance: none;
     flex: 0 0 auto;
-    width: 17px;
-    height: 17px;
-    margin: 1px 0 0;
-    background: var(--surface);
-    border: 1px solid #c8ccc7;
-    border-radius: 4px;
+    width: 16px;
+    height: 16px;
+    background: var(--card);
+    border: 1px solid var(--input);
+    border-radius: var(--radius-sm);
     cursor: pointer;
+    transition: background-color 120ms var(--ease-out), border-color 120ms var(--ease-out);
 }
-.check input:checked {
-    background: var(--accent);
-    border-color: var(--accent);
-}
+.check input:checked { background: var(--primary); border-color: var(--primary); }
 .check input:checked::after {
     content: "";
     display: block;
-    width: 9px;
-    height: 5px;
+    width: 8px;
+    height: 4px;
     margin: 3px 0 0 3px;
-    border: 2px solid #fff;
+    border: 2px solid var(--primary-foreground);
     border-top: 0;
     border-right: 0;
     transform: rotate(-45deg);
 }
-.check input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.check .text { font-size: 13px; }
-.check .text .hint { display: block; color: var(--muted); font-size: 12px; }
+.check input:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+.check span { font-size: 13px; }
 
-details { margin-top: 18px; }
-summary {
-    cursor: pointer;
-    color: var(--muted);
-    font-size: 13px;
-    list-style: none;
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-    padding: 3px 0;
-}
-summary::-webkit-details-marker { display: none; }
-summary::before {
-    content: "";
-    width: 5px;
-    height: 5px;
-    border-right: 1.5px solid currentColor;
-    border-bottom: 1.5px solid currentColor;
-    transform: rotate(-45deg);
-    transition: transform 120ms ease;
-}
-details[open] summary::before { transform: rotate(45deg); }
-summary:hover { color: var(--text); }
-details ul { margin: 10px 0 0; padding-left: 20px; color: var(--muted); font-size: 13px; }
-details li { margin-bottom: 6px; }
-
-.note {
-    margin: 18px 0 0;
-    padding: 12px 14px;
-    background: #f1f3f0;
-    border-radius: var(--radius);
-    color: var(--muted);
-    font-size: 12.5px;
-}
-.note.bad {
-    background: #fbf1f0;
+.alert {
+    margin: 16px 0 0;
+    padding: 11px 13px;
+    background: var(--destructive-soft);
+    border: 1px solid #f0dcda;
+    border-radius: var(--radius-md);
     color: #7d3b34;
+    font-size: 13px;
 }
 
-.step { display: flex; gap: 12px; align-items: center; padding: 9px 0; font-size: 13.5px; }
+.step { display: flex; gap: 10px; align-items: center; padding: 8px 0; font-size: 13.5px; }
 .step .name { flex: 1 1 auto; }
-.step.idle { color: var(--muted); }
-.step .detail { color: var(--muted); font-size: 12.5px; }
+.step.idle { color: var(--muted-foreground); }
+.step .detail { color: var(--muted-foreground); font-size: 12.5px; }
 
 .done-mark {
-    width: 56px;
-    height: 56px;
-    margin: 0 0 20px;
+    width: 44px;
+    height: 44px;
+    margin: 0 0 16px;
     display: grid;
     place-items: center;
     border-radius: 50%;
     background: #eef4ef;
-    color: var(--ok);
-    font-size: 26px;
+    color: var(--success);
+    font-size: 21px;
 }
 
+/* A little mock of WhatsApp's rail, so "look for the W" has something to point
+   at before the user goes hunting. */
 .rail-hint {
     display: flex;
-    gap: 14px;
+    gap: 12px;
     align-items: center;
-    margin-top: 20px;
-    padding: 14px;
-    background: var(--surface);
+    margin-top: 18px;
+    padding: 12px;
+    background: var(--card);
     border: 1px solid var(--border);
     border-radius: var(--radius);
+    font-size: 13px;
 }
-/* A little mock of WhatsApp's rail, so "look for the W" has something to
-   point at before the user goes hunting. */
 .rail-mock {
     flex: 0 0 auto;
-    width: 46px;
-    padding: 7px 0;
-    border-radius: 6px;
-    background: #f0f2ef;
+    width: 42px;
+    padding: 6px 0;
+    border-radius: var(--radius-md);
+    background: var(--muted);
     display: flex;
     flex-direction: column;
     align-items: center;
     gap: 5px;
 }
-.rail-mock i { width: 18px; height: 18px; border-radius: 5px; background: #d8dcd7; }
-.rail-mock .w {
+.rail-mock i { width: 16px; height: 16px; border-radius: 4px; background: #d8dcd7; }
+.rail-mock .forge-mark {
     display: grid;
     place-items: center;
     width: 24px;
     height: 24px;
-    border-radius: 6px;
-    background: var(--accent);
-    color: #fff;
-    font-size: 13px;
-    font-weight: 800;
-    letter-spacing: -0.03em;
+    border-radius: var(--radius-md);
+    background: #111b21;
+    color: #00a884;
 }
-.rail-hint p { margin: 0; font-size: 13px; }
-.rail-hint p .muted { display: block; color: var(--muted); font-size: 12.5px; margin-top: 3px; }
+.rail-mock .forge-mark svg {
+    width: 18px;
+    height: 18px;
+}
+.rail-hint p { margin: 0; }
 
 /* Sections and footer buttons are shown by adding/removing `hidden`, and both
    carry a `display` of their own — so this needs to win on specificity rather
    than with !important. */
 section[hidden], button[hidden], div[hidden] { display: none; }
+
+/* An installer is seen once, so a little arrival is worth it. Going from
+   display:none restarts the animation, which is exactly the page change. */
+#content > section:not([hidden]) { animation: rise 200ms var(--ease-out) both; }
+.card.fresh .row { animation: rise 200ms var(--ease-out) both; animation-delay: calc(var(--i) * 45ms); }
+@keyframes rise {
+    from { opacity: 0; transform: translateY(4px); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    #content > section, .card.fresh .row { animation: none; }
+    button, .check input { transition: none; }
+    button:active:not(:disabled) { transform: none; }
+}
 </style>
 </head>
 <body>
-<header><button type="button" id="close" title="Close" aria-label="Close">&#10005;</button></header>
+<header><button type="button" id="close" class="ghost" title="Close" aria-label="Close">&#10005;</button></header>
 
 <main>
+    <div id="content">
     <div class="brand">
         <img id="logo" alt="">
         <div>
@@ -353,99 +330,90 @@ section[hidden], button[hidden], div[hidden] { display: none; }
     <section id="page-ready" hidden>
         <div class="card" id="facts"></div>
 
-        <div style="margin-top:22px">
+        <div style="margin-top:18px">
             <span class="label">Install to</span>
             <div class="field">
                 <div class="path" id="dir"></div>
-                <button type="button" class="secondary" id="change">Change…</button>
+                <button type="button" class="outline" id="change">Change</button>
             </div>
         </div>
 
         <label class="check">
             <input type="checkbox" id="autostart" checked>
-            <span class="text">Start WhatsForge when I sign in
-                <span class="hint">Plugins only work while WhatsForge is running.</span></span>
+            <span>Start when I sign in</span>
         </label>
-
-        <details>
-            <summary>What this changes on your PC</summary>
-            <ul>
-                <li>Copies WhatsForge into the folder above. Nothing of WhatsApp's own is modified.</li>
-                <li>Turns on a WhatsApp-only Windows setting that lets WhatsForge connect to it.
-                    Windows asks your permission once for this.</li>
-                <li>Adds WhatsForge to your startup list, if you left the box above ticked.</li>
-            </ul>
-        </details>
-
-        <div class="note" id="ready-note"></div>
     </section>
 
     <!-- 2. Working -->
     <section id="page-work" hidden>
         <h2 id="work-title">Installing</h2>
-        <p class="lede" id="work-lede">This takes a few seconds.</p>
         <div id="steps"></div>
-        <div class="note bad" id="work-error" hidden></div>
+        <div class="alert" id="work-error" hidden></div>
     </section>
 
     <!-- 3. Restart WhatsApp -->
     <section id="page-restart" hidden>
-        <h2>WhatsApp needs to restart</h2>
-        <p class="lede">WhatsForge is installed. WhatsApp picks it up the next time it starts —
-            restarting now takes about five seconds and your chats are not touched.</p>
-        <div class="note">Your session stays signed in. This closes the WhatsApp window and opens it again.</div>
+        <h2>One more step</h2>
+        <p class="lede">WhatsApp restarts in about five seconds and stays signed in.</p>
     </section>
 
     <!-- 4. Done -->
     <section id="page-done" hidden>
         <div class="done-mark">&#10003;</div>
         <h2 id="done-title">WhatsForge is ready</h2>
-        <p class="lede" id="done-lede">It runs quietly in the background and starts with Windows.</p>
+        <p class="lede" id="done-lede"></p>
         <div class="rail-hint" id="done-hint">
-            <div class="rail-mock"><i></i><i></i><i></i><span class="w">W</span></div>
-            <p>Look for the bold <strong>W</strong> in WhatsApp's sidebar.
-                <span class="muted">It sits just above your profile picture.</span></p>
+            <div class="rail-mock">
+                <i></i><i></i><i></i>
+                <div class="forge-mark" title="WhatsForge">
+                    <svg viewBox="56 32 402 446" fill="currentColor" aria-hidden="true">
+                        <path d="M 425.30 340.97 A 1.11 1.10 -74.6 0 0 424.11 341.65 Q 418.59 355.23 411.54 367.62 A 1.51 1.50 -53.2 0 0 411.80 369.45 Q 419.96 377.31 425.91 382.89 Q 428.24 385.08 426.24 387.74 C 416.15 401.18 408.56 410.01 395.32 425.40 C 393.71 427.27 392.12 428.14 390.06 426.43 Q 381.35 419.20 372.98 412.97 A 0.95 0.95 0.0 0 0 371.87 412.95 L 353.45 425.78 A 2.12 2.11 -28.9 0 0 352.71 428.33 Q 358.19 441.32 359.79 445.48 C 361.34 449.53 359.50 449.80 356.08 451.65 Q 337.49 461.69 318.56 469.07 Q 316.57 469.84 315.44 469.81 A 1.80 1.78 -16.3 0 1 314.03 469.05 L 300.83 450.08 A 0.68 0.67 75.0 0 0 300.34 449.79 Q 298.41 449.63 295.19 450.42 Q 284.76 452.98 280.47 453.90 A 1.57 1.56 -1.1 0 0 279.25 455.16 L 275.86 474.26 A 2.90 2.89 -87.2 0 1 273.23 476.65 Q 250.77 478.38 228.50 475.51 Q 225.82 475.17 225.75 473.02 Q 225.42 462.88 224.72 452.22 A 1.15 1.14 -84.6 0 0 223.88 451.20 L 202.18 445.41 A 1.72 1.71 27.2 0 0 200.41 445.97 L 185.97 463.43 A 2.44 2.43 -58.6 0 1 183.14 464.12 Q 172.11 459.47 160.89 453.33 Q 147.10 445.78 137.29 439.48 Q 135.69 438.45 136.75 436.00 Q 140.11 428.26 144.95 415.67 A 0.77 0.77 0.0 0 0 144.77 414.86 L 122.87 392.96 A 1.29 1.29 0.0 0 0 121.42 392.69 Q 111.58 397.13 102.24 402.24 Q 100.02 403.45 98.32 402.37 A 3.41 3.35 -89.5 0 1 97.20 401.21 L 71.28 356.99 A 2.18 2.18 0.0 0 1 71.83 354.17 L 91.80 338.80 A 1.44 1.43 62.8 0 0 92.29 337.26 L 83.83 309.07 A 1.87 1.86 -5.4 0 0 82.24 307.76 Q 73.36 306.84 59.12 305.15 C 55.53 304.72 56.02 302.54 56.11 299.34 Q 56.83 272.11 57.51 252.17 A 2.02 2.00 -2.9 0 1 59.27 250.24 L 84.63 247.04 A 1.98 1.97 -87.5 0 0 86.30 245.51 Q 89.78 229.90 95.03 215.26 A 1.49 1.48 -60.7 0 0 94.57 213.61 Q 85.67 206.37 77.22 199.84 C 74.66 197.87 75.65 196.11 77.20 193.77 Q 96.76 164.21 103.27 153.75 Q 105.03 150.91 108.04 152.68 Q 123.53 161.78 129.86 165.59 A 1.34 1.33 -50.9 0 0 131.46 165.42 L 154.35 144.22 A 1.03 1.02 57.6 0 0 154.60 143.08 L 145.87 121.01 A 0.90 0.86 38.0 0 1 145.81 120.60 Q 146.00 118.31 148.26 117.45 C 162.91 111.89 179.27 104.89 195.17 96.67 Q 197.92 95.25 199.69 98.07 Q 206.01 108.16 212.11 117.12 A 1.88 1.86 -24.3 0 0 214.14 117.88 L 243.29 110.19 A 1.98 1.97 75.5 0 1 245.71 111.62 Q 246.03 112.90 246.06 115.24 Q 246.17 122.51 244.71 129.95 Q 242.28 142.38 232.70 148.42 C 225.64 152.87 215.94 154.27 207.56 158.06 Q 150.02 184.14 130.80 242.98 Q 122.87 267.27 125.28 294.10 Q 127.60 319.85 140.43 343.25 Q 155.47 370.70 181.91 389.02 C 217.07 413.37 260.71 420.36 301.44 406.87 C 352.63 389.92 392.47 342.75 394.42 287.54 Q 395.28 263.18 385.58 241.11 A 4.84 4.81 43.6 0 1 385.48 237.52 Q 393.65 215.47 380.79 195.21 C 376.78 188.89 372.00 182.91 366.47 177.45 A 3.76 3.69 -76.8 0 1 365.50 175.85 Q 364.46 172.52 363.37 168.07 Q 360.65 157.02 355.58 147.66 Q 354.22 145.16 356.33 143.62 Q 368.94 134.42 370.36 133.32 Q 372.38 131.77 378.07 128.04 A 2.37 2.37 0.0 0 1 381.05 128.35 L 412.73 160.02 A 2.40 2.39 -47.7 0 1 412.88 163.24 L 401.28 177.27 A 1.57 1.57 0.0 0 0 401.13 179.06 L 413.62 200.70 A 2.09 2.08 -22.2 0 0 415.95 201.67 L 436.66 196.20 A 2.40 2.39 73.7 0 1 439.54 197.78 Q 446.21 218.38 450.51 233.68 C 451.30 236.49 452.50 239.39 453.27 242.25 Q 454.02 245.06 451.22 245.97 Q 449.69 246.47 433.61 252.81 A 2.15 2.15 0.0 0 0 432.26 255.08 Q 433.91 267.99 434.25 282.10 A 1.44 1.44 0.0 0 0 435.30 283.46 Q 446.26 286.61 455.49 289.00 Q 457.73 289.58 457.41 291.75 Q 454.23 313.30 448.60 341.30 Q 448.17 343.47 445.74 343.29 Q 437.02 342.67 425.30 340.97 Z M 64.40 285.54 L 64.33 288.46 L 64.17 296.87 A 0.89 0.88 4.0 0 0 64.95 297.76 L 89.02 300.70 A 0.66 0.50 52.8 0 1 89.20 300.75 Q 90.83 301.56 91.28 303.46 Q 96.30 324.68 101.32 337.50 Q 102.60 340.77 99.85 342.80 Q 94.25 346.94 81.83 356.52 A 1.22 1.22 0.0 0 0 81.52 358.09 L 101.40 392.51 A 0.85 0.84 -27.7 0 0 102.51 392.85 L 122.17 383.34 A 1.80 1.76 40.1 0 1 123.48 383.24 Q 125.22 383.76 126.31 384.95 Q 138.49 398.23 152.69 410.20 C 154.32 411.58 155.06 412.66 154.22 414.71 Q 149.97 424.95 147.86 429.88 Q 146.76 432.45 146.40 434.91 A 1.11 1.10 -70.2 0 0 146.92 436.02 Q 164.38 446.73 181.24 454.62 A 1.66 1.66 0.0 0 0 183.20 454.19 Q 186.14 450.72 197.10 437.59 Q 198.69 435.70 201.44 436.59 Q 215.06 441.05 229.57 444.19 Q 232.43 444.81 232.62 447.73 Q 233.14 455.86 233.58 467.23 A 1.01 1.00 -89.0 0 0 234.50 468.19 Q 251.64 469.67 267.52 468.94 A 1.57 1.56 2.9 0 0 269.00 467.61 Q 270.19 460.10 271.94 451.82 C 272.40 449.65 272.47 447.58 275.06 447.00 Q 287.58 444.23 301.39 440.83 A 3.59 3.58 -24.2 0 1 305.18 442.26 L 317.41 459.82 A 0.97 0.96 -25.8 0 0 318.49 460.19 Q 324.67 458.23 333.24 454.19 Q 344.32 448.96 350.35 445.87 A 0.97 0.97 0.0 0 0 350.80 444.63 Q 347.50 436.76 343.34 426.16 Q 342.35 423.64 344.51 422.24 Q 358.49 413.10 370.25 403.72 C 372.56 401.88 373.76 403.18 375.57 404.62 Q 389.25 415.54 390.71 416.74 A 1.27 1.26 39.4 0 0 392.49 416.57 L 416.62 387.41 A 1.62 1.62 0.0 0 0 416.51 385.23 Q 409.47 378.18 402.53 371.46 Q 401.08 370.05 402.22 367.99 Q 409.02 355.70 413.29 346.82 C 415.34 342.56 417.14 337.33 418.57 334.26 A 2.50 2.49 15.1 0 1 421.06 332.83 L 440.37 334.65 A 1.54 1.54 0.0 0 0 442.03 333.39 L 448.59 296.41 A 1.27 1.27 0.0 0 0 447.67 294.96 L 427.59 289.61 A 1.81 1.81 0.0 0 1 426.25 287.90 C 426.10 280.89 426.03 274.64 425.25 267.85 Q 424.55 261.71 423.48 249.74 A 1.81 1.79 -13.5 0 1 424.61 247.91 L 442.27 240.92 A 2.01 2.01 0.0 0 0 443.46 238.47 L 433.80 206.31 A 1.25 1.24 -15.4 0 0 432.29 205.46 L 412.13 210.78 A 2.33 2.32 -22.1 0 1 409.51 209.68 Q 407.81 206.67 402.24 196.76 Q 399.69 192.21 392.53 181.97 Q 391.40 180.35 390.91 179.36 A 1.97 1.95 -38.6 0 1 391.16 177.23 L 402.52 163.50 A 1.74 1.74 0.0 0 0 402.41 161.16 L 379.33 138.08 A 0.84 0.84 0.0 0 0 378.28 137.97 Q 372.45 141.76 365.85 146.63 Q 364.26 147.81 365.29 149.92 Q 370.13 159.81 372.06 170.86 A 3.75 3.69 -73.2 0 0 373.12 172.87 C 387.88 187.29 400.49 208.49 396.19 229.74 Q 395.48 233.26 394.23 238.00 A 4.44 4.39 42.2 0 0 394.38 240.76 C 398.59 251.52 401.53 263.43 402.24 275.40 Q 404.01 305.34 392.71 332.44 Q 383.49 354.54 368.54 371.56 C 350.64 391.95 326.45 407.88 300.16 415.64 Q 256.33 428.60 212.56 413.61 Q 201.00 409.65 189.53 403.12 C 164.52 388.90 144.48 368.88 131.35 343.17 Q 122.60 326.03 119.05 307.71 Q 115.91 291.55 117.15 272.46 C 119.22 240.50 132.94 209.51 154.32 186.32 Q 181.78 156.55 222.39 144.57 C 233.41 141.31 238.09 131.57 237.71 120.74 A 0.75 0.75 0.0 0 0 236.77 120.05 L 210.73 126.92 A 2.45 2.45 0.0 0 1 208.05 125.88 L 195.93 107.20 A 1.46 1.45 -28.7 0 0 194.10 106.67 C 187.69 109.65 181.63 112.98 174.55 115.92 Q 164.40 120.13 156.43 123.33 A 0.87 0.85 -18.8 0 0 155.92 124.35 Q 156.58 126.86 158.32 130.15 A 0.05 0.01 58.3 0 0 158.33 130.18 L 164.03 144.39 A 2.29 2.28 -32.4 0 1 163.46 146.91 L 133.63 174.55 A 2.79 2.77 38.6 0 1 130.35 174.91 L 108.89 162.52 A 1.06 1.05 33.9 0 0 107.54 162.78 Q 105.08 165.91 101.38 172.02 C 97.28 178.78 90.96 187.76 86.80 194.06 C 85.11 196.62 86.42 196.92 88.47 198.56 Q 94.95 203.77 101.66 208.92 Q 102.38 209.47 103.76 210.81 A 2.27 2.26 32.6 0 1 104.30 213.24 Q 97.18 231.93 93.42 251.38 Q 92.94 253.85 91.05 254.10 Q 78.76 255.71 66.35 257.15 A 0.83 0.83 0.0 0 0 65.61 257.94 L 64.40 285.54 Z"/>
+                        <path fill-rule="evenodd" d="M 252.07 137.00 Q 253.34 138.39 253.96 140.85 Q 258.74 159.80 252.56 177.81 C 249.18 187.65 246.20 193.00 240.86 203.15 Q 240.70 203.47 240.82 203.97 A 0.33 0.33 0.0 0 0 241.30 204.18 C 263.20 191.86 269.01 163.48 264.49 140.73 Q 263.70 136.79 259.53 121.73 Q 256.07 109.21 260.15 98.34 C 263.42 89.63 270.67 82.44 277.71 76.78 A 0.45 0.45 0.0 0 1 278.43 77.19 C 276.72 89.13 275.65 99.04 282.38 109.36 Q 282.81 110.03 283.31 110.19 A 0.66 0.66 0.0 0 0 284.13 109.30 Q 283.29 107.36 282.92 104.31 C 280.88 87.18 285.74 69.45 297.52 56.87 Q 305.29 48.55 315.93 42.92 Q 327.74 36.66 341.39 32.62 A 0.92 0.92 0.0 0 1 342.50 33.85 Q 342.14 34.74 341.18 35.68 Q 333.11 43.59 326.86 52.87 C 317.83 66.29 315.21 82.16 317.08 97.77 A 0.91 0.91 0.0 0 0 318.49 98.41 Q 322.10 96.00 326.16 94.81 C 328.25 94.20 330.02 95.15 329.22 97.48 Q 325.26 108.94 328.38 120.10 Q 329.16 122.88 334.18 130.41 C 337.58 135.49 342.72 141.07 346.33 147.41 C 359.59 170.67 361.01 197.75 349.36 222.06 C 345.38 230.38 338.18 239.07 333.69 245.44 Q 327.33 254.47 323.61 262.61 Q 322.80 264.38 322.28 266.77 A 0.79 0.79 0.0 0 0 323.28 267.69 Q 345.44 261.13 357.57 241.85 Q 361.76 235.20 364.54 228.48 A 0.75 0.75 0.0 0 1 365.91 228.44 Q 374.98 247.22 375.29 267.76 Q 375.71 295.41 361.90 319.20 Q 361.42 320.03 356.88 327.79 A 0.57 0.57 0.0 0 0 357.53 328.62 L 365.66 326.17 A 1.21 1.20 87.8 0 1 367.18 327.58 Q 365.52 335.13 362.05 341.55 C 343.06 376.66 304.39 396.55 265.41 396.68 Q 237.80 396.78 212.62 385.15 C 173.94 367.29 144.17 329.51 144.39 285.36 Q 144.57 249.37 168.81 221.51 Q 180.50 208.06 194.08 198.83 Q 207.32 189.81 214.56 184.82 Q 229.75 174.33 240.74 159.52 Q 248.13 149.56 251.52 137.13 A 0.33 0.32 31.3 0 1 252.07 137.00 Z M 274.19 160.27 L 274.10 162.21 L 273.92 163.54 L 273.78 164.43 Q 272.19 177.64 266.43 188.93 C 259.39 202.73 245.20 214.99 229.16 214.88 A 1.81 1.80 -81.3 0 1 227.45 212.55 Q 228.08 210.47 229.57 207.81 Q 232.34 202.86 237.54 193.79 Q 244.33 181.97 247.76 168.90 C 248.21 167.17 248.67 163.89 248.71 162.51 A 0.42 0.42 0.0 0 0 247.99 162.21 Q 245.78 164.54 245.14 165.43 Q 234.96 179.69 219.39 190.64 Q 208.57 198.26 200.31 203.98 C 184.66 214.83 170.83 228.79 161.89 246.06 Q 154.30 260.74 152.90 276.06 Q 151.10 295.67 156.74 312.85 Q 168.72 349.36 202.14 370.63 C 238.89 394.02 287.39 395.50 324.17 371.40 C 337.27 362.82 348.29 351.14 355.31 337.55 A 0.81 0.81 0.0 0 0 354.54 336.37 C 350.20 336.68 345.79 336.76 342.01 335.27 A 0.65 0.64 -58.8 0 1 341.76 334.24 C 363.22 310.00 371.89 279.55 364.75 247.83 A 0.81 0.81 0.0 0 0 363.32 247.50 C 361.02 250.40 358.96 253.71 356.40 256.38 Q 342.01 271.36 320.96 275.94 Q 317.70 276.65 314.51 276.48 A 1.71 1.70 -88.3 0 1 312.89 274.75 C 312.93 271.09 314.37 265.19 315.95 261.34 C 320.98 249.09 326.82 241.30 336.08 228.35 C 353.63 203.82 353.11 169.94 335.34 145.38 C 330.71 138.99 324.03 131.49 321.24 124.54 Q 318.54 117.80 318.52 109.50 A 0.63 0.63 0.0 0 0 317.58 108.96 L 313.37 111.39 A 1.76 1.75 68.4 0 1 310.78 110.27 Q 307.79 97.56 308.33 83.97 Q 308.99 67.59 317.16 52.75 A 0.47 0.46 15.1 0 0 316.76 52.06 Q 316.26 52.05 315.55 52.50 Q 296.36 64.73 291.77 85.61 C 290.27 92.39 290.30 102.76 291.16 109.36 Q 291.73 113.65 294.22 122.15 A 0.78 0.78 0.0 0 1 293.38 123.15 C 279.25 121.46 271.73 109.89 270.37 96.65 A 0.52 0.51 59.8 0 0 269.44 96.40 Q 267.90 98.62 267.10 101.88 Q 265.07 110.17 267.56 119.63 Q 270.30 130.06 272.58 140.57 Q 274.70 150.37 274.19 160.27 Z"/>
+                        <path d="M 290.97 313.63 Q 284.19 322.61 282.09 325.09 C 277.31 330.74 271.05 330.58 264.82 327.18 Q 244.67 316.21 228.68 300.00 Q 226.34 297.63 222.94 292.99 C 212.42 278.61 231.23 277.58 231.32 267.69 Q 231.34 265.75 228.94 261.70 Q 222.28 250.46 218.26 242.63 C 214.50 235.29 206.50 238.76 201.26 242.26 C 190.93 249.15 185.63 261.24 189.44 273.54 C 190.26 276.17 191.26 279.73 192.67 282.84 Q 198.48 295.65 208.75 308.24 Q 223.69 326.57 241.17 338.06 Q 247.71 342.35 253.09 345.37 C 271.88 355.90 303.98 365.94 319.38 344.14 C 324.96 336.25 326.55 326.68 316.60 321.46 Q 303.93 314.82 301.86 313.92 C 297.99 312.25 293.39 310.43 290.97 313.63 Z"/>
+                    </svg>
+                </div>
+            </div>
+            <p>Look for the <strong>WhatsForge icon</strong> in WhatsApp's left sidebar rail.</p>
         </div>
     </section>
 
     <!-- 5. Already installed -->
     <section id="page-installed" hidden>
-        <h2>WhatsForge is installed</h2>
-        <p class="lede" id="installed-lede"></p>
         <div class="card" id="installed-facts"></div>
+        <div style="margin-top:18px">
+            <span class="label">Installed in</span>
+            <div class="path" id="installed-dir"></div>
+        </div>
         <label class="check">
             <input type="checkbox" id="autostart2">
-            <span class="text">Start WhatsForge when I sign in
-                <span class="hint">Plugins only work while WhatsForge is running.</span></span>
+            <span>Start when I sign in</span>
         </label>
+        <div class="alert" id="installed-error" hidden></div>
     </section>
 
     <!-- 6. Uninstall confirmation -->
     <section id="page-remove" hidden>
         <h2>Remove WhatsForge?</h2>
-        <p class="lede">This puts everything back the way it was.</p>
+        <p class="lede">Your WhatsApp, chats and account are untouched.</p>
         <div class="card">
             <div class="row"><span class="mark pending">&#8722;</span><span class="name">The WhatsForge folder and its plugins</span></div>
             <div class="row"><span class="mark pending">&#8722;</span><span class="name">The WhatsApp-only Windows setting</span></div>
             <div class="row"><span class="mark pending">&#8722;</span><span class="name">The startup entry and Start Menu shortcut</span></div>
         </div>
-        <div class="note">Your WhatsApp, your chats and your account are untouched.
-            Removing the Windows setting needs your permission once.</div>
     </section>
 
     <!-- WhatsApp missing: nothing to install into -->
     <section id="page-blocked" hidden>
         <h2>WhatsApp Desktop is not installed</h2>
-        <p class="lede">WhatsForge adds plugins to the official WhatsApp Desktop app from the
-            Microsoft Store. Install that first, sign in once, then run this again.</p>
-        <div class="note">The browser version of WhatsApp and older desktop builds are not supported.</div>
+        <p class="lede">Install it from the Microsoft Store, sign in once, then run this again.</p>
     </section>
+    </div>
 </main>
 
 <footer>
-    <button type="button" class="link" id="left" hidden></button>
+    <button type="button" class="ghost" id="left" hidden></button>
     <span class="spacer"></span>
-    <button type="button" class="secondary" id="alt" hidden></button>
+    <button type="button" class="outline" id="alt" hidden></button>
     <button type="button" class="primary" id="go" hidden></button>
 </footer>
 
@@ -455,10 +423,12 @@ const $ = id => document.getElementById(id);
 
 const MARK = { ok: ["ok", "✓"], bad: ["bad", "✕"], pending: ["pending", "·"], busy: ["busy", "◌"] };
 
-function rows(into, items) {
-    into.replaceChildren(...items.map(item => {
+function rows(into, items, fresh) {
+    into.classList.toggle("fresh", !!fresh);
+    into.replaceChildren(...items.map((item, i) => {
         const row = document.createElement("div");
         row.className = "row";
+        row.style.setProperty("--i", i);
         const [cls, glyph] = MARK[item.mark] ?? MARK.pending;
         const mark = document.createElement("span");
         mark.className = `mark ${cls}`;
@@ -470,6 +440,19 @@ function rows(into, items) {
         value.className = "value";
         value.textContent = item.value ?? "";
         row.append(mark, name, value);
+        if (item.acts?.length) {
+            const acts = document.createElement("div");
+            acts.className = "acts";
+            for (const spec of item.acts) {
+                const button = document.createElement("button");
+                button.type = "button";
+                button.className = "outline sm";
+                button.textContent = spec.label;
+                button.dataset.action = spec.action;
+                acts.append(button);
+            }
+            row.append(acts);
+        }
         return row;
     }));
 }
@@ -496,8 +479,15 @@ function steps(items) {
     }));
 }
 
+let lastPage = null;
+
 function render(model) {
-    for (const section of document.querySelectorAll("main > section")) {
+    // Rows only stagger when the page itself changed; re-staggering on a live
+    // refresh (starting WhatsApp, say) reads as a glitch.
+    const fresh = model.page !== lastPage;
+    lastPage = model.page;
+
+    for (const section of document.querySelectorAll("#content > section")) {
         section.hidden = section.id !== `page-${model.page}`;
     }
 
@@ -521,16 +511,13 @@ function render(model) {
     setup(go, model.go);
 
     if (model.page === "ready") {
-        rows($("facts"), model.facts);
+        rows($("facts"), model.facts, fresh);
         $("dir").textContent = model.dir;
         $("autostart").checked = model.autostart;
-        $("ready-note").textContent = model.note;
-        $("ready-note").hidden = !model.note;
     }
 
     if (model.page === "work") {
         $("work-title").textContent = model.title;
-        $("work-lede").textContent = model.lede;
         steps(model.steps);
         $("work-error").textContent = model.error ?? "";
         $("work-error").hidden = !model.error;
@@ -543,17 +530,19 @@ function render(model) {
     }
 
     if (model.page === "installed") {
-        $("installed-lede").textContent = model.lede;
-        rows($("installed-facts"), model.facts);
+        rows($("installed-facts"), model.facts, fresh);
+        $("installed-dir").textContent = model.dir;
         $("autostart2").checked = model.autostart;
+        $("installed-error").textContent = model.error ?? "";
+        $("installed-error").hidden = !model.error;
     }
 }
 
-for (const button of [$("left"), $("alt"), $("go")]) {
-    button.addEventListener("click", () => {
-        if (!button.disabled && button.dataset.action) send(button.dataset.action);
-    });
-}
+// One handler for the footer and for any button a card row grows.
+document.addEventListener("click", event => {
+    const button = event.target.closest("button[data-action]");
+    if (button && !button.disabled) send(button.dataset.action);
+});
 $("close").addEventListener("click", () => send("close"));
 $("change").addEventListener("click", () => send("change-folder"));
 $("autostart").addEventListener("change", e => send("autostart", e.target.checked));
@@ -578,6 +567,21 @@ document.addEventListener("keydown", event => {
 
 window.wfRender = render;
 window.wfLogo = data => { $("logo").src = `data:image/png;base64,${data}`; };
+
+// Pages differ by a couple of hundred pixels, and one fixed size means either a
+// scrollbar on the longest or a field of empty canvas on the shortest. Rust
+// resizes the window to whatever the page actually needs.
+const measure = () => {
+    // offsetHeight, not getBoundingClientRect: the enter animation translates the
+    // section a few pixels and a rect would follow it, resizing the window twice.
+    const height =
+        $("content").offsetHeight +
+        document.querySelector("header").offsetHeight +
+        document.querySelector("footer").offsetHeight;
+    send("height", height);
+};
+new ResizeObserver(measure).observe($("content"));
+
 send("ready");
 </script>
 </body>

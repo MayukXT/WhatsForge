@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -119,12 +119,15 @@ pub async fn targets(port: u16) -> Result<Vec<Target>> {
     serde_json::from_str(&body).context("the debugging port returned something unexpected")
 }
 
-/// One debugger connection. Calls are awaited by id; events are dropped, since
-/// nothing here needs them.
+pub type EventHandler = Arc<dyn Fn(&str, &Value) + Send + Sync + 'static>;
+
+/// One debugger connection. Calls are awaited by id; selected events can be
+/// observed by the loader without turning the CDP socket into a second UI.
 pub struct Session {
     outgoing: mpsc::UnboundedSender<String>,
     next_id: AtomicU64,
     pending: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
+    event_handlers: Mutex<Vec<EventHandler>>,
 }
 
 impl Session {
@@ -146,6 +149,7 @@ impl Session {
             outgoing,
             next_id: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
+            event_handlers: Mutex::new(Vec::new()),
         });
 
         let writer = tokio::spawn(async move {
@@ -176,10 +180,21 @@ impl Session {
 
     fn route(&self, text: &str) {
         let Ok(value) = serde_json::from_str::<Value>(text) else { return };
+        if let Some(method) = value.get("method").and_then(Value::as_str) {
+            let handlers = self.event_handlers.lock().unwrap().clone();
+            for handler in handlers {
+                handler(method, &value);
+            }
+            return;
+        }
         let Some(id) = value.get("id").and_then(Value::as_u64) else { return };
         if let Some(waiting) = self.pending.lock().unwrap().remove(&id) {
             let _ = waiting.send(value);
         }
+    }
+
+    pub fn on_event(&self, handler: impl Fn(&str, &Value) + Send + Sync + 'static) {
+        self.event_handlers.lock().unwrap().push(Arc::new(handler));
     }
 
     pub async fn call(&self, method: &str, params: Value) -> Result<Value> {

@@ -5,12 +5,21 @@
 //
 // This points at a real, logged-in account. Keep what you send read-only unless
 // you have decided otherwise on purpose.
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { findPage, Session } from "./cdp.mjs";
 
-const expression = process.argv[2] ?? readFileSync(0, "utf8");
-if (!expression.trim()) {
-    console.error("nothing to evaluate — pass an expression or pipe a file in");
+let expression = process.argv[2];
+if (expression && existsSync(expression)) {
+    expression = readFileSync(expression, "utf8");
+} else if (!expression) {
+    try {
+        expression = readFileSync(0, "utf8");
+    } catch {
+        expression = "";
+    }
+}
+if (!expression?.trim()) {
+    console.error("nothing to evaluate — pass an expression or file path");
     process.exit(2);
 }
 

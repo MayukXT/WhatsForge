@@ -242,8 +242,8 @@ function stripGrid({ width, height, rgba }) {
     return { width, height, rgba: out, cleared };
 }
 
-/** Tight content box, then a small even margin so nothing touches the edge. */
-function cropSquare({ width, height, rgba }, marginRatio = 0.04) {
+/** Tight content box, edge-to-edge for maximum legibility and OS icon parity. */
+function cropSquare({ width, height, rgba }, marginRatio = 0.0) {
     let minX = width;
     let minY = height;
     let maxX = -1;

@@ -30,11 +30,14 @@ pub struct State {
 
 pub fn state() -> State {
     let version = package_version();
+    let running = running();
     State {
         installed: version.is_some() || paths::wa_profile_dir().exists(),
         version,
-        running: running(),
-        debug_ready: debug_port().is_some(),
+        running,
+        // A port file left behind by a previous run says nothing about now, so
+        // this is only meaningful while the process is actually up.
+        debug_ready: running && debug_port().is_some(),
     }
 }
 
@@ -110,6 +113,11 @@ pub fn stop() -> Result<()> {
     if running() {
         bail!("WhatsApp is still running after being asked to close");
     }
+
+    // taskkill is not a clean shutdown, so WebView2 never gets to delete its own
+    // port file. A stale one makes us report "accepting plugins" for a closed
+    // app, and makes the wait after a relaunch return before the app is up.
+    let _ = std::fs::remove_file(paths::devtools_port_file());
     Ok(())
 }
 
@@ -129,6 +137,17 @@ pub fn launch() -> Result<()> {
     Ok(())
 }
 
+/// Launches and waits for the debugging port, so a caller can show "accepting
+/// plugins" the moment it is true rather than a stale "closed".
+pub fn start() -> Result<()> {
+    if running() {
+        return Ok(());
+    }
+    launch()?;
+    wait_for_debug();
+    Ok(())
+}
+
 pub fn restart() -> Result<()> {
     log::info("whatsapp", "restarting the client");
     stop()?;
@@ -136,11 +155,14 @@ pub fn restart() -> Result<()> {
     // instance can come up without a debugging port.
     std::thread::sleep(Duration::from_millis(900));
     launch()?;
+    wait_for_debug();
+    Ok(())
+}
 
-    // Not fatal if this times out — the user can see the window for themselves.
+/// Not fatal if this times out — the user can see the window for themselves.
+fn wait_for_debug() {
     let deadline = Instant::now() + Duration::from_secs(20);
     while debug_port().is_none() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(250));
     }
-    Ok(())
 }
