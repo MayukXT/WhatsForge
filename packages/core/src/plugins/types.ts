@@ -121,6 +121,13 @@ export interface PluginLogger {
     error(message: string, ...rest: unknown[]): void;
 }
 
+export type FeatureState = "waiting" | "ready" | "inactive" | "degraded" | "unsupported";
+export interface FeatureStatus {
+    name: string;
+    state: FeatureState;
+    detail: string;
+}
+
 /**
  * Everything a plugin is given, and the only way it should reach the page.
  *
@@ -133,6 +140,8 @@ export interface PluginContext {
     /** Live: reads reflect the current value, with the schema default as fallback. */
     readonly settings: SettingsValues;
     readonly log: PluginLogger;
+    /** Availability of a specific feature, distinct from successful plugin startup. */
+    reportFeature(name: string, state: FeatureState, detail: string): void;
 
     /** Wraps `target[key]`. Unhooked automatically on stop. */
     wrap(
@@ -176,6 +185,7 @@ export interface PluginContext {
     ): void;
     observe(target: Node, init: MutationObserverInit, callback: MutationCallback): void;
     interval(fn: () => void, ms: number): void;
+    timeout(fn: () => void, ms: number): void;
 
     /** For anything core cannot tear down for you. */
     dispose(fn: () => void): void;

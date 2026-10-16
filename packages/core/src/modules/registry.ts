@@ -92,7 +92,13 @@ function matchArity(substitute: Factory, original: Factory): Factory {
     return substitute;
 }
 
-function interceptDefine(name: string, deps: unknown, factory: Factory, priority?: number): unknown {
+function interceptDefine(
+    this: unknown,
+    name: string,
+    deps: unknown,
+    factory: Factory,
+    priority?: number
+): unknown {
     let effective = factory;
     let record = makeRecord(name, deps, factory, priority);
 
@@ -112,9 +118,9 @@ function interceptDefine(name: string, deps: unknown, factory: Factory, priority
 
     records.set(name, record);
     seen++;
+    const result = realDefine?.call(this, name, deps, effective, priority);
     notify(record);
-
-    return realDefine?.(name, deps, effective, priority);
+    return result;
 }
 
 /**
@@ -137,14 +143,48 @@ export function install(): void {
 
     const forwarder = interceptDefine as DefineFn;
 
-    Object.defineProperty(window, "__d", {
-        configurable: true,
-        enumerable: true,
-        get: () => forwarder,
-        set: (value: DefineFn) => {
-            realDefine = value;
-        }
-    });
+    try {
+        Object.defineProperty(window, "__d", {
+            configurable: true,
+            enumerable: true,
+            get: () => forwarder,
+            set: (value: DefineFn) => {
+                if (value !== forwarder) realDefine = value;
+            }
+        });
+    } catch (err) {
+        log.warn("registry", "could not define __d getter on window", err);
+        return;
+    }
+
+    // Trap Object.defineProperty calls on window.__d so WhatsApp 2.2632.100.0+'s
+    // inline definition captures the real define function without clobbering
+    // WhatsForge's module interception accessor.
+    try {
+        const originalDefineProperty = Object.defineProperty;
+        Object.defineProperty = <T>(
+            target: T,
+            prop: PropertyKey,
+            descriptor: PropertyDescriptor & ThisType<unknown>
+        ): T => {
+            if (target === window && prop === "__d") {
+                if (typeof descriptor.value === "function" && descriptor.value !== forwarder) {
+                    realDefine = descriptor.value as DefineFn;
+                } else if (typeof descriptor.get === "function") {
+                    try {
+                        const val = descriptor.get.call(target);
+                        if (typeof val === "function" && val !== forwarder) realDefine = val as DefineFn;
+                    } catch {
+                        // ignore accessor errors during extraction
+                    }
+                }
+                return window as unknown as T;
+            }
+            return originalDefineProperty.call(Object, target as object, prop, descriptor) as T;
+        };
+    } catch (err) {
+        log.warn("registry", "could not trap Object.defineProperty", err);
+    }
 
     installed = true;
 }

@@ -8,28 +8,56 @@
 import discovered from "virtual:whatsforge-plugins";
 import { log } from "../log";
 import { settingsStore } from "../state/settings";
-import { all, isEnabled, register, start, startEnabled, stopAll } from "./manager";
+import { all, isEnabled, optionsChanged, register, start, stop, stopAll } from "./manager";
 
-let masterWasOn: boolean | undefined;
+let subscribed = false;
+let previous = new Map<string, { enabled: boolean; options: Record<string, unknown> }>();
+
+function reconcile(): void {
+    const master = settingsStore.getGeneral().enabled;
+    const next = new Map(
+        all().map(({ def }) => [
+            def.id,
+            {
+                enabled: master && isEnabled(def.id),
+                options: JSON.parse(JSON.stringify(settingsStore.getPluginOptions(def.id))) as Record<
+                    string,
+                    unknown
+                >
+            }
+        ])
+    );
+    const before = previous;
+    previous = next;
+    if (!master) {
+        stopAll();
+        return;
+    }
+    for (const [id, state] of next) {
+        if (!state.enabled && before.get(id)?.enabled) stop(id);
+    }
+    for (const [id, state] of next) {
+        if (!state.enabled) continue;
+        const old = before.get(id);
+        if (!old?.enabled) start(id);
+        else {
+            const keys = new Set([...Object.keys(old.options), ...Object.keys(state.options)]);
+            const changed = [...keys].filter(
+                key => JSON.stringify(old.options[key]) !== JSON.stringify(state.options[key])
+            );
+            if (changed.length) optionsChanged(id, changed);
+        }
+    }
+}
 
 export function initPlugins(): void {
+    if (subscribed) return;
+    subscribed = true;
     for (const def of discovered) register(def);
     log.info("plugin", `${all().length} plugins registered`);
 
-    masterWasOn = settingsStore.getGeneral().enabled;
-    startEnabled();
-
-    // The store notifies on every change, including plugin toggles, so this acts
-    // on the transition rather than the value — otherwise switching one plugin on
-    // would restart every other plugin with it.
-    settingsStore.subscribe(config => {
-        const on = config.general.enabled;
-        if (on === masterWasOn) return;
-        masterWasOn = on;
-        if (on) startEnabled();
-        else stopAll();
-        log.info("plugin", on ? "master switch on" : "master switch off — everything stopped");
-    });
+    reconcile();
+    settingsStore.subscribe(reconcile);
 }
 
 /** For the developer panel: start a plugin without changing the saved choice. */

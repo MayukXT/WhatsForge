@@ -83,6 +83,8 @@ function recordDispatchSample(milliseconds: number): void {
 function invoke(hook: Hook, inner: AnyFn, thisArg: unknown, args: unknown[]): unknown {
     let reached = false;
     let result: unknown;
+    let hostThrew = false;
+    let hostError: unknown;
     const started = clock();
 
     const original = function (this: unknown, ...passed: unknown[]) {
@@ -90,13 +92,20 @@ function invoke(hook: Hook, inner: AnyFn, thisArg: unknown, args: unknown[]): un
         // A plugin calling `original(...)` as a bare function has no receiver,
         // so fall back to the one the call site used.
         const receiver = this === undefined || this === globalThis ? thisArg : this;
-        result = inner.apply(receiver, passed);
+        try {
+            result = inner.apply(receiver, passed);
+        } catch (err) {
+            hostThrew = true;
+            hostError = err;
+            throw err;
+        }
         return result;
     };
 
     try {
         return (hook.wrapper as AnyFn).apply(thisArg, [original, ...args]);
     } catch (err) {
+        if (hostThrew) throw hostError;
         log.error("hooks", `${hook.owner} wrapping ${hook.label}`, err);
         if (DEV) throw err;
         return reached ? result : inner.apply(thisArg, args);
@@ -167,12 +176,16 @@ function siteFor(target: Record<string, unknown>, key: string): Site | undefined
     // Several of these exports carry statics or a `prototype` alongside the call.
     Object.assign(dispatcher, original);
 
-    Object.defineProperty(target, key, {
-        configurable: true,
-        enumerable: descriptor?.enumerable ?? true,
-        writable: true,
-        value: dispatcher
-    });
+    try {
+        Object.defineProperty(target, key, {
+            configurable: descriptor?.configurable ?? true,
+            enumerable: descriptor?.enumerable ?? true,
+            writable: true,
+            value: dispatcher
+        });
+    } catch {
+        return refuse(key, "the host rejected replacing this export");
+    }
 
     const owned = table ?? new Map<string, Site>();
     owned.set(key, site);

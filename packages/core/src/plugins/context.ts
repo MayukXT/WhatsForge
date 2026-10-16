@@ -16,10 +16,12 @@ import { resolve } from "../modules/find";
 import { messageId, onMessage } from "../modules/messages";
 import { settingsStore } from "../state/settings";
 import { inScope } from "./scope";
-import type { PluginContext, PluginDef, SettingsSchema, SettingsValues } from "./types";
+import type { FeatureStatus, PluginContext, PluginDef, SettingsSchema, SettingsValues } from "./types";
 
 export interface Live {
     readonly ctx: PluginContext;
+    readonly missingModules: ReadonlySet<string>;
+    readonly features: ReadonlyMap<string, FeatureStatus>;
     /** Runs every undo in reverse, then removes the plugin's hooks. Idempotent. */
     teardown(): void;
 }
@@ -68,7 +70,12 @@ function settingsView(id: string, schema: SettingsSchema | undefined): SettingsV
 export function createContext(def: PluginDef): Live {
     const undo: Array<() => void> = [];
     const settings = settingsView(def.id, def.settings);
+    const missingModules = new Set<string>();
+    const features = new Map<string, FeatureStatus>();
+    let refreshQueued = false;
+    let intervalCount = 0;
     let torn = false;
+    const timeouts = new Set<ReturnType<typeof setTimeout>>();
 
     /**
      * Core starts at document_start, where the document may exist before its
@@ -127,6 +134,20 @@ export function createContext(def: PluginDef): Live {
         settings,
         log: { debug: scoped("debug"), info: scoped("info"), warn: scoped("warn"), error: scoped("error") },
 
+        reportFeature(name, state, detail) {
+            if (torn) return;
+            const previous = features.get(name);
+            if (previous?.state === state && previous.detail === detail) return;
+            features.set(name, { name, state, detail });
+            if (!refreshQueued) {
+                refreshQueued = true;
+                queueMicrotask(() => {
+                    refreshQueued = false;
+                    if (!torn) settingsStore.refresh();
+                });
+            }
+        },
+
         wrap(target, key, wrapper, label) {
             // The handle is not returned: hooks come off with the plugin, and a
             // plugin holding its own handles is a plugin that can lose one.
@@ -135,6 +156,8 @@ export function createContext(def: PluginDef): Live {
 
         module(name) {
             const found = resolve({ byName: name });
+            if (!found.exports) missingModules.add(name);
+            else missingModules.delete(name);
             if (!found.exports)
                 ctx.log.debug(`${name} did not resolve — ${found.reason ?? "unknown reason"}`);
             return found.exports;
@@ -142,6 +165,8 @@ export function createContext(def: PluginDef): Live {
 
         alias(name) {
             const found = resolve({ alias: name });
+            if (!found.exports) missingModules.add(name);
+            else missingModules.delete(name);
             if (!found.exports)
                 ctx.log.debug(`alias ${name} did not resolve — ${found.reason ?? "unknown reason"}`);
             return found.exports;
@@ -154,7 +179,9 @@ export function createContext(def: PluginDef): Live {
                 ctx.log.error(`onMessage("${event}") needs the messages:read permission — ignored`);
                 return;
             }
-            const off = onMessage(event, handler);
+            const off = onMessage(event, msg => {
+                if (!torn) handler(msg);
+            });
             if (off) undo.push(off);
         },
 
@@ -343,23 +370,54 @@ export function createContext(def: PluginDef): Live {
         },
 
         interval(fn, ms) {
+            const feature = `Background check ${++intervalCount}`;
+            let failures = 0;
+            let retryAfter = 0;
             const tick = () => {
-                if (torn) return;
+                if (torn || Date.now() < retryAfter) return;
                 try {
                     fn();
+                    if (failures) {
+                        features.delete(feature);
+                        settingsStore.refresh();
+                    }
+                    failures = 0;
                 } catch (err) {
                     // Timer exceptions otherwise escape into the host event
                     // loop, where one stale WhatsApp node can destabilize the
                     // whole page instead of only disabling one plugin action.
                     ctx.log.error("interval callback failed", err);
+                    failures += 1;
+                    ctx.reportFeature(
+                        feature,
+                        "degraded",
+                        "A background action failed; retrying automatically."
+                    );
+                    if (failures >= 3)
+                        retryAfter = Date.now() + Math.min(30_000, ms * 2 ** Math.min(failures, 8));
                 }
             };
             const id = setInterval(tick, ms);
             undo.push(() => clearInterval(id));
         },
 
+        timeout(fn, ms) {
+            if (torn) return;
+            const timer = setTimeout(() => {
+                timeouts.delete(timer);
+                if (torn) return;
+                try {
+                    fn();
+                } catch (error) {
+                    ctx.log.error("timeout callback failed", error);
+                }
+            }, ms);
+            timeouts.add(timer);
+        },
+
         dispose(fn) {
-            undo.push(fn);
+            if (torn) fn();
+            else undo.push(fn);
         },
 
         inScope(subject) {
@@ -369,9 +427,14 @@ export function createContext(def: PluginDef): Live {
 
     return {
         ctx,
+        missingModules,
+        features,
         teardown() {
             if (torn) return;
             torn = true;
+            for (const timer of timeouts) clearTimeout(timer);
+            timeouts.clear();
+            features.clear();
             // Reverse order: later work may depend on earlier work still existing.
             for (const fn of undo.reverse()) {
                 try {

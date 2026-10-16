@@ -7,6 +7,7 @@
  * `unhookAll`, so a plugin that only declares things needs no `stop()` at all.
  */
 import { log } from "../log";
+import { onDefine } from "../modules/registry";
 import { settingsStore } from "../state/settings";
 import { createContext, type Live } from "./context";
 import { problemsWith, riskOf } from "./permissions";
@@ -22,6 +23,22 @@ export interface Entry {
 }
 
 const entries = new Map<string, Entry>();
+const waitingForModules = new Set<string>();
+let retryTimer: ReturnType<typeof setTimeout> | undefined;
+
+onDefine(() => {
+    if (!waitingForModules.size || retryTimer !== undefined) return;
+    // Haste may register a whole bundle synchronously. Let it finish before a
+    // capability probe requires anything, and retry once for the whole batch.
+    retryTimer = setTimeout(() => {
+        retryTimer = undefined;
+        for (const id of [...waitingForModules]) {
+            if (isEnabled(id) && settingsStore.getGeneral().enabled) start(id);
+            else waitingForModules.delete(id);
+        }
+        settingsStore.refresh();
+    }, 0);
+});
 
 export function register(def: PluginDef): void {
     if (entries.has(def.id)) {
@@ -63,6 +80,10 @@ export function failureOf(id: string): string | undefined {
     return entries.get(id)?.failure;
 }
 
+export function featuresOf(id: string) {
+    return [...(entries.get(id)?.live?.features.values() ?? [])];
+}
+
 /** The user's choice if they have made one, the plugin's default otherwise. */
 export function isEnabled(id: string): boolean {
     const entry = entries.get(id);
@@ -72,6 +93,7 @@ export function isEnabled(id: string): boolean {
 }
 
 export function start(id: string, seen: Set<string> = new Set()): void {
+    if (!settingsStore.getGeneral().enabled) return;
     const entry = entries.get(id);
     if (!entry || entry.live) return;
 
@@ -89,6 +111,7 @@ export function start(id: string, seen: Set<string> = new Set()): void {
         }
         start(dependency, seen);
         if (!isRunning(dependency)) {
+            if (waitingForModules.has(dependency)) waitingForModules.add(id);
             entry.failure = `needs ${dependency}, which failed to start`;
             log.warn("plugin", `${id} not started: ${entry.failure}`);
             return;
@@ -96,9 +119,11 @@ export function start(id: string, seen: Set<string> = new Set()): void {
     }
 
     const live = createContext(entry.def);
+    waitingForModules.delete(id);
     try {
         const compatibility = entry.def.compatibility?.(live.ctx);
         if (compatibility && compatibility !== true) {
+            if (live.missingModules.size) waitingForModules.add(id);
             live.teardown();
             entry.failure = `unsupported WhatsApp capability: ${compatibility}`;
             log.warn("plugin", `${id} kept installed but inactive: ${entry.failure}`);
@@ -123,6 +148,7 @@ export function start(id: string, seen: Set<string> = new Set()): void {
 }
 
 export function stop(id: string): void {
+    waitingForModules.delete(id);
     const entry = entries.get(id);
     if (!entry?.live) return;
 
@@ -171,12 +197,22 @@ export function toggle(id: string, enabled: boolean): void {
  */
 export function optionsChanged(id: string, changed: readonly string[]): void {
     const entry = entries.get(id);
-    if (!entry?.live) return;
+    if (!entry) return;
+    if (!entry.live) {
+        if (isEnabled(id)) start(id);
+        return;
+    }
 
     const heavy = changed.some(key => entry.def.settings?.[key]?.reloadNeeded);
     if (heavy) {
+        const runningBefore = all()
+            .filter(other => other.live)
+            .map(other => other.def.id);
         stop(id);
         start(id);
+        for (const previous of runningBefore) {
+            if (isEnabled(previous)) start(previous);
+        }
         return;
     }
 
@@ -195,6 +231,9 @@ export function optionsChanged(id: string, changed: readonly string[]): void {
 
 /** Everything off, in one call — the master switch and teardown both use it. */
 export function stopAll(): void {
+    waitingForModules.clear();
+    if (retryTimer !== undefined) clearTimeout(retryTimer);
+    retryTimer = undefined;
     for (const entry of entries.values()) {
         if (entry.live) stop(entry.def.id);
     }

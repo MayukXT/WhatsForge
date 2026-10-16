@@ -4,6 +4,7 @@
  * Persistent, reactive configuration engine for plugins, themes, and general mod settings.
  */
 import { log } from "../log";
+import { type PreferenceBackup, preferenceBackup, preferenceWrites, writePreferences } from "./preferences";
 
 export interface GeneralSettings {
     /** Master switch for WhatsForge mod platform. */
@@ -19,7 +20,7 @@ export interface GeneralSettings {
 }
 
 export interface PluginConfig {
-    enabled: boolean;
+    enabled?: boolean;
     options?: Record<string, unknown>;
 }
 
@@ -45,6 +46,7 @@ export interface WhatsForgeConfig {
     general: GeneralSettings;
     plugins: PluginSettings;
     themes: ThemeSettings;
+    preferences?: PreferenceBackup;
 }
 
 const STORAGE_KEY = "whatsforge.settings";
@@ -99,10 +101,32 @@ function mergeStoredSettings(data: Partial<WhatsForgeConfig>): WhatsForgeConfig 
     const rawThemes = data.themes;
     const plugins =
         rawPlugins && typeof rawPlugins === "object" && !Array.isArray(rawPlugins) ? rawPlugins : {};
-    const general =
+    const general: Partial<GeneralSettings> =
         rawGeneral && typeof rawGeneral === "object" && !Array.isArray(rawGeneral) ? rawGeneral : {};
-    const themes = rawThemes && typeof rawThemes === "object" && !Array.isArray(rawThemes) ? rawThemes : {};
-    const mergedThemes = { ...base.themes, ...themes };
+    const themes: Partial<ThemeSettings> =
+        rawThemes && typeof rawThemes === "object" && !Array.isArray(rawThemes) ? rawThemes : {};
+    const mergedThemes = { ...base.themes };
+    for (const key of ["preset", "accentColor", "customCss", "folderTheme"] as const) {
+        if (typeof themes[key] === "string") mergedThemes[key] = themes[key];
+    }
+    if (typeof themes.bubbleRadius === "number" && Number.isFinite(themes.bubbleRadius)) {
+        mergedThemes.bubbleRadius = Math.min(32, Math.max(0, themes.bubbleRadius));
+    }
+    const mergedGeneral = { ...base.general };
+    for (const key of Object.keys(base.general) as Array<keyof GeneralSettings>) {
+        if (typeof general[key] === "boolean") mergedGeneral[key] = general[key];
+    }
+    const mergedPlugins: PluginSettings = {};
+    for (const [id, entry] of Object.entries(plugins)) {
+        if (!/^[a-z0-9][a-z0-9-]*$/.test(id) || !entry || typeof entry !== "object" || Array.isArray(entry))
+            continue;
+        const config: PluginConfig = {};
+        if (typeof entry.enabled === "boolean") config.enabled = entry.enabled;
+        if (entry.options && typeof entry.options === "object" && !Array.isArray(entry.options)) {
+            config.options = clone(entry.options);
+        }
+        mergedPlugins[id] = config;
+    }
 
     // 0.1.3's panel uses the true WhatsApp green as its default signal.
     // Migrate the previous default so existing installs do not retain the
@@ -117,8 +141,8 @@ function mergeStoredSettings(data: Partial<WhatsForgeConfig>): WhatsForgeConfig 
     return {
         version: 1,
         exportedAt: typeof data.exportedAt === "string" ? data.exportedAt : base.exportedAt,
-        general: { ...base.general, ...general },
-        plugins: { ...base.plugins, ...clone(plugins) },
+        general: mergedGeneral,
+        plugins: mergedPlugins,
         themes: mergedThemes
     };
 }
@@ -256,7 +280,7 @@ class SettingsStore {
     public setPluginOptions(pluginId: string, options: Record<string, unknown>): void {
         const current = this.state.plugins[pluginId];
         this.state.plugins[pluginId] = {
-            enabled: current?.enabled ?? true,
+            ...current,
             options: { ...current?.options, ...options }
         };
         this.save();
@@ -274,6 +298,7 @@ class SettingsStore {
     public exportJson(): string {
         const payload: WhatsForgeConfig = {
             ...this.state,
+            preferences: preferenceBackup(),
             exportedAt: new Date().toISOString()
         };
         return JSON.stringify(payload, null, 2);
@@ -283,8 +308,18 @@ class SettingsStore {
         try {
             const data = JSON.parse(jsonString) as Partial<WhatsForgeConfig>;
             if (!data || typeof data !== "object" || Array.isArray(data)) return false;
-            this.state = mergeStoredSettings({ ...data, exportedAt: new Date().toISOString() });
-            this.save();
+            const next = mergeStoredSettings({ ...data, exportedAt: new Date().toISOString() });
+            const writes =
+                data.preferences === undefined
+                    ? new Map<string, string | null>()
+                    : preferenceWrites(data.preferences);
+            writes.set(STORAGE_KEY, JSON.stringify(next));
+            writes.set(BACKUP_STORAGE_KEY, JSON.stringify(this.state));
+            writePreferences(writes);
+            this.state = next;
+            if (typeof window !== "undefined" && typeof window.dispatchEvent === "function")
+                window.dispatchEvent(new Event("whatsforge:preferences-changed"));
+            this.notify();
             return true;
         } catch (err) {
             log.error("settings", "invalid JSON import", err);
@@ -292,9 +327,22 @@ class SettingsStore {
         }
     }
 
-    public reset(): void {
-        this.state = defaultSettings();
-        this.save();
+    public reset(): boolean {
+        const next = defaultSettings();
+        const writes = preferenceWrites({ version: 1, values: {} });
+        writes.set(STORAGE_KEY, JSON.stringify(next));
+        writes.set(BACKUP_STORAGE_KEY, JSON.stringify(next));
+        try {
+            writePreferences(writes);
+        } catch (error) {
+            log.error("settings", "reset failed; existing preferences retained", error);
+            return false;
+        }
+        this.state = next;
+        if (typeof window !== "undefined" && typeof window.dispatchEvent === "function")
+            window.dispatchEvent(new Event("whatsforge:preferences-changed"));
+        this.notify();
+        return true;
     }
 
     // UI View State

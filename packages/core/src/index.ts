@@ -36,31 +36,46 @@ function boot(): void {
         return;
     }
     global[INSTALLED] = BUILD_ID;
-
-    install();
-    log.info("core", `${BUILD_ID}${DEV ? " (dev)" : ""} attached`);
+    try {
+        install();
+        log.info("core", `${BUILD_ID}${DEV ? " (dev)" : ""} attached`);
+    } catch (err) {
+        log.error("core.install", err);
+    }
 
     // Before mount(): the panel reads the registry to build its plugin list, and a
     // plugin that contributes to the rail needs to have registered by then.
-    initPlugins();
+    try {
+        initPlugins();
+    } catch (err) {
+        log.error("core.initPlugins", err);
+    }
 
     // Theme variables go on before WhatsApp paints, so a non-default preset does
     // not flash the stock colours first.
-    initTheme();
+    try {
+        initTheme();
+    } catch (err) {
+        log.error("core.initTheme", err);
+    }
 
     // The rail entry waits for its anchor module, so this returns immediately and
     // the button appears when WhatsApp gets round to building the sidebar.
-    mount();
+    try {
+        mount();
+    } catch (err) {
+        log.error("core.mount", err);
+    }
 
     // Picks up whatever the loader left on `window` about a newer release. Core
     // never asks GitHub itself — the page's connect-src refuses it, and the
     // refusal is reported into WhatsApp's own error channel. See updater.ts.
-    refreshUpdateInfo();
-    if (!DEV) return;
-
-    // Only in development. A named global is a fingerprint WhatsApp's own code
-    // could read, and there is no reason for a shipped build to carry one.
-    global.__whatsforge = {
+    try {
+        refreshUpdateInfo();
+    } catch (err) {
+        log.error("core.refreshUpdateInfo", err);
+    }
+    const diagnostics = {
         buildId: BUILD_ID,
         isInstalled,
         moduleCount,
@@ -93,6 +108,12 @@ function boot(): void {
             applyTheme
         }
     };
+    const syncDiagnostics = () => {
+        if (DEV || settingsStore.getGeneral().developerMode) global.__whatsforge = diagnostics;
+        else if (global.__whatsforge === diagnostics) delete global.__whatsforge;
+    };
+    syncDiagnostics();
+    settingsStore.subscribe(syncDiagnostics);
 }
 
 attempt("boot", boot);

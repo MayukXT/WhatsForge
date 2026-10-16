@@ -8,9 +8,9 @@
  * once per check after that. A blocked request that also reports itself into
  * WhatsApp's own error channel is the opposite of what an update check is for.
  *
- * The loader runs outside the page with no CSP, so it does the checking and
- * leaves the answer on `window` before WhatsApp's bundle starts. If it has not
- * (older loader, or the check failed) there is simply no update to report.
+ * A future loader can check outside the page and leave the answer on `window`.
+ * The shipped loader does not check for releases yet. Until it supplies this
+ * optional handoff, About offers a manual releases link and reports no check.
  */
 import { log } from "./log";
 

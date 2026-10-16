@@ -9,6 +9,13 @@
  */
 
 export type { MessageEvent, MessageLike } from "./modules/messages";
+export {
+    blockNotifications,
+    isRecentIncoming,
+    notificationsBlocked,
+    onNotificationPolicyChange,
+    refreshNotificationPolicy
+} from "./plugins/notifications";
 export { SCOPE_OPTIONS } from "./plugins/scope";
 export type {
     BooleanOption,

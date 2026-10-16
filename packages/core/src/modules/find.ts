@@ -1,6 +1,6 @@
 import { log } from "../log";
 import { ALIASES } from "./aliases";
-import { allRecords, getRecord, moduleCount, requireModule } from "./registry";
+import { allRecords, getRecord, isInstalled, moduleCount, requireModule } from "./registry";
 
 export type Find =
     | { byName: string }
@@ -38,7 +38,7 @@ function hasAllProps(value: unknown, props: readonly string[]): value is Record<
  * pretending nothing exists.
  */
 function resolveByName(name: string): Resolution {
-    if (moduleCount() > 0 && !getRecord(name)) {
+    if ((isInstalled() || moduleCount() > 0) && !getRecord(name)) {
         return { exports: undefined, name: undefined, reason: `no module named "${name}"` };
     }
 
