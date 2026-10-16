@@ -153,7 +153,7 @@ export function safeWallpaperValue(value: string): string | undefined {
     ) {
         return candidate;
     }
-    if (/^#[\da-f]{3,8}$/i.test(candidate)) return candidate;
+    if (/^#(?:[\da-f]{3}|[\da-f]{4}|[\da-f]{6}|[\da-f]{8})$/i.test(candidate)) return candidate;
     if (/^(?:rgb|hsl)a?\([^;{}<>]{1,80}\)$/i.test(candidate)) {
         try {
             if (

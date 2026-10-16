@@ -51,7 +51,7 @@ export function isVisibleElement(element: Element | null): element is HTMLElemen
         return style.display !== "none" && style.visibility !== "hidden" && rect.width > 0 && rect.height > 0;
     } catch {
         // A half-constructed WebView node is not a reason to crash a plugin.
-        return true;
+        return false;
     }
 }
 
@@ -135,10 +135,12 @@ function reactProps(fiber: UnknownRecord): UnknownRecord | undefined {
  * It is isolated and guarded because React's private property names are not a
  * public API; a future rename simply hides the optional action.
  */
-export function reactTargetJid(element: Element | null): string {
+export function reactTargetJid(element: Element | null, boundary?: Element): string {
     if (!element) return "";
     let fiber = reactFiber(element);
     for (let depth = 0; fiber && depth < 12; depth += 1) {
+        const node = fiber.stateNode;
+        if (boundary && node instanceof Element && !boundary.contains(node)) break;
         const props = reactProps(fiber);
         if (props) {
             for (const key of TARGET_KEYS) {
@@ -157,46 +159,71 @@ export function reactTargetJid(element: Element | null): string {
     return "";
 }
 
-function directTargetJid(element: Element): string {
-    const own = attributeJid(element);
-    if (own) return own;
-
-    for (const descendant of element.querySelectorAll<HTMLElement>(
-        "[data-jid], [data-contact-jid], [data-contact-id], [data-user-jid], [data-participant-jid]"
-    )) {
-        const found = attributeJid(descendant);
-        if (found) return found;
-    }
-    return "";
-}
-
 /**
  * Resolves the person represented by an open info surface. Header/hero nodes
  * are checked before the drawer root so a group member drawer cannot silently
  * fall back to the group chat model.
  */
 export function targetJidFromInfoSurface(surface: HTMLElement): string {
-    const header = surface.querySelector<HTMLElement>("[data-testid='contact-info-header'], header");
-    const avatar = [...surface.querySelectorAll<HTMLImageElement>("img")].find(
-        image => image.naturalWidth > 8
+    const header = surface.querySelector<HTMLElement>(
+        "[data-testid='contact-info-header'], [data-testid='chat-info-header'], header"
     );
+    const avatar = header?.querySelector<HTMLImageElement>("img");
     const candidates = [header, avatar, avatar?.parentElement, surface].filter(
         (element): element is HTMLElement => Boolean(element)
     );
 
+    // Participant/common-group lists are not evidence of the drawer's owner.
+    const explicit = new Set(candidates.map(attributeJid).filter(Boolean));
+    if (explicit.size > 1) return "";
+    if (explicit.size === 1) return [...explicit][0] ?? "";
     for (const candidate of candidates) {
-        const direct = directTargetJid(candidate);
-        if (direct) return direct;
-        const react = reactTargetJid(candidate);
+        const react = reactTargetJid(candidate, surface);
         if (react) return react;
     }
     return "";
+}
+
+/** Only positive host markers identify Status. Media or a dialog alone never does. */
+export function findStatusViewer(): HTMLElement | undefined {
+    return [
+        ...document.querySelectorAll<HTMLElement>(
+            "[data-animate-status-v3-modal='true'], [data-testid='status-v3-modal']"
+        )
+    ].find(isVisibleElement);
+}
+
+export function statusActions(viewer: HTMLElement): HTMLElement | undefined {
+    const header = viewer.querySelector<HTMLElement>("header");
+    const actions = header?.querySelector<HTMLElement>("[role='toolbar']") ?? header;
+    return actions && isVisibleElement(actions) ? actions : undefined;
+}
+
+export const CHAT_ROW_SELECTOR = "[role='listitem'], [role='row']";
+
+/** Archive/search lists may live outside pane-side. Require an actual unread chat identity there. */
+export function receiptChatRows(): HTMLElement[] {
+    return [...document.querySelectorAll<HTMLElement>(CHAT_ROW_SELECTOR)].filter(row => {
+        if (
+            row.closest(
+                "#main, [role='dialog'], [data-testid='contact-info-drawer'], [data-testid='chat-info-drawer']"
+            )
+        )
+            return false;
+        if (row.closest("#pane-side")) return true;
+        return Boolean(
+            row.querySelector("[data-testid='icon-unread-count'], .wf-mark-read-row-btn") &&
+                chatJidFromRow(row)
+        );
+    });
 }
 
 function fiberProps(element: Element): UnknownRecord[] {
     const output: UnknownRecord[] = [];
     let fiber = reactFiber(element);
     for (let depth = 0; fiber && depth < 12; depth += 1) {
+        const host = fiber.stateNode;
+        if (host instanceof Element && host !== element && !element.contains(host)) break;
         const props = reactProps(fiber);
         if (props) output.push(props);
         fiber = record(fiber.return);
@@ -229,12 +256,20 @@ function jidInString(value: unknown): string {
 
 /** Resolves a current chat row even on builds that omit data-id from the DOM. */
 export function chatJidFromRow(row: HTMLElement): string {
-    const direct = directTargetJid(row);
+    const direct = attributeJid(row);
     if (direct) return direct;
 
     const model = chatModelFromRow(row);
     const modelJid = jidOf(model?.id) || jidOf(model);
     if (modelJid) return modelJid;
+
+    const descendantIds = new Set(
+        [...row.querySelectorAll("[data-jid], [data-contact-jid], [data-contact-id]")]
+            .map(attributeJid)
+            .filter(Boolean)
+    );
+    if (descendantIds.size === 1) return [...descendantIds][0] ?? "";
+    if (descendantIds.size > 1) return "";
 
     for (const props of fiberProps(row)) {
         const data = record(props.data);
@@ -270,15 +305,70 @@ export function avatarOverlayHost(image: HTMLImageElement, surface: HTMLElement)
     );
 }
 
-/** Picks the largest rendered image in an info header, ignoring emoji images. */
+/** Picks the primary rendered contact/chat avatar in an info header, ignoring emoji, common groups, and participant lists. */
 export function avatarImageIn(surface: HTMLElement): HTMLImageElement | undefined {
-    const images = [...surface.querySelectorAll<HTMLImageElement>("img")].filter(
-        image => isVisibleElement(image) && image.naturalWidth > 8
+    // 1. Look first in the explicit drawer header / hero section
+    const header = surface.querySelector<HTMLElement>(
+        "header, [data-testid='contact-info-header'], [data-testid='chat-info-header']"
     );
+    if (header) {
+        const headerImages = [...header.querySelectorAll<HTMLImageElement>("img")].filter(
+            image => isVisibleElement(image) && image.naturalWidth > 8
+        );
+        if (headerImages.length > 0) {
+            headerImages.sort((a, b) => {
+                const ra = a.getBoundingClientRect();
+                const rb = b.getBoundingClientRect();
+                return rb.width * rb.height - ra.width * ra.height;
+            });
+            return headerImages[0];
+        }
+    }
+
+    // 2. Filter images: strictly exclude any image inside common groups, participant lists, or list items
+    const images = [...surface.querySelectorAll<HTMLImageElement>("img")].filter(image => {
+        if (!isVisibleElement(image) || image.naturalWidth <= 8) return false;
+        if (
+            image.closest(
+                "[data-testid*='group'], [data-testid*='common'], [data-testid*='participant'], [data-testid*='member'], [role='list'], [role='listitem'], [data-testid='cell-frame-container']"
+            )
+        ) {
+            return false;
+        }
+        // Avatar images in contact info hero are substantial (at least 60x60px)
+        const rect = image.getBoundingClientRect();
+        return rect.width >= 50 && rect.height >= 50;
+    });
+
     images.sort((left, right) => {
         const a = left.getBoundingClientRect();
         const b = right.getBoundingClientRect();
         return b.width * b.height - a.width * a.height;
     });
     return images[0];
+}
+
+export function messageScroller(main: Element): HTMLElement | undefined {
+    return [...main.querySelectorAll<HTMLElement>("div")].find(
+        element =>
+            element.querySelector(".message-in, .message-out, [data-testid*='msg-meta']") &&
+            element.scrollHeight > element.clientHeight &&
+            /auto|scroll/.test(getComputedStyle(element).overflowY)
+    );
+}
+
+/** Convert rendered coordinates to the positioned parent's CSS units, including zoom. */
+export function rectInHost(
+    rect: DOMRect,
+    host: HTMLElement
+): { left: number; top: number; width: number; height: number } {
+    const parent = host.getBoundingClientRect();
+    const scaleX = host.offsetWidth ? parent.width / host.offsetWidth : 1;
+    const scaleY = host.offsetHeight ? parent.height / host.offsetHeight : 1;
+    return {
+        left: (rect.left - parent.left) / scaleX - host.clientLeft + host.scrollLeft,
+        top: (rect.top - parent.top) / scaleY - host.clientTop + host.scrollTop,
+        width: rect.width / scaleX,
+        height: rect.height / scaleY
+    };
 }

@@ -1,15 +1,22 @@
-import { definePlugin, type PluginContext, SCOPE_OPTIONS } from "@whatsforge/core";
-import { jidOf, safeJid } from "../shared/safety";
+import {
+    definePlugin,
+    isRecentIncoming,
+    notificationsBlocked,
+    onNotificationPolicyChange,
+    type PluginContext,
+    SCOPE_OPTIONS
+} from "@whatsforge/core";
+import { closeDialog, openDialog } from "../shared/dialog";
+import { jidOf, safeJid, serializeKey } from "../shared/safety";
+import { findInfoSurface, targetJidFromInfoSurface } from "../shared/surfaces";
+import { decodeSound, MAX_SOUND_BYTES, type SoundAsset, SoundAssets } from "./assets";
 
 /**
  * Custom notification sounds.
  *
  * Assign a chime globally or per contact, from WhatsApp's own Contact Info drawer.
  *
- * The sounds are synthesised rather than shipped as audio files: the runtime is a
- * single injected script with no asset pipeline, and a base64 WAV per chime would
- * cost more bundle than the whole rest of core. What makes them sound like
- * instruments rather than beeps is in `voice()` below.
+ * Presets are synthesized; uploaded MP3/WAV bytes stay in a bounded local library.
  */
 export default definePlugin({
     id: "sound-board",
@@ -23,15 +30,15 @@ export default definePlugin({
     // messages:read because the trigger is "a message arrived" — it used to listen
     // on WA-JS's global, which WhatsForge never loads, so it never made a sound.
     permissions: ["ui", "messages:read"],
-    compatibility: ctx =>
-        ctx.alias("messages")?.MsgCollection ? true : "WhatsApp's message collection is unavailable",
 
     settings: {
         globalSound: {
             type: "select",
             label: "Default notification chime",
             default: "marimba",
+            hint: "Manage uploads from any chat's Notification sound dialog. Uploaded files stay on this device.",
             choices: [
+                { value: "uploaded", label: "Uploaded sound (saved default)" },
                 { value: "whatsapp-default", label: "WhatsApp's own sound" },
                 { value: "marimba", label: "Marimba — warm, two notes" },
                 { value: "pop", label: "Pop — short and bright" },
@@ -59,19 +66,64 @@ export default definePlugin({
     },
 
     start(ctx) {
+        const library = new SoundAssets();
+        soundLibrary = library;
+        void library
+            .list()
+            .then(async assets => {
+                for (const asset of assets) {
+                    if (soundLibrary !== library) return;
+                    savedSounds.set(asset.id, asset);
+                    try {
+                        const buffer = await decodeSound(asset.bytes);
+                        if (soundLibrary === library) decodedSounds.set(asset.id, buffer);
+                    } catch {
+                        ctx.reportFeature?.(
+                            "Uploaded sounds",
+                            "degraded",
+                            "A saved sound could not be decoded; choose another sound."
+                        );
+                    }
+                }
+            })
+            .catch(() =>
+                ctx.reportFeature?.("Uploaded sounds", "degraded", "Local sound storage is unavailable.")
+            );
+        ctx.dispose(() => {
+            library.close();
+            if (soundLibrary === library) {
+                soundLibrary = undefined;
+                savedSounds.clear();
+                decodedSounds.clear();
+            }
+        });
         hookIncomingMessageSound(ctx);
+        ctx.dispose(
+            onNotificationPolicyChange(() => {
+                if (notificationsBlocked()) closeAudio();
+            })
+        );
         hookContactSoundSettings(ctx);
         injectStyles(ctx);
         ctx.dispose(closeAudio);
         ctx.dispose(() => {
-            activeSoundModal?.remove();
+            closeDialog(activeSoundModal);
             activeSoundModal = null;
         });
     }
 });
 
 const SOUND_STORAGE_KEY = "whatsforge.custom_sounds";
-const NOTIFICATION_TYPES = new Set(["chat", "image", "video", "ptt", "audio", "document", "sticker"]);
+const GLOBAL_SOUND_KEY = "default@whatsforge.local";
+let soundLibrary: SoundAssets | undefined;
+const savedSounds = new Map<string, SoundAsset>();
+const decodedSounds = new Map<string, AudioBuffer>();
+const validSound = (sound: string) =>
+    /^(whatsapp-default|marimba|pop|bell|pulse|harp|asset:[a-z0-9-]+)$/.test(sound);
+const defaultSound = (ctx: PluginContext) =>
+    ctx.settings.globalSound === "uploaded"
+        ? getContactSounds()[GLOBAL_SOUND_KEY] || "whatsapp-default"
+        : String(ctx.settings.globalSound || "marimba");
 let activeSoundModal: HTMLElement | null = null;
 const BELL_ICON_SVG = `<svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><path d="M12 22c1.1 0 2-.9 2-2h-4a2 2 0 0 0 2 2Zm6-6v-5c0-3.07-1.64-5.64-4.5-6.32V4c0-.83-.67-1.5-1.5-1.5s-1.5.67-1.5 1.5v.68C7.63 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2Z"/></svg>`;
 
@@ -79,11 +131,10 @@ function getContactSounds(): Record<string, string> {
     try {
         const value = JSON.parse(localStorage.getItem(SOUND_STORAGE_KEY) || "{}");
         if (!value || typeof value !== "object" || Array.isArray(value)) return {};
-        const allowed = new Set(["whatsapp-default", "marimba", "pop", "bell", "pulse", "harp"]);
         return Object.entries(value)
             .slice(0, 500)
             .reduce<Record<string, string>>((out, [jid, sound]) => {
-                if (safeJid(jid) && typeof sound === "string" && allowed.has(sound)) out[jid] = sound;
+                if (safeJid(jid) && typeof sound === "string" && validSound(sound)) out[jid] = sound;
                 return out;
             }, {});
     } catch {
@@ -92,16 +143,13 @@ function getContactSounds(): Record<string, string> {
 }
 
 function saveContactSound(jid: string, sound: string): void {
-    if (!safeJid(jid)) return;
-    if (sound && !new Set(["whatsapp-default", "marimba", "pop", "bell", "pulse", "harp"]).has(sound)) return;
+    if (!safeJid(jid) || (sound && !validSound(sound))) throw Error("Choose a valid notification sound.");
     const list = getContactSounds();
     if (sound) list[jid] = sound;
     else delete list[jid];
-    try {
-        localStorage.setItem(SOUND_STORAGE_KEY, JSON.stringify(list));
-    } catch {
-        // Storage quota/private-mode failures should only lose this preference.
-    }
+    if (Object.keys(list).length > 500)
+        throw Error("The sound preference limit is 500 chats. Clear an unused preference first.");
+    localStorage.setItem(SOUND_STORAGE_KEY, JSON.stringify(list));
 }
 
 /* =========================================================================
@@ -120,6 +168,14 @@ let master: GainNode | undefined;
 let lastPlayed = 0;
 
 function ensureAudio(): { ctx: AudioContext; out: GainNode } | undefined {
+    try {
+        return openAudio();
+    } catch {
+        return undefined;
+    }
+}
+
+function openAudio(): { ctx: AudioContext; out: GainNode } | undefined {
     const Ctor =
         typeof AudioContext !== "undefined"
             ? AudioContext
@@ -130,9 +186,7 @@ function ensureAudio(): { ctx: AudioContext; out: GainNode } | undefined {
         audio = new Ctor();
         master = undefined;
     }
-    // Autoplay policy parks the context until the page has been interacted with.
-    // By the time a message arrives the user has almost always clicked something,
-    // so resuming here is enough and there is no need to ask for a gesture.
+    // A suspended context must never suppress the native notification sound.
     if (audio.state === "suspended") void audio.resume().catch(() => undefined);
 
     if (!master) {
@@ -289,7 +343,8 @@ const CHIMES: Record<string, { partials: readonly Partial[]; notes: readonly [nu
 export function playChime(type: string, volumePercent: number): void {
     if (type === "whatsapp-default") return;
     const chime = CHIMES[type];
-    if (!chime) return;
+    const buffer = decodedSounds.get(type);
+    if (!chime && !buffer) return;
 
     // A burst of messages should not stack into a chord.
     const now = Date.now();
@@ -297,13 +352,27 @@ export function playChime(type: string, volumePercent: number): void {
     lastPlayed = now;
 
     const engine = ensureAudio();
-    if (!engine) return;
+    if (engine?.ctx.state !== "running") return;
 
     try {
         const level = Math.min(1, Math.max(0.05, volumePercent / 100)) * 0.42;
         const start = engine.ctx.currentTime + 0.01;
-        for (const [frequency, offset, noteLevel] of chime.notes) {
-            voice(engine.ctx, engine.out, start + offset, frequency, level * noteLevel, chime.partials);
+        if (buffer) {
+            const source = engine.ctx.createBufferSource();
+            const gain = engine.ctx.createGain();
+            source.buffer = buffer;
+            gain.gain.value = Math.min(1, Math.max(0, volumePercent / 100));
+            source.connect(gain);
+            gain.connect(engine.out);
+            source.onended = () => {
+                source.disconnect();
+                gain.disconnect();
+            };
+            source.start(start);
+            return;
+        }
+        for (const [frequency, offset, noteLevel] of chime!.notes) {
+            voice(engine.ctx, engine.out, start + offset, frequency, level * noteLevel, chime!.partials);
         }
     } catch (err) {
         // A dead AudioContext must not stop WhatsApp delivering the message.
@@ -323,45 +392,122 @@ function activeChatJid(ctx: PluginContext): string {
 }
 
 function hookIncomingMessageSound(ctx: PluginContext): void {
-    ctx.onMessage("added", msg => {
-        const id = msg.id as Record<string, unknown> | undefined;
-        if (id?.fromMe !== false) return;
-
-        // Notifications are for messages, not for the protocol chatter WhatsApp
-        // also puts in the collection.
-        const type = String(msg.type ?? "");
-        if (!NOTIFICATION_TYPES.has(type)) return;
-
-        const jid = jidOf(id?.remote) || jidOf(msg.from);
-        if (!jid) return;
-        if (ctx.settings.soundInActiveChat !== true && jid === activeChatJid(ctx)) return;
-        if (!ctx.inScope(jid)) return;
-
-        const chosen = getContactSounds()[jid] || String(ctx.settings.globalSound || "marimba");
-        playChime(chosen, Number(ctx.settings.volume) || 70);
-    });
+    const started = Date.now();
+    const bound = new WeakSet<object>();
+    let replacingTone = 0;
+    let playbackIssue = false;
+    const scan = () => {
+        const windows = ctx.module?.("WAWebWindowsNotificationHelpers");
+        const tones = ctx.module?.("WAWebWindowsNotificationSettingsHelpers");
+        const helpers = ctx.module?.("WAWebNotificationHelpers");
+        if (
+            !windows ||
+            typeof windows.showMessageNotification !== "function" ||
+            !tones ||
+            typeof tones.isCustomNotificationTonesEnabled !== "function" ||
+            typeof helpers?.shouldPlaySoundGranular !== "function"
+        ) {
+            ctx.reportFeature?.(
+                "Custom notification playback",
+                "waiting",
+                "Waiting for native alert eligibility and sound replacement support."
+            );
+            return;
+        }
+        if (!bound.has(tones)) {
+            ctx.wrap(tones, "isCustomNotificationTonesEnabled", (original, ...args) =>
+                replacingTone ? true : original(...args)
+            );
+            bound.add(tones);
+        }
+        if (!bound.has(windows)) {
+            ctx.wrap(
+                windows,
+                "showMessageNotification",
+                (original, ...args) => {
+                    const event = args[0] as Record<string, any> | undefined;
+                    const chat = event?.chat;
+                    const jid = jidOf(chat?.id);
+                    const key = String(event?.key ?? "");
+                    const msg = key.startsWith("msg:")
+                        ? (ctx.alias("messages") as any)?.MsgCollection?.get?.(key.slice(4))
+                        : undefined;
+                    if (
+                        notificationsBlocked() ||
+                        !event ||
+                        !chat ||
+                        !jid ||
+                        !msg ||
+                        event.suppressBanner ||
+                        msg.id?.fromMe === true ||
+                        serializeKey(msg.id).startsWith("true_") ||
+                        !isRecentIncoming(msg, started) ||
+                        !ctx.inScope(chat) ||
+                        (ctx.settings.soundInActiveChat !== true && jid === activeChatJid(ctx)) ||
+                        !(helpers.shouldPlaySoundGranular as (chat: unknown) => boolean)(chat)
+                    )
+                        return original(...args);
+                    const chosen = getContactSounds()[jid] || defaultSound(ctx);
+                    if (chosen === "whatsapp-default") return original(...args);
+                    if (
+                        (!CHIMES[chosen] && !decodedSounds.has(chosen)) ||
+                        ensureAudio()?.ctx.state !== "running"
+                    ) {
+                        playbackIssue = true;
+                        ctx.reportFeature?.(
+                            "Custom notification playback",
+                            "degraded",
+                            "Custom sound is not ready. The native sound remains enabled; preview a sound to enable audio."
+                        );
+                        return original(...args);
+                    }
+                    // This host function is synchronous and reads only chat.toneId.
+                    // Use a temporary view; never mutate the stored chat preference.
+                    playbackIssue = false;
+                    const silentChat = Object.create(chat, { toneId: { value: 0 } });
+                    replacingTone++;
+                    try {
+                        const result = original({ ...event, chat: silentChat }, ...args.slice(1));
+                        if (!notificationsBlocked()) playChime(chosen, Number(ctx.settings.volume) || 70);
+                        return result;
+                    } finally {
+                        replacingTone--;
+                    }
+                },
+                "Replace eligible native message chime"
+            );
+            bound.add(windows);
+        }
+        if (!playbackIssue)
+            ctx.reportFeature?.(
+                "Custom notification playback",
+                "ready",
+                "Uses native alert eligibility and replaces the Windows chime; Focus takes priority."
+            );
+    };
+    scan();
+    ctx.interval(scan, 1000);
 }
 
 function hookContactSoundSettings(ctx: PluginContext): void {
     const scan = () => {
-        const contactDrawer = document.querySelector(
-            "#app [role='region']:has(header span[dir='auto']), div[data-testid='contact-info-drawer'], div[data-testid='chat-info-drawer']"
-        );
+        const contactDrawer = findInfoSurface();
         if (!contactDrawer) return;
 
-        const jid = activeChatJid(ctx);
-        if (!jid) return;
+        const jid = targetJidFromInfoSurface(contactDrawer);
 
         const existing = contactDrawer.querySelector<HTMLElement>(".wf-contact-sound-row");
-        if (existing?.dataset.wfJid === jid) return;
+        if (jid && existing?.dataset.wfJid === jid) return;
         existing?.remove();
+        if (!jid) return;
 
         const container = contactDrawer.querySelector("div[role='list'], div:has(> div[role='button'])");
         if (!container) return;
 
-        const row = document.createElement("div");
-        row.className = "wf-contact-sound-row";
+        const row = document.createElement("button");
+        row.type = "button";
         row.dataset.wfJid = jid;
+        row.className = "wf-contact-sound-row";
         row.setAttribute("role", "button");
         row.innerHTML = `
             <div class="wf-row-icon">${BELL_ICON_SVG}</div>
@@ -374,6 +520,7 @@ function hookContactSoundSettings(ctx: PluginContext): void {
         row.addEventListener("click", event => {
             event.preventDefault();
             event.stopPropagation();
+            if (!contactDrawer.isConnected || targetJidFromInfoSurface(contactDrawer) !== jid) return;
             openSoundPickerModal(ctx, jid);
         });
 
@@ -388,79 +535,178 @@ function hookContactSoundSettings(ctx: PluginContext): void {
 }
 
 function openSoundPickerModal(ctx: PluginContext, jid: string): void {
-    activeSoundModal?.remove();
-    const current = getContactSounds()[jid] || "global";
-    const options: readonly [string, string][] = [
-        ["global", "Use the default chime"],
-        ["marimba", "Marimba — warm, two notes"],
-        ["pop", "Pop — short and bright"],
-        ["bell", "Bell — glassy, long tail"],
-        ["pulse", "Pulse — soft electronic"],
-        ["harp", "Harp — quiet arpeggio"],
-        ["whatsapp-default", "Silent (leave it to WhatsApp)"]
-    ];
-
+    closeDialog(activeSoundModal);
+    const library = soundLibrary;
     const backdrop = document.createElement("div");
     backdrop.className = "wf-sb-backdrop";
     backdrop.innerHTML = `
         <div class="wf-sb-modal">
-            <div class="wf-sb-header">
-                <h3>Notification sound</h3>
-                <button type="button" class="wf-sb-close" aria-label="Close">&#10005;</button>
-            </div>
+            <div class="wf-sb-header"><h3>Notification sound</h3><button type="button" class="wf-sb-close" aria-label="Close">&#10005;</button></div>
             <div class="wf-sb-body">
-                <div class="wf-sound-options">
-                    ${options
-                        .map(
-                            ([value, label]) =>
-                                `<label><input type="radio" name="sound-opt" value="${value}"${current === value ? " checked" : ""}/> <span>${label}</span></label>`
-                        )
-                        .join("")}
-                </div>
-                <p class="wf-sound-hint">Pick one to hear it.</p>
+                <label>Apply to <select class="wf-sound-target"><option value="chat">This chat</option><option value="default">Uploaded default for all chats</option></select></label>
+                <div class="wf-sound-options"></div>
+                <label>Upload MP3 or WAV (up to 2 MB, 15 seconds)<input class="wf-sound-upload" type="file" accept="audio/mpeg,audio/wav,.mp3,.wav" /></label>
+                <p class="wf-sound-hint">Files stay on this device and are excluded from settings backups.</p>
+                <div class="wf-sound-preview"><button type="button" class="wf-sound-play">Preview</button> <button type="button" class="wf-sound-stop">Stop</button> <button type="button" class="wf-sound-delete">Delete selected upload</button></div>
+                <p class="wf-sound-result" role="status" aria-live="polite"></p>
             </div>
-            <div class="wf-sb-actions">
-                <button type="button" class="wf-sb-btn-cancel">Cancel</button>
-                <button type="button" class="wf-sb-btn-save">Save</button>
-            </div>
-        </div>
-    `;
-
-    document.body.appendChild(backdrop);
-    activeSoundModal = backdrop;
-
-    const close = () => {
-        backdrop.remove();
-        if (activeSoundModal === backdrop) activeSoundModal = null;
+            <div class="wf-sb-actions"><button type="button" class="wf-sb-btn-cancel">Cancel</button><button type="button" class="wf-sb-btn-save">Save</button></div>
+        </div>`;
+    const target = backdrop.querySelector<HTMLSelectElement>(".wf-sound-target")!;
+    const result = backdrop.querySelector<HTMLElement>(".wf-sound-result")!;
+    const options = backdrop.querySelector<HTMLElement>(".wf-sound-options")!;
+    const selected = () => options.querySelector<HTMLInputElement>("input:checked")?.value || "global";
+    const targetId = () => (target.value === "default" ? GLOBAL_SOUND_KEY : jid);
+    const render = (choice = getContactSounds()[targetId()] || "global") => {
+        options.replaceChildren();
+        const presets: [string, string][] =
+            target.value === "default"
+                ? [["global", "Clear uploaded default"]]
+                : [
+                      ["global", "Use default chime"],
+                      ["whatsapp-default", "WhatsApp's own sound"],
+                      ["marimba", "Marimba"],
+                      ["pop", "Pop"],
+                      ["bell", "Bell"],
+                      ["pulse", "Pulse"],
+                      ["harp", "Harp"]
+                  ];
+        for (const [value, label] of [
+            ...presets,
+            ...[...savedSounds.values()].map(
+                asset => [asset.id, `${asset.name} (${asset.duration.toFixed(1)} s)`] as [string, string]
+            )
+        ]) {
+            const row = document.createElement("label");
+            const radio = document.createElement("input");
+            radio.type = "radio";
+            radio.name = "sound-opt";
+            radio.value = value;
+            radio.checked = value === choice;
+            row.append(radio, document.createTextNode(label));
+            options.append(row);
+        }
+        if (!options.querySelector("input:checked"))
+            options.querySelector<HTMLInputElement>("input")!.checked = true;
     };
-    backdrop.addEventListener("click", e => {
-        if (e.target === backdrop) close();
+    target.addEventListener("change", () => {
+        render();
+        result.textContent =
+            target.value === "default"
+                ? "After saving, choose Uploaded sound in Default notification chime in plugin settings."
+                : "";
     });
-    backdrop.querySelector(".wf-sb-close")?.addEventListener("click", close);
-    backdrop.querySelector(".wf-sb-btn-cancel")?.addEventListener("click", close);
-
-    for (const radio of backdrop.querySelectorAll<HTMLInputElement>("input[name='sound-opt']")) {
-        radio.addEventListener("change", () => {
-            const preview =
-                radio.value === "global" ? String(ctx.settings.globalSound || "marimba") : radio.value;
-            // Preview ignores the anti-stacking throttle: clicking through the list
-            // quickly should let you hear each one.
-            lastPlayed = 0;
-            playChime(preview, Number(ctx.settings.volume) || 70);
-        });
-    }
-
-    backdrop.querySelector(".wf-sb-btn-save")?.addEventListener("click", () => {
-        const selected =
-            backdrop.querySelector<HTMLInputElement>("input[name='sound-opt']:checked")?.value || "global";
-        saveContactSound(jid, selected === "global" ? "" : selected);
-        close();
+    render();
+    openDialog(backdrop, "Notification sound", () => {
+        closeAudio();
+        if (activeSoundModal === backdrop) activeSoundModal = null;
+    });
+    activeSoundModal = backdrop;
+    const close = () => closeDialog(backdrop);
+    backdrop.querySelector(".wf-sb-close")!.addEventListener("click", close);
+    backdrop.querySelector(".wf-sb-btn-cancel")!.addEventListener("click", close);
+    const fail = (error: unknown) => {
+        if (backdrop.isConnected)
+            result.textContent = error instanceof Error ? error.message : "Sound could not be saved.";
+    };
+    backdrop.querySelector(".wf-sound-stop")!.addEventListener("click", closeAudio);
+    backdrop.querySelector(".wf-sound-play")!.addEventListener("click", () => {
+        if (notificationsBlocked()) {
+            result.textContent = "Focus is muting sounds. Turn off message muting to preview.";
+            return;
+        }
+        closeAudio();
+        const engine = ensureAudio();
+        if (!engine) {
+            result.textContent = "Audio playback is unavailable.";
+            return;
+        }
+        void engine.ctx
+            .resume()
+            .then(() => {
+                if (!backdrop.isConnected || notificationsBlocked()) return;
+                const sound = selected() === "global" ? defaultSound(ctx) : selected();
+                if (sound === "whatsapp-default") {
+                    result.textContent = "WhatsApp controls this sound; select a custom sound to preview.";
+                    return;
+                }
+                lastPlayed = 0;
+                playChime(sound, Number(ctx.settings.volume) || 70);
+                result.textContent = "Playing preview.";
+            })
+            .catch(fail);
+    });
+    const upload = backdrop.querySelector<HTMLInputElement>(".wf-sound-upload")!;
+    upload.addEventListener("change", async () => {
+        const file = upload.files?.[0];
+        if (!file || !library) return;
+        upload.disabled = true;
+        try {
+            if (file.size > MAX_SOUND_BYTES) throw Error("Choose a file no larger than 2 MB.");
+            const bytes = await file.arrayBuffer();
+            const buffer = await decodeSound(bytes);
+            if (!backdrop.isConnected || soundLibrary !== library) return;
+            const asset: SoundAsset = {
+                id: `asset:${crypto.randomUUID()}`,
+                name: file.name.slice(0, 100),
+                bytes,
+                duration: buffer.duration
+            };
+            await library.put(asset);
+            if (soundLibrary !== library) return;
+            savedSounds.set(asset.id, asset);
+            decodedSounds.set(asset.id, buffer);
+            if (backdrop.isConnected) {
+                render(asset.id);
+                result.textContent = "Uploaded locally. Preview it, then Save to assign it.";
+            }
+        } catch (error) {
+            fail(error);
+        } finally {
+            upload.disabled = false;
+            upload.value = "";
+        }
+    });
+    backdrop.querySelector(".wf-sound-delete")!.addEventListener("click", async () => {
+        const id = selected();
+        if (!id.startsWith("asset:") || !library) {
+            result.textContent = "Select an uploaded sound to delete.";
+            return;
+        }
+        try {
+            // Clear references first: a failure keeps the bytes available, never a dangling silent choice.
+            const mapping = getContactSounds();
+            for (const [key, value] of Object.entries(mapping)) if (value === id) delete mapping[key];
+            localStorage.setItem(SOUND_STORAGE_KEY, JSON.stringify(mapping));
+            await library.remove(id);
+            savedSounds.delete(id);
+            decodedSounds.delete(id);
+            closeAudio();
+            if (backdrop.isConnected) {
+                render();
+                result.textContent = "Deleted. Chats using it now use their default sound.";
+            }
+        } catch (error) {
+            fail(error);
+        }
+    });
+    backdrop.querySelector(".wf-sb-btn-save")!.addEventListener("click", () => {
+        try {
+            saveContactSound(targetId(), selected() === "global" ? "" : selected());
+            if (target.value === "default")
+                result.textContent =
+                    "Default saved. Choose Uploaded sound in Default notification chime in plugin settings.";
+            else close();
+        } catch {
+            fail(Error("Could not save this preference. Local storage may be full."));
+        }
     });
 }
 
 function injectStyles(ctx: PluginContext): void {
     ctx.style(`
 .wf-contact-sound-row {
+    width:100%; border:0; background:transparent; text-align:start; font:inherit;
     display: flex;
     align-items: center;
     gap: 16px;

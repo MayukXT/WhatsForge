@@ -1,6 +1,7 @@
-import { definePlugin, type PluginContext, SCOPE_OPTIONS } from "@whatsforge/core";
+import { definePlugin, isRecentIncoming, type PluginContext, SCOPE_OPTIONS } from "@whatsforge/core";
 import { jidOf } from "../shared/safety";
-import { chatJidFromRow, chatModelFromRow } from "../shared/surfaces";
+import { chatJidFromRow, chatModelFromRow, receiptChatRows, rectInHost } from "../shared/surfaces";
+import { type LocalReading, pendingMessageIds, startLocalReading } from "./local-reading";
 
 /**
  * Ghost Mode & Stealth.
@@ -49,12 +50,8 @@ export default definePlugin({
         }
         if (ctx.settings.manualReadReceipts === true) {
             const unread = ctx.alias("unreadActions");
-            if (unread) {
-                const hasUnread = ["sendSeen", "sendSeenDebounced", "markSeen"].some(
-                    method => typeof unread[method] === "function"
-                );
-                if (!hasUnread) return "manual read-receipt actions are unavailable";
-            }
+            if (unread && typeof unread.sendSeen !== "function")
+                return "manual read-receipt action is unavailable";
         }
         return true;
     },
@@ -88,8 +85,8 @@ export default definePlugin({
         },
         keepUnreadAfterViewing: {
             type: "boolean",
-            label: "Keep chats unread while receipts are held",
-            hint: "Keeps the green unread count after you view a chat; it never sends a read receipt.",
+            label: "Show locally read messages in yellow",
+            hint: "Green shows new unseen messages. Yellow shows messages read here with receipts held. Reading position is remembered locally.",
             default: true,
             parent: "manualReadReceipts",
             when: values => values.manualReadReceipts === true
@@ -121,7 +118,12 @@ export default definePlugin({
         // and means startup order cannot permanently disable a plugin.
         ctx.interval(installHooks, 1000);
         markReadWhenYouReply(ctx);
-        injectChatListMarkReadButtons(ctx);
+        const reading = startLocalReading(ctx);
+        localReading = reading.ledger;
+        ctx.dispose(() => {
+            localReading = undefined;
+        });
+        injectChatListMarkReadButtons(ctx, reading.ledger);
         injectStyles(ctx);
     },
 
@@ -133,15 +135,15 @@ export default definePlugin({
     }
 });
 
-let manualSendTrigger = false;
+const manualSendTargets = new Set<string>();
 let ghostModeActive = false;
-const locallyReadWhileHeld = new Set<string>();
+let localReading: (() => LocalReading) | undefined;
 
 function jidForChat(value: unknown): string {
     if (typeof value === "string") return jidOf(value);
     if (!value || typeof value !== "object") return "";
     const object = value as Record<string, unknown>;
-    return jidOf(value) || jidOf(object.id) || jidOf(object.remote);
+    return jidOf(value) || jidOf(object.id) || jidOf(object.remote) || jidOf(object.chat);
 }
 
 function chatActionTarget(ctx: PluginContext, value: unknown): unknown {
@@ -161,15 +163,17 @@ function chatActionTarget(ctx: PluginContext, value: unknown): unknown {
  * that came from us is the same signal with none of the reach.
  */
 function markReadWhenYouReply(ctx: PluginContext): void {
+    const started = Date.now();
     ctx.onMessage("added", msg => {
         if (!ghostModeActive) return;
         if (ctx.settings.manualReadReceipts !== true || ctx.settings.markOnSend !== true) return;
 
         const id = msg.id as Record<string, unknown> | undefined;
         if (id?.fromMe !== true) return;
+        if (!isRecentIncoming(msg, started)) return;
 
         const chat = id.remote ?? msg.to;
-        if (chat && ctx.inScope(chat)) sendManualReadReceipt(ctx, chat);
+        if (chat && ctx.inScope(chat)) void sendManualReadReceipt(ctx, chat);
     });
 }
 
@@ -246,18 +250,10 @@ function hookReadReceipts(ctx: PluginContext, bindings: WeakMap<object, Set<stri
             method,
             (original, ...args) => {
                 if (!ghostModeActive) return original(...args);
-                if (manualSendTrigger) return original(...args);
-                const chat = args[0];
+                const chat = readActionChat(args[0]);
+                const jid = jidForChat(chat);
+                if (jid && manualSendTargets.has(jid)) return original(...args);
                 if (ctx.settings.manualReadReceipts === true && ctx.inScope(chat)) {
-                    const jid = jidForChat(chat);
-                    if (jid && ctx.settings.keepUnreadAfterViewing === false) {
-                        // WhatsApp's public action is all-or-nothing: the same
-                        // call that clears its local unread state also sends the
-                        // receipt. Keep the native call suppressed and hide only
-                        // the local badge when the user explicitly asks for it.
-                        // No model mutation or private socket call is attempted.
-                        locallyReadWhileHeld.add(jid);
-                    }
                     ctx.log.debug(`suppressed automatic ${method}`);
                     return Promise.resolve();
                 }
@@ -270,56 +266,97 @@ function hookReadReceipts(ctx: PluginContext, bindings: WeakMap<object, Set<stri
 }
 
 /**
+ * Matches the argument envelope used by WhatsApp's own read action callers.
+ *
+ * On the current desktop build `sendSeen` and `sendSeenDebounced` do not take a
+ * chat model directly. They receive `{ chat, threadId }`; passing the model
+ * itself is accepted by JavaScript but silently leaves both the local unread
+ * count and the outgoing receipt unchanged.
+ */
+export function readActionArgs(chat: unknown): { chat: unknown; threadId: null } | undefined {
+    return chat ? { chat, threadId: null } : undefined;
+}
+
+function readActionChat(value: unknown): unknown {
+    if (!value || typeof value !== "object") return value;
+    return (value as Record<string, unknown>).chat ?? value;
+}
+
+/**
  * Sends the receipts for one chat, on purpose.
  *
- * `manualSendTrigger` is a plain flag rather than a parameter because the wrap
- * above sits between us and the real function. It is safe as a module-level
- * boolean only because the call it guards is synchronous — the promise it returns
- * settles later, but the wrapper has already run by then.
+ * The target JID stays allow-listed until WhatsApp's promise settles. That lets
+ * any nested native read action for this chat finish while unrelated chats stay
+ * protected from automatic receipts.
  */
-export function sendManualReadReceipt(ctx: PluginContext, chatOrJid: unknown): boolean {
+export async function sendManualReadReceipt(ctx: PluginContext, chatOrJid: unknown): Promise<boolean> {
     if (!ghostModeActive) return false;
     const unread = ctx.alias("unreadActions");
     if (!unread) return false;
 
-    const send = ["sendSeen", "markSeen", "sendSeenDebounced"].find(m => typeof unread[m] === "function");
-    if (!send) {
-        ctx.log.warn("no send-seen function on unreadActions; cannot mark this chat read");
+    if (typeof unread.sendSeen !== "function") {
+        ctx.log.warn("sendSeen is unavailable on unreadActions; cannot mark this chat read");
         return false;
     }
 
     const target = chatActionTarget(ctx, chatOrJid);
     const jid = jidForChat(target) || jidForChat(chatOrJid);
-    if (!target && !jid) return false;
+    if (!target || !jid) return false;
+    const args = readActionArgs(target);
+    if (!args) return false;
 
-    manualSendTrigger = true;
+    manualSendTargets.add(jid);
+    const observed = localReading?.().snapshot(jid) ?? [];
+    const before = (target as Record<string, unknown>).unreadCount;
     try {
-        (unread[send] as (this: unknown, c: unknown) => unknown).call(unread, target || jid);
-        if (jid) locallyReadWhileHeld.delete(jid);
-        ctx.log.debug(`sent read receipts via ${send}`);
+        const result = (unread.sendSeen as (this: unknown, c: unknown) => unknown).call(unread, args);
+        await result;
+        const remaining = (target as Record<string, unknown>).unreadCount;
+        if (
+            typeof before === "number" &&
+            before > 0 &&
+            typeof remaining === "number" &&
+            remaining >= before
+        ) {
+            ctx.log.warn("read action completed without reducing unread messages; receipts may be pending");
+            return false;
+        }
+        localReading?.().acknowledge(jid, observed);
+        localReading?.().save();
+        ctx.log.debug("sent read receipts via sendSeen");
         return true;
     } catch (err) {
         ctx.log.error("failed to send manual read receipt", err);
         return false;
     } finally {
-        manualSendTrigger = false;
+        manualSendTargets.delete(jid);
     }
 }
 
-const DOUBLE_CHECK_SVG = `<svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true"><path d="m18 7-8.5 8.5-4-4L4 13l5.5 5.5L20 8.5 18 7Zm-4.5 0-1.4 1.4 4.4 4.4L18 11.4 13.5 7Z"/></svg>`;
+const DOUBLE_CHECK_SVG = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 12 4 4L17 6m-5 10L22 6"/></svg>`;
 
-function injectChatListMarkReadButtons(ctx: PluginContext): void {
+function injectChatListMarkReadButtons(ctx: PluginContext, ledger: () => LocalReading): void {
     const scan = () => {
-        const rows = document.querySelectorAll<HTMLElement>("#pane-side [role='row']");
-        if (ctx.settings.manualReadReceipts !== true || ctx.settings.showInChatListRow !== true) {
+        const rows = receiptChatRows();
+        const activeJid = activeChatJid(ctx);
+        if (ctx.settings.manualReadReceipts !== true) {
+            document.querySelectorAll(".wf-local-count").forEach(badge => {
+                badge.remove();
+            });
+            document.querySelectorAll(".wf-reading-count").forEach(row => {
+                row.classList.remove("wf-reading-count");
+            });
             document.querySelectorAll(".wf-mark-read-row-btn").forEach(button => {
                 button.remove();
             });
-            document.querySelectorAll(".wf-mark-read-slot-host, .wf-local-read").forEach(element => {
-                element.classList.remove("wf-mark-read-slot-host", "wf-local-read");
-            });
-            document.querySelectorAll(".wf-mark-read-ready").forEach(element => {
-                element.classList.remove("wf-mark-read-ready");
+            document
+                .querySelectorAll<HTMLElement>(".wf-mark-read-slot-host, .wf-local-read")
+                .forEach(element => {
+                    releaseActionHost(element);
+                    element.classList.remove("wf-local-read");
+                });
+            document.querySelectorAll(".wf-mark-read-ready, .wf-mark-read-active").forEach(element => {
+                element.classList.remove("wf-mark-read-ready", "wf-mark-read-active");
             });
             return;
         }
@@ -327,65 +364,186 @@ function injectChatListMarkReadButtons(ctx: PluginContext): void {
         for (const row of rows) {
             const unreadBadge = row.querySelector<HTMLElement>("[data-testid='icon-unread-count']");
             const jid = chatJidFromRow(row);
-            row.classList.toggle("wf-local-read", Boolean(jid && locallyReadWhileHeld.has(jid)));
+            const model = chatModelFromRow(row) ?? (ctx.alias("chats") as any)?.ChatCollection?.get?.(jid);
+            const inScope = Boolean(jid && ctx.inScope(model ?? jid));
             row.classList.toggle("wf-mark-read-ready", Boolean(unreadBadge && jid));
+            row.classList.toggle("wf-mark-read-active", Boolean(jid && activeJid && jid === activeJid));
 
             // The action deliberately lives beside an existing unread count.
             // This keeps the list quiet and makes it impossible to mark the
             // wrong row after WhatsApp virtualizes or reorders the list.
-            if (!unreadBadge || !jid) {
+            if (!unreadBadge || !inScope) {
+                row.querySelector(".wf-local-count")?.remove();
+                row.classList.remove("wf-reading-count");
                 row.querySelector(".wf-mark-read-row-btn")?.remove();
+                row.querySelector<HTMLElement>(".wf-mark-read-slot-host") &&
+                    releaseActionHost(row.querySelector<HTMLElement>(".wf-mark-read-slot-host")!);
                 continue;
             }
 
-            if (row.querySelector(".wf-mark-read-row-btn")) continue;
+            const host = unreadBadge.parentElement;
+            if (!host) continue;
+            prepareActionHost(host);
+
+            const nativeCount = Number(model?.unreadCount ?? unreadBadge.textContent?.replace(/[^0-9]/g, ""));
+            if (
+                Number.isInteger(nativeCount) &&
+                nativeCount > 0 &&
+                ctx.settings.keepUnreadAfterViewing !== false
+            ) {
+                if (model) ledger().reconcile(jid, nativeCount, pendingMessageIds(model));
+                const state = ledger().counts(jid, nativeCount);
+                let count = row.querySelector<HTMLElement>(".wf-local-count");
+                if (!count) {
+                    count = document.createElement("span");
+                    count.className = "wf-local-count";
+                    host.append(count);
+                }
+                if (count.parentElement !== host) host.append(count);
+                if (count.textContent !== String(state.count)) count.textContent = String(state.count);
+                count.dataset.kind = state.kind;
+                count.setAttribute(
+                    "aria-label",
+                    `${state.count} ${state.kind === "unseen" ? "messages not read locally" : "messages read locally; receipts not sent"}`
+                );
+                count.title = count.getAttribute("aria-label")!;
+                positionReceiptButton(count, unreadBadge, host);
+                row.classList.add("wf-reading-count");
+            } else {
+                row.querySelector(".wf-local-count")?.remove();
+                row.classList.remove("wf-reading-count");
+            }
+            if (ctx.settings.showInChatListRow !== true) {
+                row.querySelector(".wf-mark-read-row-btn")?.remove();
+                row.classList.remove("wf-mark-read-ready");
+                continue;
+            }
+
+            const existing = row.querySelector<HTMLButtonElement>(".wf-mark-read-row-btn");
+            if (existing) {
+                if (existing.dataset.jid !== jid) {
+                    existing.dataset.jid = jid;
+                    existing.disabled = false;
+                    existing.removeAttribute("aria-busy");
+                    existing.classList.remove("sent", "failed");
+                    existing.title = "Mark chat as read (send blue ticks)";
+                }
+                if (existing.parentElement !== host) {
+                    const previousHost = existing.parentElement;
+                    host.append(existing);
+                    if (previousHost instanceof HTMLElement) releaseActionHost(previousHost);
+                }
+                positionReceiptButton(existing, unreadBadge, host);
+                continue;
+            }
 
             const button = document.createElement("button");
             button.type = "button";
             button.className = "wf-mark-read-row-btn";
+            button.dataset.jid = jid;
             button.setAttribute("aria-label", "Mark chat as read and send blue ticks");
             button.title = "Mark chat as read (send blue ticks)";
             button.innerHTML = DOUBLE_CHECK_SVG;
             button.addEventListener("click", event => {
                 event.preventDefault();
                 event.stopPropagation();
-                const target = chatModelFromRow(row) ?? jid;
-                const sent = sendManualReadReceipt(ctx, target);
-                button.classList.toggle("sent", sent);
-                button.classList.toggle("failed", !sent);
-                button.title = sent
-                    ? "Read receipt sent"
-                    : "Could not mark this chat as read — WhatsApp action unavailable";
-                setTimeout(() => {
-                    button.classList.remove("sent", "failed");
-                    button.title = "Mark chat as read (send blue ticks)";
-                }, 1600);
+                event.stopImmediatePropagation();
+                if (button.disabled) return;
+                button.disabled = true;
+                button.setAttribute("aria-busy", "true");
+                const currentJid = chatJidFromRow(row);
+                const target = chatModelFromRow(row) ?? currentJid;
+                void sendManualReadReceipt(ctx, target).then(sent => {
+                    if (
+                        !button.isConnected ||
+                        chatJidFromRow(row) !== currentJid ||
+                        button.dataset.jid !== currentJid
+                    )
+                        return;
+                    button.disabled = false;
+                    button.removeAttribute("aria-busy");
+                    button.classList.toggle("sent", sent);
+                    button.classList.toggle("failed", !sent);
+                    button.title = sent
+                        ? "Read receipt sent"
+                        : "Could not mark this chat as read — WhatsApp action unavailable";
+                    ctx.timeout(() => {
+                        if (chatJidFromRow(row) !== currentJid) return;
+                        button.classList.remove("sent", "failed");
+                        button.title = "Mark chat as read (send blue ticks)";
+                    }, 1600);
+                });
             });
 
-            const host = unreadBadge.parentElement ?? row;
-            host.classList.add("wf-mark-read-slot-host");
             host.append(button);
+            positionReceiptButton(button, unreadBadge, host);
         }
     };
 
     ctx.interval(scan, 1000);
+    scan();
     ctx.dispose(() => {
-        locallyReadWhileHeld.clear();
+        document.querySelectorAll(".wf-local-count").forEach(badge => {
+            badge.remove();
+        });
+        document.querySelectorAll(".wf-reading-count").forEach(row => {
+            row.classList.remove("wf-reading-count");
+        });
         document.querySelectorAll(".wf-mark-read-row-btn").forEach(button => {
             button.remove();
         });
-        document.querySelectorAll(".wf-mark-read-slot-host, .wf-local-read").forEach(element => {
-            element.classList.remove("wf-mark-read-slot-host", "wf-local-read");
+        document.querySelectorAll<HTMLElement>(".wf-mark-read-slot-host, .wf-local-read").forEach(element => {
+            releaseActionHost(element);
+            element.classList.remove("wf-local-read");
         });
-        document.querySelectorAll(".wf-mark-read-ready").forEach(element => {
-            element.classList.remove("wf-mark-read-ready");
+        document.querySelectorAll(".wf-mark-read-ready, .wf-mark-read-active").forEach(element => {
+            element.classList.remove("wf-mark-read-ready", "wf-mark-read-active");
         });
     });
 }
 
+function activeChatJid(ctx: PluginContext): string {
+    const chats = ctx.alias("chats");
+    const collection = (chats as Record<string, unknown> | undefined)?.ChatCollection;
+    const current = (collection as { getActive?: () => Record<string, unknown> } | undefined)?.getActive?.();
+    return jidOf(current?.id) || jidOf(current);
+}
+
+function prepareActionHost(host: HTMLElement): void {
+    host.classList.add("wf-mark-read-slot-host");
+    if (getComputedStyle(host).position === "static" || !getComputedStyle(host).position) {
+        host.dataset.wfReceiptPosition = host.style.position;
+        host.style.position = "relative";
+    }
+    if (host.getAttribute("aria-hidden") === "true") {
+        host.dataset.wfRestoreAriaHidden = "true";
+        host.removeAttribute("aria-hidden");
+    }
+}
+
+function releaseActionHost(host: HTMLElement): void {
+    if (host.dataset.wfReceiptPosition !== undefined) {
+        if (host.style.position === "relative") host.style.position = host.dataset.wfReceiptPosition;
+        delete host.dataset.wfReceiptPosition;
+    }
+    if (host.dataset.wfRestoreAriaHidden === "true") {
+        host.setAttribute("aria-hidden", "true");
+        delete host.dataset.wfRestoreAriaHidden;
+    }
+    host.classList.remove("wf-mark-read-slot-host");
+}
+
+function positionReceiptButton(button: HTMLElement, badge: HTMLElement, host: HTMLElement): void {
+    const slot = rectInHost(badge.getBoundingClientRect(), host);
+    button.style.left = `${slot.left}px`;
+    button.style.top = `${slot.top}px`;
+    button.style.width = `${slot.width}px`;
+    button.style.height = `${slot.height}px`;
+}
+
 function injectStyles(ctx: PluginContext): void {
     ctx.dispose(() => {
-        manualSendTrigger = false;
+        manualSendTargets.clear();
         document.querySelectorAll(".wf-mark-read-header-btn").forEach(button => {
             button.remove();
         });
@@ -395,50 +553,55 @@ function injectStyles(ctx: PluginContext): void {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 28px;
-    height: 28px;
+    padding: 0;
     position: absolute;
-    inset: 50% 0 auto auto;
-    transform: translateY(-50%);
+    right: auto;
+    bottom: auto;
     border: none;
+    appearance: none;
+    box-sizing: border-box;
+    min-width: 0;
+    min-height: 0;
+    line-height: 0;
     border-radius: 50%;
     background: var(--background-default, #202c33);
     color: var(--text-secondary, #8696a0);
     cursor: pointer;
     opacity: 0;
     pointer-events: none;
-    transition: opacity 120ms ease, color 120ms ease, background-color 120ms ease, transform 120ms ease;
+    transition: opacity 120ms ease, color 120ms ease, background-color 120ms ease;
     z-index: 1;
 }
-#pane-side [role="row"] [data-testid="icon-unread-count"] { transition: visibility 120ms ease; }
-#pane-side [role="row"].wf-mark-read-ready:hover .wf-mark-read-row-btn,
-#pane-side [role="row"].wf-mark-read-ready:focus-within .wf-mark-read-row-btn,
+.wf-mark-read-ready [data-testid="icon-unread-count"] { transition: visibility 120ms ease; }
+.wf-mark-read-ready:focus-within .wf-mark-read-row-btn,
 .wf-mark-read-row-btn:focus-visible {
     opacity: 1;
     pointer-events: auto;
 }
-#pane-side [role="row"].wf-mark-read-ready:hover [data-testid="icon-unread-count"],
-#pane-side [role="row"].wf-mark-read-ready:focus-within [data-testid="icon-unread-count"],
-#pane-side [role="row"].wf-local-read [data-testid="icon-unread-count"] { visibility: hidden; }
-.wf-mark-read-slot-host {
-    position: relative;
-    min-width: 28px;
-    min-height: 28px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: flex-end;
-}
-.wf-mark-read-row-btn:hover { color: var(--primary, #00a884); background: var(--background-default-hover, rgba(255,255,255,0.08)); }
-.wf-mark-read-row-btn.sent { color: var(--primary, #00a884); animation: wf-mark-read-pulse 400ms cubic-bezier(0.16, 1, 0.3, 1); }
+.wf-mark-read-ready:focus-within [data-testid="icon-unread-count"],
+.wf-local-read [data-testid="icon-unread-count"] { visibility: hidden; }
+.wf-reading-count [data-testid="icon-unread-count"] { visibility: hidden; }
+.wf-local-count { position:absolute; box-sizing:border-box; display:inline-flex; align-items:center; justify-content:center; border-radius:999px; font-family:inherit; font-size:12px; font-weight:600; line-height:1; color:#092416; background:var(--unread-marker-background,#25d366); pointer-events:none; }
+.wf-local-count[data-kind="held"] { background:#f4c34e; color:#302400; }
+.wf-mark-read-ready:focus-within .wf-local-count { visibility:hidden; }
+.wf-mark-read-row-btn svg { display:block; flex:none; width:18px; height:18px; pointer-events:none; }
+.wf-mark-read-row-btn:focus-visible { outline:2px solid var(--primary,#25d366); outline-offset:2px; }
+.wf-mark-read-row-btn[aria-busy="true"] { color: var(--text-secondary, #8696a0); cursor: progress; }
+.wf-mark-read-row-btn.sent { color: var(--primary, #00a884); }
 .wf-mark-read-row-btn.failed { color: var(--wds-cool-gray-negative, #ea4335); }
-@keyframes wf-mark-read-pulse {
-    0% { transform: scale(0.95); }
-    50% { transform: scale(1.15); }
-    100% { transform: scale(1); }
+@media (hover: hover) and (pointer: fine) {
+    .wf-mark-read-ready:hover .wf-mark-read-row-btn {
+        opacity: 1;
+        pointer-events: auto;
+    }
+    .wf-mark-read-ready:hover [data-testid="icon-unread-count"] {
+        visibility: hidden;
+    }
+    .wf-mark-read-ready:hover .wf-local-count { visibility:hidden; }
+    .wf-mark-read-row-btn:hover { color: var(--primary, #00a884); background: var(--background-default-hover, rgba(255,255,255,0.08)); }
 }
 @media (prefers-reduced-motion: reduce) {
     .wf-mark-read-row-btn { transition: none; }
-    .wf-mark-read-row-btn.sent { animation: none; }
 }
 `);
 }
