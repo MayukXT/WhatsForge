@@ -30,6 +30,46 @@ pub struct Target {
     pub ws_url: String,
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelled_calls_release_pending_requests() {
+        let (outgoing, mut queue) = mpsc::unbounded_channel();
+        let session = Arc::new(Session {
+            outgoing,
+            next_id: AtomicU64::new(1),
+            pending: Mutex::new(HashMap::new()),
+            event_handlers: Mutex::new(Vec::new()),
+        });
+        let calling = session.clone();
+        let task = tokio::spawn(async move { calling.call("Runtime.evaluate", json!({})).await });
+        queue.recv().await.unwrap();
+        assert_eq!(session.pending.lock().unwrap().len(), 1);
+        task.abort();
+        let _ = task.await;
+        assert!(session.pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dropping_a_session_closes_its_socket() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+            assert!(matches!(socket.next().await, Some(Ok(Message::Close(_)))));
+        });
+        let (session, reader) = Session::open(&format!("ws://{address}")).await.unwrap();
+        let weak = Arc::downgrade(&session);
+        drop(session);
+        assert!(weak.upgrade().is_none());
+        tokio::time::timeout(Duration::from_secs(2), server).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), reader).await.unwrap().unwrap();
+    }
+}
+
 async fn get(port: u16, path: &str) -> Result<String> {
     let mut stream = tokio::time::timeout(
         Duration::from_secs(3),
@@ -130,6 +170,17 @@ pub struct Session {
     event_handlers: Mutex<Vec<EventHandler>>,
 }
 
+struct PendingCall<'a> {
+    session: &'a Session,
+    id: u64,
+}
+
+impl Drop for PendingCall<'_> {
+    fn drop(&mut self) {
+        self.session.pending.lock().unwrap().remove(&self.id);
+    }
+}
+
 impl Session {
     /// Returns the session and a handle that completes when the socket closes —
     /// which is the signal to reconnect.
@@ -161,17 +212,23 @@ impl Session {
             let _ = sink.close().await;
         });
 
-        let reading = session.clone();
+        let reading = Arc::downgrade(&session);
         let reader = tokio::spawn(async move {
             while let Some(message) = source.next().await {
                 match message {
-                    Ok(Message::Text(text)) => reading.route(&text),
+                    Ok(Message::Text(text)) => {
+                        let Some(session) = reading.upgrade() else { break };
+                        session.route(&text);
+                    }
                     Ok(Message::Close(_)) | Err(_) => break,
                     _ => {}
                 }
             }
             // Fail everything still waiting so callers stop hanging.
-            reading.pending.lock().unwrap().clear();
+            if let Some(session) = reading.upgrade() {
+                session.pending.lock().unwrap().clear();
+                session.event_handlers.lock().unwrap().clear();
+            }
             writer.abort();
         });
 
@@ -201,6 +258,9 @@ impl Session {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, tx);
+        // Covers timeout, a cancelled future, and a failed socket send as well
+        // as an ordinary response. None should retain a pending request.
+        let _pending = PendingCall { session: self, id };
 
         let payload = json!({ "id": id, "method": method, "params": params }).to_string();
         self.outgoing

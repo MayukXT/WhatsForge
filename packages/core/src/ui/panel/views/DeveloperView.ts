@@ -7,7 +7,7 @@
 import { activeHooks, hookCount, performanceSnapshot } from "../../../hooks/engine";
 import { BUILD_ID, type LogEntry, recentLogs } from "../../../log";
 import { moduleCount } from "../../../modules/registry";
-import { all, isEnabled, isRunning } from "../../../plugins/manager";
+import { all, featuresOf, isEnabled, isRunning } from "../../../plugins/manager";
 import { h, type Node } from "../../host";
 
 export function DeveloperView(): Node {
@@ -20,6 +20,9 @@ export function DeveloperView(): Node {
     const runningPlugins = pluginEntries.filter(entry => isRunning(entry.def.id)).length;
     const performance = performanceSnapshot();
     const errors = logs.filter(entry => entry.level === "error").length;
+    const featureIssues = pluginEntries
+        .flatMap(entry => featuresOf(entry.def.id))
+        .filter(feature => feature.state === "degraded" || feature.state === "unsupported").length;
 
     return h(
         "div",
@@ -46,20 +49,24 @@ export function DeveloperView(): Node {
                 h(
                     "p",
                     { className: "wf-diagnostics-summary-title" },
-                    errors > 0 ? "Review recent errors" : "Healthy"
+                    featureIssues > 0
+                        ? "Some features need attention"
+                        : errors > 0
+                          ? "Review recent errors"
+                          : "No recent core errors"
                 ),
                 h(
                     "p",
                     { className: "wf-diagnostics-summary-hint" },
                     errors > 0
                         ? `${errors} error${errors === 1 ? "" : "s"} in the visible log window.`
-                        : "No core errors in the visible log window."
+                        : `${featureIssues} reported feature issues. A clear log does not verify plugin behavior.`
                 )
             ),
             h(
                 "span",
                 { className: `wf-health-state${errors > 0 ? " review" : ""}` },
-                errors > 0 ? "Needs review" : "Healthy"
+                errors > 0 || featureIssues > 0 ? "Needs review" : "Log clear"
             )
         ),
         h(

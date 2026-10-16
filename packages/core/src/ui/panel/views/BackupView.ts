@@ -65,6 +65,14 @@ export function BackupView(props?: BackupViewProps): Node {
         "div",
         { className: "wf-backup-view" },
         h(
+            "p",
+            { className: "wf-section-hint" },
+            "Includes settings, wallpapers, sound selections and ignored contacts. Captured messages, uploaded audio and local reading progress stay on this device."
+        ),
+        ...(JSON.parse(jsonString).preferences?.warnings ?? []).map((warning: string) =>
+            h("p", { role: "alert", className: "wf-section-hint" }, warning)
+        ),
+        h(
             "div",
             { className: "wf-content-header" },
             h(
@@ -107,7 +115,7 @@ export function BackupView(props?: BackupViewProps): Node {
                     h(
                         "p",
                         { className: "wf-plugin-desc" },
-                        "Loads a previously exported WhatsForge config and applies it instantly."
+                        "Restores settings and per-chat preferences. Older backups leave per-chat preferences unchanged."
                     )
                 ),
                 h(

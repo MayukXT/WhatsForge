@@ -7,6 +7,8 @@
             "!**/dist",
             "!**/node_modules",
             "!**/target",
+            "!output-dump",
+            "!backups",
             "!assets",
             "!reference",
             "!sandbox",

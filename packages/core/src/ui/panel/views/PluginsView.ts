@@ -17,7 +17,7 @@ import {
     riskOf,
     toggle
 } from "../../../plugins";
-import { failureOf, isEnabled, isRunning } from "../../../plugins/manager";
+import { failureOf, featuresOf, isEnabled, isRunning } from "../../../plugins/manager";
 import { h, type Node } from "../../host";
 import { ChevronIcon, CloseIcon, PluginIcon, SearchIcon } from "../../icons";
 import { OptionRows } from "./OptionRows";
@@ -243,6 +243,10 @@ function PluginRow(entry: Entry, props: PluginsViewProps, index: number): Node {
     const open = props.expanded === def.id;
     const hasDetail = Boolean(def.settings) || def.permissions.length > 0 || Boolean(def.caveat);
     const failure = failureOf(def.id);
+    const features = featuresOf(def.id);
+    const issues = features.filter(
+        feature => feature.state === "degraded" || feature.state === "unsupported"
+    );
     const warningLabel = riskLabel(risk, def.accountRisk);
     const warningTooltip = riskTooltip(risk, def.permissions, def.accountRisk);
 
@@ -295,6 +299,23 @@ function PluginRow(entry: Entry, props: PluginsViewProps, index: number): Node {
                     // panel never claims something is running when it is not.
                     on && !isRunning(def.id)
                         ? h("p", { className: "wf-plugin-problem" }, failure ?? "on, but not running")
+                        : on && issues.length
+                          ? h(
+                                "p",
+                                { className: "wf-plugin-problem" },
+                                issues.map(issue => `${issue.name}: ${issue.detail}`).join(" ")
+                            )
+                          : null,
+                    open && on && isRunning(def.id)
+                        ? h(
+                              "div",
+                              { className: "wf-plugin-desc", "aria-label": "Feature availability" },
+                              features.length
+                                  ? features.map(feature =>
+                                        h("p", { key: feature.name }, `${feature.name}: ${feature.detail}`)
+                                    )
+                                  : "Plugin started. Feature availability has not been verified in this session."
+                          )
                         : null
                 )
             ),

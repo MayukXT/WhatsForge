@@ -7,7 +7,6 @@
  * live re-apply. No plugin ships markup, so every plugin's settings look and
  * behave the same, and improving this file improves all of them at once.
  */
-import { optionsChanged } from "../../../plugins/manager";
 import type { PluginOption, SettingsSchema, SettingsValues } from "../../../plugins/types";
 import { settingsStore } from "../../../state/settings";
 import { h, type Node } from "../../host";
@@ -32,7 +31,6 @@ export function OptionRows(
 
     const commit = (key: string, value: unknown) => {
         settingsStore.setPluginOptions(pluginId, { [key]: value });
-        optionsChanged(pluginId, [key]);
         onUpdate?.();
     };
 

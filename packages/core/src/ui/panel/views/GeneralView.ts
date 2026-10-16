@@ -67,7 +67,7 @@ export function GeneralView(props?: GeneralViewProps): Node {
             SwitchRow({
                 title: "Enable WhatsForge",
                 description:
-                    "Master toggle for all hooks and features. Turn off to run 100% vanilla WhatsApp.",
+                    "Switch all plugins on or off. Appearance and the settings panel remain available.",
                 checked: general.enabled,
                 onChange: checked => {
                     settingsStore.updateGeneral({ enabled: checked });
@@ -86,7 +86,11 @@ export function GeneralView(props?: GeneralViewProps): Node {
         ),
 
         h("h3", { className: "wf-section-title" }, "Danger zone"),
-        h("p", { className: "wf-section-hint" }, "Clears every setting, plugin choice, and custom CSS."),
+        h(
+            "p",
+            { className: "wf-section-hint" },
+            "Resets settings, themes, per-chat wallpapers, sound selections, and ignored contacts. Message history, uploaded audio, and local reading progress are kept."
+        ),
         h(
             "div",
             { className: "wf-group-card danger" },
@@ -118,7 +122,8 @@ export function GeneralView(props?: GeneralViewProps): Node {
                             if (
                                 confirm("Reset all WhatsForge settings to defaults? This cannot be undone.")
                             ) {
-                                settingsStore.reset();
+                                if (!settingsStore.reset())
+                                    alert("Could not reset preferences. Your existing settings were kept.");
                                 update();
                             }
                         }
