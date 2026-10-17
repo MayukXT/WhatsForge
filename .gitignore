@@ -3,6 +3,8 @@ node_modules/
 dist/
 build/
 out/
+output-dump/
+backups/
 *.tsbuildinfo
 .pnpm-store/
 npm-debug.log*
@@ -34,9 +36,5 @@ Desktop.ini
 .vscode/
 .idea/
 
-# Internal / Agent / Local Knowledge Base
-.agents/
-.claude/
-kb/
-graphify-out/
-reference/
+# Personal plugins are compiled locally, not published with the project.
+packages/userplugins/

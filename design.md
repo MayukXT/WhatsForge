@@ -5,6 +5,20 @@ It applies to the real panel mounted inside WhatsApp Desktop. It does not apply
 to `demo/gui-preview.html` or `demo/button-demo.html`; those are independent
 preview artifacts and must not be changed as part of panel work.
 
+## Plugin surfaces — approved repair contract (2026-10-08)
+
+Plugin controls live in WhatsApp Desktop's existing action slots. A download action requires an identified viewer and current media; reactions are never Status viewers. Contact editors carry the drawer's represented contact, even while a different group is active.
+
+Ghost uses the native unread badge's measured rectangle in both normal and archived lists. A green count means messages not yet read locally; amber `#f4c34e` with dark `#302400` text means locally read messages whose receipts remain held. New green counts take precedence: 20 amber + 3 arrivals shows 3 green, then 23 amber after reading. Labels explain the state without relying only on color. This second semantic color is intentional and independent of the selected action accent.
+
+On row hover or keyboard focus, the double-tick action occupies that same badge slot. The native mute and chat-menu controls keep their own positions. The tick has a fixed 18px drawing, no dropdown affordance, and an accessible receipt-action label. Placement converts scaled viewport coordinates back to CSS coordinates. Disabling the plugin restores owned styles and removes controls.
+
+Local reading pauses when the conversation is hidden or covered by the WhatsForge settings panel or a dialog. Returning to the conversation starts a fresh visible dwell before messages can become amber.
+
+Plugin dialogs share a flat host-token surface, 25px corners, pill controls, a 2px focus outline, Escape, focus containment and restoration. They fit the viewport with internal scrolling. Inputs and preview/save failures remain visible. Sound uploads show file/duration limits, preview/stop, per-chat/default assignment, and device-only storage. Compact row height only changes after the native virtualizer receives the same height; CSS alone must not change row geometry.
+
+Validation uses isolated synthetic fixtures before a separately approved test in the actual Desktop client. Fixture screenshots demonstrate layout, not successful native notifications or server receipts.
+
 The attached `whatsapp.design.md` is the reference system. WhatsForge borrows
 its restraint, regular-weight WhatsApp Sans hierarchy, pill chrome, generous
 tiles, flat elevation, and one default voltage-green primary action. The real
@@ -359,3 +373,56 @@ WhatsApp viewport:
 | 2026-08-26 | Promoted Appearance to host-wide semantic theming and added bounded CSS themes-folder discovery | The panel setting must visibly affect WhatsApp itself; body-level WDS tokens are the stable integration point, while the loader keeps arbitrary filesystem access out of the page |
 | 2026-08-26 | Mapped WhatsApp's persistent-branded activity token to the selected accent | The native rail/status/channel/archive indicators used a separate green token, which made accent changes appear incomplete; contact-photo colours remain intentionally untouched |
 | 2026-08-26 | Moved the editor action into the Configuration preview heading and disabled inactive plugin sub-controls | Inline actions keep the backup surface compact, and disabled-but-visible options make plugin state legible without changing stored defaults |
+| 2026-09-03 | Integrated IgnoreThem into Contact Info horizontal action rail as a 44px circular button | Replaces misplaced text cards under phone numbers and danger lists with a native action matching Message/Voice/Video |
+| 2026-09-03 | Rebuilt Custom Wallpaper modal with local file upload, image compressor, and live chat preview | Solved missing file picker and eliminated AI-slop generic styling in favor of crisp minimalist-ui dark aesthetic |
+| 2026-09-03 | Ghost Mode chat-list unread badge swap with double-check action and tree-nested settings | Provides frictionless manual read receipts on hover/active while removing intrusive header checkmarks |
+| 2026-09-03 | Scoped Media Vault avatar download strictly to the contact drawer hero avatar | Prevents avatar download buttons from appearing on common groups or participant thumbnails |
+
+
+
+## Reliability and composer assistance
+
+The master control explicitly switches plugins on/off; appearance and settings remain available. Disabled-plugin option changes must not enable the plugin. Imported or reset configuration updates live controls. Plugin buttons must reappear after re-enable and refresh when WhatsApp reuses a row. Quick Mentions must preserve the draft caret and cancel delayed selection after chat/draft changes; Direct Message must keep its form open and show an error on failure.
+
+Proposed writing-assistance feature (Harper recommended for free, private checking on older PCs; implementation pending): underline issues only inside the active message composer, with an anchored hover/focus suggestion popover. No permanent panel or reserved chat space, no automatic replacement, and no automatic sending. Preserve wrapping, caret, selection, undo, mentions, emoji, and IME composition. Errors and optional style suggestions need distinct underlines plus text labels; colour alone must not convey meaning. No provider integration is included in this build.
+
+## Proposed plugin integration repairs — 2026-10-06
+
+Implementation pending. These requirements extend the native integration rules to
+plugin actions inside WhatsApp. Earlier decision-log entries record design intent;
+placement, keyboard behavior, and feature outcomes still require verification.
+
+### Surface and action ownership
+
+| Surface | Intended action and placement | Required identity |
+|---|---|---|
+| Status viewer | One contextual download action in the viewer's verified action area | Current Status item and available media |
+| Chat row | Ghost's manual receipt action in the dedicated unread slot, visible on hover, active selection, or keyboard focus | Current row's chat; preserve mute, pin, time, and menu space |
+| Contact/group info | Wallpaper, sound, ignore, or profile action in the relevant native action area | Entity represented by the drawer, including a member opened from a group |
+| Message context menu | Inspector and applicable message actions through the native menu interaction | Selected message, revalidated when the action runs |
+| Ignored content | Counted, accessible disclosure replacing the complete concealed content region | Current messages and senders; no revealed state carried into reused rows |
+
+Generic dialogs, reaction details, reaction pickers, and ordinary media containers
+must not receive Status actions. An unresolved surface or target remains untouched.
+Controls belong to the current surface and must disappear when it closes or changes
+identity. Repeated enable/disable cycles must produce one control and restore host
+styles completely.
+
+### Shared interaction and visual language
+
+Preserve the current flat design, regular typography, single accent, and host
+geometry. Use verified native components and semantic host tokens for plugin
+actions. Shared editor primitives provide consistent fields, buttons, spacing,
+overlay layers, and feedback; small native menus retain native sizing instead of
+inheriting the panel's large tile geometry.
+
+Every action needs a semantic button/menu contract, an accessible name, visible
+focus, and keyboard activation. Editors need labeled fields, initial focus, focus
+containment, Escape dismissal, and focus return to their trigger. Errors preserve
+recoverable input. Loading, unavailable, requested-download, and completed states
+must describe the actual outcome; enabling a plugin does not establish capability.
+
+Verify narrow/full-width windows, long labels, light/dark/accent themes, reduced
+motion, and 80/100/125/200% zoom. Row density changes must agree with virtualized
+list geometry. Keep Ghost's existing suppression behavior while repairing its
+placement. Cosmetic polish follows correct surface, identity, and action behavior.

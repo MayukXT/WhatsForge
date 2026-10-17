@@ -1,50 +1,27 @@
 # Safety
 
-Honest version: your WhatsApp account is worth more than any feature in this repository. This page explains what the real risks are, and what WhatsForge does structurally — not as advice you have to remember — to keep them small.
+WhatsForge runs inside the official WhatsApp Desktop page. It does not replace WhatsApp's protocol implementation or change files in the installed WhatsApp package. Runtime modifications can still affect account behaviour, break after updates, and conflict with WhatsApp's terms. There is no measured account-safety guarantee.
 
-## What actually gets WhatsApp accounts banned
+## Current boundaries
 
-Looking at what is publicly documented about WhatsApp enforcement, restrictions come from three places:
+- **Original resources stay intact.** The loader registers a document-start script through the local WebView2 debugging channel. It does not rewrite served JavaScript/CSS or add script elements to the page.
+- **No chat-message sending API.** No bundled plugin requests `messages:send` or calls outgoing chat-message actions. Ghost Mode can suppress or manually send read receipts and change presence behaviour; this is labelled separately.
+- **Visible permissions.** Risk labels come from declared permissions plus an account-risk marker that can only raise the warning. Declarations are not a sandbox: compiled plugins share access to the page. Review third-party source before building it.
+- **Contained failures.** Core cleans up failed startup, guards callbacks registered through its helpers, and falls through when a hook wrapper fails. Exceptions from WhatsApp's own functions propagate normally. These protections cannot isolate arbitrary JavaScript or unmanaged async work.
+- **Capability checks.** Missing required modules defer startup until later registrations; incompatible exports keep the plugin inactive with its settings intact. This does not certify an unknown WhatsApp version.
+- **Bounded startup reloads.** The resident loader waits for page readiness and attempts at most one recovery reload per page target and core build during its session. Repeated attach failures cannot keep reloading the same page. Logs explain when a manual restart is needed.
+- **Local data.** Configuration is kept in localStorage, with a last-good backup. AntiRevoke stores locally observed history in IndexedDB. There is no telemetry or cloud account. Remote wallpaper URLs and external links still make ordinary network requests.
 
-1. **Unofficial clients.** Modified builds of the app, and libraries that speak WhatsApp's protocol themselves, are fingerprinted and banned. This is the source of almost every ban story you will read.
-2. **Automated or bulk messaging.** Unsolicited sends, blasts, scripted replies, mass group joins. Detected from behaviour, regardless of what software you use.
-3. **Reports from other people.** Enough blocks and reports and enforcement follows anyway.
+The master switch stops plugins. It leaves appearance and the settings panel available; it is not an uninstall switch. Use the native installer to remove the loader and its Windows policy settings.
 
-## Where WhatsForge sits
+## Plugin limitations
 
-WhatsForge is not a client. WhatsApp's own signed application does every network operation, exactly as shipped. WhatsForge changes what the already-running interface does, inside your own machine. Nothing about the client identity, the version handshake, or the traffic WhatsApp sees is ours.
+AntiRevoke can retain only content observed locally; it cannot recover messages deleted before observation. Media downloads cannot recreate missing View Once media or defeat server expiry. Pin-limit changes can be rejected by WhatsApp or fail to sync. Focus uses the current Windows hybrid notification and incoming-call hooks; compatibility and native delivery still need verification after client updates. Quick Mentions can fall back to plain visible text when a native mention picker is unavailable.
 
-That places the baseline well below a modified app. It is not zero, and the honest statement is this: **the residual risk comes from what plugins do, not from WhatsForge existing.**
+Ghost's local reading ledger stores message identifiers and reading anchors on this device, separately from WhatsApp receipts. Green means unseen locally; amber means locally read with receipts held. Observation does not send receipts. The manual action and optional mark-on-send behavior do. Settings backups/reset cover portable preferences, not this ledger, captured history, or uploaded sound bytes; those remain on the device.
 
-## What the design enforces
+## Using and testing
 
-**No protocol involvement.** WhatsForge never builds, signs or sends WhatsApp protocol messages, and never talks to WhatsApp's servers itself. It only calls code the page already calls.
+Use a spare account with synthetic contacts for behavioural tests. Keep exported settings before changing builds. Disable a misbehaving plugin and report the WhatsForge version, build ID, and capability error; do not include chat contents, phone numbers, tokens, or browser profile files.
 
-**Nothing WhatsApp ships is altered.** Not the installed package, not files on disk, not the JavaScript or CSS the servers send. WhatsApp's integrity verification continues to pass, which is both the point and a useful signal — if it ever stopped passing, that would be a bug.
-
-**Sending is a permission, not an assumption.** No first-party plugin requests `messages:send`, and no shipped plugin calls WhatsApp's outgoing message action. The permission remains a separate high-risk surface that requires review before it is added.
-
-**Risk is visible.** Every plugin shows a level — safe, caution, or risky — computed from declared permissions plus an explicit account-risk marker. The marker can only raise the warning: ghost mode is critical/high-risk, and local media/pin exceptions are caution-level.
-
-**No pretending to WhatsApp's servers.** Features like hiding read receipts or online status are implemented only where WhatsApp itself supports suppressing that signal. Faking it locally while the server believes otherwise creates inconsistencies that are both detectable and user-hostile, so those features are not shipped.
-
-**Failure contained.** Every hook catches its own errors. A plugin that misbehaves turns itself off; it does not break WhatsApp and does not generate error reports on WhatsApp's side.
-
-**Compatibility gating.** Plugins that depend on private WhatsApp modules run a side-effect-free capability probe first. If an export or required shape is missing, the plugin stays installed with its settings intact but remains inert and the panel reports why. This is capability gating, not a promise that an unknown future WhatsApp build is supported.
-
-**Settings recovery.** The local settings store keeps a last-good snapshot before each write. If a WebView/storage interruption or malformed state is encountered, the store restores that snapshot automatically; the panel's explicit export remains the portable backup.
-
-**Local only.** No telemetry, no analytics, no crash reporting, no accounts. A plugin that wants network access must name the host it will contact, and you see it.
-
-## What will not be accepted
-
-Regardless of demand: bulk senders, broadcast tools, scheduled or automatic replies without a per-message user action, anything that re-requests content a sender deleted, and anything that runs multiple accounts or clones a session. These map directly onto the behaviours that get accounts banned.
-
-## Your part
-
-- Try WhatsForge on a spare number first if you can.
-- Read the permissions before enabling a plugin.
-- Be sceptical of third-party plugins. They run with the same access as the app.
-- If something behaves oddly, disable WhatsForge from the panel and restart WhatsApp.
-
-No guarantees are offered. See [LICENSE](../LICENSE).
+Unsolicited bulk messaging and session cloning are outside the project's scope. No guarantees are offered. See [LICENSE](../LICENSE).

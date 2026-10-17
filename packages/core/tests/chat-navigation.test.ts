@@ -47,6 +47,11 @@ beforeEach(() => {
     (globalThis as unknown as Record<string, unknown>).require = (name: string) =>
         name === "WAWebChatCollection" ? { ChatCollection: collection } : undefined;
     install();
+    (window as unknown as { __d: (...args: unknown[]) => void }).__d(
+        "WAWebChatCollection",
+        [],
+        () => undefined
+    );
 });
 
 afterEach(() => {

@@ -50,6 +50,11 @@ beforeEach(() => {
     (globalThis as unknown as { require?: unknown }).require = (name: string) =>
         name === "WAWebMsgCollection" ? { MsgCollection: collection } : undefined;
     install();
+    (window as unknown as { __d: (...args: unknown[]) => void }).__d(
+        "WAWebMsgCollection",
+        [],
+        () => undefined
+    );
 });
 
 afterEach(() => {

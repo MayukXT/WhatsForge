@@ -8,11 +8,11 @@ That single fact shapes the whole design. There is no local script bundle to edi
 
 ## Design rules
 
-1. **Nothing WhatsApp ships is modified.** Not the installed package, not the files on disk, not a single byte of the JavaScript or CSS the servers send. WhatsApp's own integrity checks stay intact and keep passing.
+1. **Nothing WhatsApp ships is modified.** Not the installed package, not the files on disk, not a single byte of the JavaScript or CSS the servers send. This avoids rewriting the resources those integrity checks inspect; future compatibility is not guaranteed.
 2. **Everything is reversible.** Enabling and disabling a plugin takes effect immediately, without restarting WhatsApp, because every hook is a wrapper that can be unwrapped.
-3. **It has to look like it belongs.** WhatsForge's interface is built from WhatsApp's own React components and styled with WhatsApp's own design tokens. Themes, text size, language and right-to-left layouts follow automatically, because there is no parallel styling system to keep in sync.
-4. **Failure is contained.** A plugin that breaks turns itself off. It does not take WhatsApp with it, and it never lets an exception escape into WhatsApp's code. DOM-start races, timers, listeners, and observers are guarded at the shared context boundary.
-5. **Nothing leaves your machine.** No telemetry, no analytics, no accounts. Settings are local.
+3. **It has to look like it belongs.** WhatsForge's interface is built from WhatsApp's own React components and styled with WhatsApp's own design tokens. The panel uses the host's React and design tokens. Plugin DOM surfaces need their own compatibility and accessibility checks.
+4. **Failure is contained.** Startup failures tear down the plugin; guarded callbacks contain plugin errors, and failing hook wrappers fall through to the original call. Host-function exceptions retain their original behaviour. Direct page access and unmanaged async callbacks remain the plugin author's responsibility.
+5. **Local settings and history.** No telemetry, analytics, or cloud account. User-selected remote wallpaper URLs and external links still contact their destinations.
 
 ## The three layers
 
@@ -27,7 +27,7 @@ That single fact shapes the whole design. There is no local script bundle to edi
 ┌───────┴────────────────┐        ┌─────────┴──────────────────┐
 │ Loader        (Rust)   │        │ Core          (TypeScript) │
 │ install / uninstall    │        │ module registry & finders  │
-│ doctor / update        │◄──────►│ hook engine                │
+│ doctor / repair        │◄──────►│ hook engine                │
 │ optional native bridge │  JSON  │ UI anchor registry         │
 └────────────────────────┘        │ settings store             │
                                   │ plugin manager             │
@@ -48,13 +48,13 @@ The loader then runs with the user's session, waits for WhatsApp, and hands the 
 
 Because the channel is local and powerful, the loader keeps it bound to the loopback interface, never on a fixed port, and shuts it down with WhatsApp.
 
-It also provides `doctor` (checks the install and reports what is wrong in plain language), handles updates, holds settings and installed plugins on disk, and optionally exposes a permissioned bridge for plugins that ask for filesystem or database access.
+It provides `doctor`, install/repair/uninstall, a configuration-editor handoff, and bounded discovery of local CSS themes. Settings live in page localStorage; AntiRevoke history lives in IndexedDB. Plugins are compiled into the core bundle. Automatic release checking and generic plugin network/filesystem/database services are not implemented. Core can consume a future update handoff; About currently links to releases manually.
 
 ### Core
 
 Loads before WhatsApp's own scripts and sets up, in order:
 
-**Module registry.** WhatsApp Web is built from thousands of named modules, registered through a global `define` call as the page loads. Core wraps that call before WhatsApp's own code runs, so it ends up with a map of every module in the app. The names are meaningful and stable across releases — `WAWebSendMsgChatAction`, `WAWebChatCollection` — so a plugin asks for what it wants by name, and anyone reading the plugin can see exactly which part of WhatsApp it touches. Matching on a module's exports or its source text exists as a fallback for when a name changes.
+**Module registry.** WhatsApp Web is built from thousands of named modules, registered through a global `define` call as the page loads. Core wraps that call before WhatsApp's own code runs, so it ends up with a map of every module in the app. The names are meaningful but can change across releases — `WAWebSendMsgChatAction`, `WAWebChatCollection` — so a plugin asks for what it wants by name, and anyone reading the plugin can see exactly which part of WhatsApp it touches. Matching on a module's exports or its source text exists as a fallback for when a name changes.
 
 **Hook engine.** The primary way plugins change behaviour: wrap a function on a module's exports, keep the original, restore it on unhook. Wrappers are exception-tight and individually attributed, so a misbehaving plugin is identifiable and removable at runtime.
 
@@ -64,7 +64,7 @@ Loads before WhatsApp's own scripts and sets up, in order:
 
 **Settings store.** A typed schema per plugin renders its own settings UI; values persist locally and changes are reactive.
 
-**Plugin manager.** Resolves dependencies, enforces declared permissions, starts plugins at the right lifecycle stage, and isolates failures.
+**Plugin manager.** Resolves dependencies, validates permission declarations, reconciles saved enable/options state, and retries missing-module startup after module registration. Its helper methods guard callbacks and clean up owned resources. Compiled plugins are trusted code, not sandboxed extensions.
 
 **Capability gate.** Plugins probe the WhatsApp exports and shapes they require before starting. If a capability is missing, the plugin stays installed but inert and the WhatsForge panel explains why. Half-working is worse than off.
 
@@ -79,21 +79,21 @@ surface changes.
 
 ### Plugins
 
-Declarative objects: metadata, permissions, settings schema, hooks, UI contributions, styles, and `start`/`stop`. See [PLUGIN-API.md](PLUGIN-API.md).
+Objects with metadata, permission declarations, a settings schema, compatibility checks, and synchronous lifecycle callbacks. Context helpers install hooks, styles, and listeners. See [PLUGIN-API.md](PLUGIN-API.md).
 
 ## Where WhatsForge appears
 
-A WhatsForge entry in WhatsApp's left nav rail, rendered with the same component the native entries use, opening a panel that matches WhatsApp's own settings surfaces. From there: enable/disable plugins, per-plugin settings, import/export configuration, and uninstall.
+A WhatsForge entry in WhatsApp's left nav rail, rendered with the same component the native entries use, opening a panel that matches WhatsApp's own settings surfaces. From there: enable/disable plugins, per-plugin settings, appearance, import/export configuration, and diagnostics. Uninstall is available in the native installer.
 
 ## Permissions and risk
 
-Plugins declare what they need — reading messages, sending messages, filesystem, network hosts. Core derives a risk level from that and shows it. Anything that can send or automate messages is disabled until explicitly confirmed and is rate-limited by core, because automated messaging is the behaviour most likely to get a WhatsApp account restricted. See [SAFETY.md](SAFETY.md).
+Plugins declare what they need — reading messages, sending messages, filesystem, network hosts. Core derives a risk level from that and shows it. No bundled plugin sends chat messages, and no general sending or rate-limiting service is exposed. Permission declarations inform users but do not sandbox third-party code. See [SAFETY.md](SAFETY.md).
 
 ## Repository layout
 
 ```
 packages/core       mod runtime injected into WhatsApp Web
 packages/plugins    first-party plugins
-packages/loader     Rust loader: install/uninstall/doctor/update, native bridge
+packages/loader     Rust loader: install/repair/uninstall/doctor, fixed native operations
 docs/               documentation
 ```

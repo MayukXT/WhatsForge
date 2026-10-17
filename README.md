@@ -4,13 +4,13 @@ A plugin platform for the official WhatsApp Desktop client on Windows.
 
 WhatsForge adds a panel to WhatsApp's sidebar where you turn features on and off. Plugins are built from WhatsApp's own interface components, so they look and behave like parts of the app rather than something pasted on top.
 
-> **Early development.** Nothing here is usable yet. The architecture and plugin interface are documented; the implementation is starting.
+> **Experimental.** The Windows loader, settings panel, and 17 bundled plugins are implemented. Features that depend on WhatsApp's private modules can become unavailable after a WhatsApp update; the panel reports failed capability checks.
 
 ## How it works, briefly
 
 WhatsApp for Windows is a native shell around an embedded browser that runs WhatsApp Web. WhatsForge loads its own code into that page and changes behaviour at runtime.
 
-It does not modify WhatsApp. The installed application, its files, and the code WhatsApp's servers send are all left exactly as they are — WhatsApp's own integrity checks keep passing. Nothing is copied into WhatsApp's folder.
+The installed application, its files, and the code WhatsApp's servers send are left intact. Nothing is copied into WhatsApp's folder; changes apply to the running page.
 
 Installing changes one per-user Windows setting, which needs an administrator prompt once. After that, a small WhatsForge process runs with your session and loads the mod into WhatsApp each time you open it. Uninstalling removes the setting, the process and the folder, and WhatsApp goes back to normal.
 
@@ -31,16 +31,23 @@ Full instructions, what it changes, and what to do when it breaks: [docs/INSTALL
 A plugin is one object describing what it needs and what it adds:
 
 ```ts
+import { definePlugin } from "@whatsforge/core";
+
 export default definePlugin({
-    name: "HideTypingIndicator",
-    description: "Stop sending typing notifications to the person you're chatting with.",
+    id: "monospace-messages",
+    name: "Monospace messages",
+    description: "Use a monospace font for message text.",
     authors: ["you"],
-    permissions: ["messages:read"],
-    hooks: [/* ... */]
+    version: "1.0.0",
+    category: "appearance",
+    permissions: ["ui"],
+    start(ctx) {
+        ctx.style("#main .selectable-text { font-family: monospace; }");
+    }
 });
 ```
 
-Full reference: [docs/PLUGIN-API.md](docs/PLUGIN-API.md).
+Save it as `packages/userplugins/monospace-messages/index.ts` and rebuild. Plugins are compiled into the core; there is no runtime plugin installer yet. Full reference and build steps: [docs/PLUGIN-API.md](docs/PLUGIN-API.md).
 
 ## Please read before using
 
@@ -50,8 +57,8 @@ What we do about that:
 
 - No part of WhatsApp's protocol is reimplemented. Every message is sent and received by WhatsApp's own code.
 - Plugins declare what they can do — read messages, send messages, use the network — and you see it before enabling one.
-- Anything that can send messages on your behalf is off by default and rate-limited. Bulk sending is not supported at all, because automated messaging is the fastest way to lose a WhatsApp account.
-- Nothing is sent anywhere. No telemetry, no accounts, no cloud.
+- No bundled plugin sends outgoing chat messages, and no general message-sending API is exposed. Ghost Mode can change read receipts and presence when enabled.
+- WhatsForge has no telemetry or cloud account. Settings and history stay local; opening external links or using a remote wallpaper contacts that website.
 
 There are no guarantees of safety, and we do not make any. [docs/SAFETY.md](docs/SAFETY.md) explains what the actual risks are and how the design tries to limit them.
 

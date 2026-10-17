@@ -23,6 +23,29 @@ function subject() {
 }
 
 describe("wrap", () => {
+    it("preserves exceptions thrown by WhatsApp itself", () => {
+        const error = new Error("host failed");
+        const target = {
+            call: vi.fn(() => {
+                throw error;
+            })
+        };
+        engine.wrap("host-error", target, "call", original => original());
+        expect(() => target.call()).toThrow(error);
+        expect(target.call).not.toBeUndefined();
+        engine.unhookAll("host-error");
+    });
+
+    it("wraps a non-configurable writable export without changing its descriptor", () => {
+        const original = () => "host";
+        const target = {} as Record<string, unknown>;
+        Object.defineProperty(target, "call", { value: original, writable: true, configurable: false });
+        expect(() => engine.wrap("fixed-export", target, "call", () => "plugin")).not.toThrow();
+        expect((target.call as () => string)()).toBe("plugin");
+        engine.unhookAll("fixed-export");
+        expect(target.call).toBe(original);
+    });
+
     it("passes arguments and the receiver through untouched", () => {
         const target = {
             suffix: "!",
