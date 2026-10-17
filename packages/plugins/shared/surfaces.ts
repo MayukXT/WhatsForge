@@ -130,6 +130,37 @@ function reactProps(fiber: UnknownRecord): UnknownRecord | undefined {
     return record(fiber.memoizedProps) || record(fiber.pendingProps);
 }
 
+/** The native speed pill is present but hidden until its voice note is played. */
+export function isVoiceSpeedControl(element: Element): boolean {
+    let fiber = reactFiber(element);
+    for (let depth = 0; fiber && depth < 8; depth++) {
+        const props = reactProps(fiber);
+        if (typeof props?.playbackRate === "number" && typeof props.playbackRateButtonIsVisible === "boolean")
+            return props.playbackRateButtonIsVisible && element.getAttribute("aria-hidden") !== "true";
+        fiber = record(fiber.return);
+    }
+    return false;
+}
+
+/** The native selection includes offscreen messages and album parents. */
+export function selectedMessagesAt(element: Element): UnknownRecord[] | undefined {
+    let fiber = reactFiber(element);
+    for (let depth = 0; fiber && depth < 48; depth++) {
+        const props = reactProps(fiber);
+        const selection = record(props?.selectedMessages);
+        if (typeof selection?.getSelected === "function") {
+            try {
+                const selected = (selection.getSelected as () => unknown).call(selection);
+                return Array.isArray(selected) ? selected.filter(value => record(value)) : undefined;
+            } catch {
+                return undefined;
+            }
+        }
+        fiber = record(fiber.return);
+    }
+    return undefined;
+}
+
 /**
  * Gets a target JID from React's own local props only as a last-resort bridge.
  * It is isolated and guarded because React's private property names are not a
@@ -182,6 +213,52 @@ export function targetJidFromInfoSurface(surface: HTMLElement): string {
         if (react) return react;
     }
     return "";
+}
+
+/** Contact action tiles are wrapped by WDS; header Close/Edit buttons are a different rail. */
+export function infoActionRail(surface: HTMLElement): HTMLElement | undefined {
+    const action = (button: Element): boolean => {
+        const markers = [
+            button.getAttribute("data-testid") ?? "",
+            ...[...button.querySelectorAll("svg title, [data-icon]")].map(
+                icon => icon.getAttribute("data-icon") ?? icon.textContent ?? ""
+            )
+        ];
+        if (
+            markers.some(marker =>
+                /^chat_info_.+_action_tile$|^(?:ic-call|ic-videocam|ic-search|wds-ic-chat)$/.test(marker)
+            )
+        )
+            return true;
+        let fiber = reactFiber(button);
+        for (let depth = 0; fiber && depth < 10; depth++, fiber = record(fiber.return)) {
+            const props = reactProps(fiber);
+            if (typeof props?.testid === "string" && /^chat_info_.+_action_tile$/.test(props.testid))
+                return true;
+            if (fiber.stateNode instanceof Element && !surface.contains(fiber.stateNode)) break;
+        }
+        return false;
+    };
+    const candidates = [...surface.querySelectorAll<HTMLElement>("div, section")].filter(element => {
+        if (
+            !isVisibleElement(element) ||
+            element.closest("header, [role='tablist'], [role='list'], [role='listitem']")
+        )
+            return false;
+        const children = [...element.children].filter(
+            child => !child.matches(".wf-rail-ignore-btn, .wf-rail-ignore-slot")
+        );
+        if (children.length < 2 || children.length > 6) return false;
+        const buttons = children.flatMap(child => {
+            if (child.matches("button, [role='button']")) return [child];
+            const nested = child.querySelectorAll("button, [role='button']");
+            return nested.length === 1 ? [nested[0]!] : [];
+        });
+        if (buttons.length !== children.length || buttons.filter(action).length < 2) return false;
+        const first = buttons[0]!.getBoundingClientRect();
+        return buttons.every(button => Math.abs(button.getBoundingClientRect().top - first.top) <= 18);
+    });
+    return candidates.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top)[0];
 }
 
 /** Only positive host markers identify Status. Media or a dialog alone never does. */

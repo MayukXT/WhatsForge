@@ -84,12 +84,14 @@ export function remoteJid(message: unknown): string {
 export function isMessageBubble(element: Element | null): element is HTMLElement {
     if (!element) return false;
     const id = element.getAttribute("data-id");
-    if (!isSerializedMessageId(id)) return false;
+    if (!id) return false;
+    if (!isSerializedMessageId(id) && (!/^[A-Za-z0-9-]{1,128}$/.test(id) || !element.closest("#main")))
+        return false;
     return (
         element.matches(".message-in, .message-out") ||
         Boolean(
             element.querySelector(
-                "[data-testid*='msg-meta'], [data-testid*='message-meta'], [data-icon='recalled-msg'], [data-icon='pencil'], span.selectable-text"
+                "[data-testid='msg-container'], [data-testid*='msg-meta'], [data-testid*='message-meta'], [data-icon='recalled-msg'], [data-icon='pencil'], span.selectable-text"
             )
         )
     );
@@ -132,42 +134,6 @@ export function mediaSource(element: Element | null): string {
 
 export function isRenderableMediaSource(source: string): boolean {
     return /^(?:blob:|data:image\/(?:png|jpe?g|gif|webp|avif);|https?:\/\/)/i.test(source);
-}
-
-/** Values accepted by the wallpaper plugin for persistent CSS. */
-export function safeWallpaperValue(value: string): string | undefined {
-    const candidate = value.trim();
-    if (!candidate) return undefined;
-    if (/^https?:\/\//i.test(candidate)) {
-        try {
-            const url = new URL(candidate);
-            if (url.username || url.password) return undefined;
-            return url.href;
-        } catch {
-            return undefined;
-        }
-    }
-    if (
-        /^data:image\/(?:png|jpe?g|gif|webp|avif);base64,[a-z0-9+/=]+$/i.test(candidate) &&
-        candidate.length <= 1_500_000
-    ) {
-        return candidate;
-    }
-    if (/^#(?:[\da-f]{3}|[\da-f]{4}|[\da-f]{6}|[\da-f]{8})$/i.test(candidate)) return candidate;
-    if (/^(?:rgb|hsl)a?\([^;{}<>]{1,80}\)$/i.test(candidate)) {
-        try {
-            if (
-                typeof CSS === "undefined" ||
-                typeof CSS.supports !== "function" ||
-                CSS.supports("color", candidate)
-            ) {
-                return candidate;
-            }
-        } catch {
-            return undefined;
-        }
-    }
-    return undefined;
 }
 
 export function safeJid(value: string): string | undefined {

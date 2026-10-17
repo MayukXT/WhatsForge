@@ -86,7 +86,7 @@ const DIALOG_CSS = `
 .wf-dialog :is(input:not([type=radio]):not([type=file]),select,textarea) { box-sizing:border-box; max-width:100%; background:var(--input-background,#202c33); color:var(--text-primary,#e9edef); border:1px solid var(--border-default,#3b4145); }
 .wf-dialog-backdrop .wf-dialog button { font:inherit; cursor:pointer; border-radius:999px; min-height:32px; }
 .wf-dialog-backdrop .wf-dialog :is(input:not([type=radio]):not([type=file]),select) { border-radius:999px; min-height:32px; padding:6px 12px; }
-.wf-dialog-backdrop .wf-dialog :is(.wf-sb-btn-save,.wf-wp-btn-save,.wf-direct-submit) { color:#092416; }
+.wf-dialog-backdrop .wf-dialog :is(.wf-sb-btn-save,.wf-direct-submit) { color:#092416; }
 .wf-dialog :focus-visible { outline:2px solid var(--primary,#25d366); outline-offset:3px; }
 .wf-dialog pre { white-space:pre-wrap; overflow-wrap:anywhere; }
 @media (prefers-reduced-motion:reduce) { .wf-dialog * { animation:none !important; transition:none !important; } }

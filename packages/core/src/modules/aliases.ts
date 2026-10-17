@@ -23,6 +23,8 @@ export const ALIASES: Readonly<Record<string, string>> = {
     // Chats
     chats: "WAWebChatCollection",
     chatGetters: "WAWebChatGetters",
+    // Native message-search context loads the saved anchor when it is not in memory.
+    chatSearch: "WAWebChatMessageSearch",
     mutes: "WAWebMuteCollection",
     labels: "WAWebLabelCollection",
     groupMetadata: "WAWebGroupMetadataCollection",
@@ -36,6 +38,10 @@ export const ALIASES: Readonly<Record<string, string>> = {
     sendMessage: "WAWebSendMsgChatAction",
     revokeMessage: "WAWebRevokeMsgAction",
     downloads: "WAWebDownloadManager",
+    downloadData: "WAWebFileSaverDownloadData",
+    windowsMediaFiles: "WAWebWindowsMediaFilesHelpers",
+    messageAssociations: "WAWebMessageAssociationUIUtils",
+    preferredMedia: "WAWebDualUploadsPreferredMsg",
 
     // Contacts and presence
     contacts: "WAWebContactCollection",

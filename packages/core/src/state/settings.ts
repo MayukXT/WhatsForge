@@ -5,6 +5,7 @@
  */
 import { log } from "../log";
 import { type PreferenceBackup, preferenceBackup, preferenceWrites, writePreferences } from "./preferences";
+import { RETIRED_PLUGIN_IDS, removeRetiredData } from "./retired";
 
 export interface GeneralSettings {
     /** Master switch for WhatsForge mod platform. */
@@ -118,6 +119,7 @@ function mergeStoredSettings(data: Partial<WhatsForgeConfig>): WhatsForgeConfig 
     }
     const mergedPlugins: PluginSettings = {};
     for (const [id, entry] of Object.entries(plugins)) {
+        if (RETIRED_PLUGIN_IDS.has(id)) continue;
         if (!/^[a-z0-9][a-z0-9-]*$/.test(id) || !entry || typeof entry !== "object" || Array.isArray(entry))
             continue;
         const config: PluginConfig = {};
@@ -175,6 +177,11 @@ class SettingsStore {
         try {
             if (typeof window === "undefined" || !window.localStorage) {
                 return base;
+            }
+            try {
+                removeRetiredData([STORAGE_KEY, BACKUP_STORAGE_KEY]);
+            } catch {
+                log.warn("settings", "retired preference cleanup failed; continuing with saved settings");
             }
             const raw = localStorage.getItem(STORAGE_KEY);
             const current = parseStoredSettings(raw);

@@ -1,9 +1,7 @@
 /** Portable preferences. Captured history, audio bytes and local reading stay device-local. */
-const KEYS = [
-    "whatsforge.custom_wallpapers",
-    "whatsforge.custom_sounds",
-    "whatsforge.ignored_users"
-] as const;
+import { RETIRED_PREFERENCE_KEYS } from "./retired";
+
+const KEYS = ["whatsforge.custom_sounds", "whatsforge.ignored_users"] as const;
 type Key = (typeof KEYS)[number];
 export type PreferenceBackup = { version: 1; values: Partial<Record<Key, unknown>>; warnings?: string[] };
 const jid = /^[A-Za-z0-9._:-]+@[A-Za-z0-9._:-]+$/;
@@ -23,9 +21,7 @@ function valid(key: Key, value: unknown): boolean {
             ([id, setting]) =>
                 jid.test(id) &&
                 typeof setting === "string" &&
-                setting.length <= 2_000_000 &&
-                (key !== "whatsforge.custom_sounds" ||
-                    /^(whatsapp-default|marimba|pop|bell|pulse|harp|asset:[a-z0-9-]+)$/.test(setting))
+                /^(whatsapp-default|marimba|pop|bell|pulse|harp|asset:[a-z0-9-]+)$/.test(setting)
         )
     );
 }
@@ -55,9 +51,9 @@ export function preferenceWrites(backup: unknown): Map<string, string | null> {
     const data = backup as PreferenceBackup;
     if (data.version !== 1 || !data.values || typeof data.values !== "object" || Array.isArray(data.values))
         throw Error("Unsupported preference backup");
-    if (Object.keys(data.values).some(key => !KEYS.includes(key as Key)))
+    if (Object.keys(data.values).some(key => !KEYS.includes(key as Key) && !RETIRED_PREFERENCE_KEYS.has(key)))
         throw Error("Unknown preference key");
-    const writes = new Map<string, string | null>();
+    const writes = new Map<string, string | null>([...RETIRED_PREFERENCE_KEYS].map(key => [key, null]));
     for (const key of KEYS) {
         if (!Object.hasOwn(data.values, key)) {
             writes.set(key, null);

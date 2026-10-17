@@ -1,6 +1,20 @@
 import type { PluginContext } from "@whatsforge/core";
+import {
+    appendNativeMenuItem,
+    dismissNativeMenu,
+    type NativeActionMenu,
+    nativeActionMenu
+} from "./native-menu";
 import { isMessageBubble } from "./safety";
-import { isVisibleElement } from "./surfaces";
+
+/** Current Desktop puts the trigger on a role=button div, outside its SVG. */
+export function isMessageMenuTrigger(element: Element | null | undefined): boolean {
+    return Boolean(
+        element?.closest(
+            "[data-js-context-icon], [data-testid='icon-down-context'], [data-icon='down-context'], [data-testid='msg-menu']"
+        )
+    );
+}
 
 /** Contributes only after an identified message opens a native menu. */
 export function messageMenuAction(
@@ -10,11 +24,11 @@ export function messageMenuAction(
     invoke: (id: string, bubble: HTMLElement) => void
 ): void {
     let target: { id: string; bubble: HTMLElement } | undefined;
-    let menu: HTMLElement | undefined;
+    let menu: NativeActionMenu | undefined;
+    let removeItem: (() => void) | undefined;
     const clear = () => {
-        document.querySelectorAll(`.${className}`).forEach(item => {
-            item.remove();
-        });
+        removeItem?.();
+        removeItem = undefined;
         target = undefined;
         menu = undefined;
     };
@@ -23,13 +37,11 @@ export function messageMenuAction(
         if (
             !target.bubble.isConnected ||
             target.bubble.dataset.id !== target.id ||
-            (menu && !menu.isConnected)
+            (menu && !menu.list.isConnected)
         )
             return clear();
-        const host = [
-            ...document.querySelectorAll<HTMLElement>("[role='menu'], [data-testid='context-menu']")
-        ].find(isVisibleElement);
-        if (!host || host.querySelector(`.${className}`)) return;
+        const host = menu ?? nativeActionMenu();
+        if (!host || host.list.querySelector(`.${className}`)) return;
         menu = host;
         const item = document.createElement("button");
         item.type = "button";
@@ -41,10 +53,11 @@ export function messageMenuAction(
         item.addEventListener("click", () => {
             const current = target;
             clear();
+            dismissNativeMenu(host);
             if (current?.bubble.isConnected && current.bubble.dataset.id === current.id)
                 invoke(current.id, current.bubble);
         });
-        host.append(item);
+        removeItem = appendNativeMenuItem(host, item);
         ctx.reportFeature?.(label, "ready", "Available in the native message context menu.");
     };
     const select = (event: Event) => {
@@ -58,11 +71,13 @@ export function messageMenuAction(
     ctx.listen(document, "contextmenu", select, { capture: true });
     ctx.listen(
         document,
-        "pointerdown",
+        "click",
         event => {
             const element = event.target instanceof Element ? event.target : undefined;
-            if (element?.closest("[data-icon='down-context'], [data-testid='msg-menu']")) select(event);
-            else if (target && !menu?.contains(element ?? null)) clear();
+            if (isMessageMenuTrigger(element)) select(event);
+            // Removing a row on pointerdown can move a reaction under the pointer
+            // before click dispatch. Leave the native layout stable until click.
+            else if (target && !menu?.root.contains(element ?? null)) clear();
         },
         { capture: true }
     );
