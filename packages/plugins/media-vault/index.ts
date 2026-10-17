@@ -10,28 +10,22 @@ import {
     statusActions,
     targetJidFromInfoSurface
 } from "../shared/surfaces";
+import { hookSelectionDownloads } from "./selection-downloads";
 
 /**
  * Downloads media already available in the client.
  *
  * Replaces the old `status-saver` plugin, which did one of these four jobs.
  *
- * Everything here saves media that WhatsApp has *already decrypted and put in the
- * page*, by reading the blob URL off the rendered element. That is a deliberate
- * limit: WhatsApp's media is end-to-end encrypted and the keys live in
- * `mediaKey` / `directPath`, so fetching and decrypting it ourselves would mean
- * reimplementing that pipeline and issuing our own requests to Meta's CDN — more
- * code, more to break on every release, and a traffic pattern that looks nothing
- * like a WhatsApp client. If you can see it, you can save it; if you cannot, no
- * button appears.
- *
- * The one exception is profile pictures, where WhatsApp itself hands us a plain
- * URL (`imgFull` on some builds) alongside the thumbnail. Resolution is source-dependent.
+ * Selected attachments use WhatsApp's own download/decryption pipeline, including
+ * attachments outside the rendered viewport. Individual voice/Status actions use
+ * rendered media URLs. Profile pictures prefer the host's cached larger source.
+ * No custom CDN/decryption pipeline or persistent media collection is introduced.
  */
 export default definePlugin({
     id: "media-vault",
     name: "Media downloads",
-    description: "Download available voice notes, Status media and profile pictures.",
+    description: "Save selected photos, videos and files to a folder, plus voice notes, Status and avatars.",
     authors: ["WhatsForge"],
     version: "1.0.0",
     category: "media",
@@ -39,6 +33,9 @@ export default definePlugin({
     searchTerms: [
         "download",
         "save media",
+        "bulk download",
+        "selected files",
+        "documents",
         "voice note",
         "audio download",
         "status",
@@ -60,6 +57,12 @@ export default definePlugin({
     caveat: "Downloads available media; there is no persistent vault. Hidden or expired View Once media cannot be recovered. Profile quality depends on the source WhatsApp exposes.",
 
     settings: {
+        bulkDownloads: {
+            type: "boolean",
+            label: "Download all selected attachments",
+            hint: "Enables the selection download button for mixed media and files. Choose a folder, starting in Downloads.",
+            default: true
+        },
         voiceNotes: {
             type: "boolean",
             label: "Download button on voice notes",
@@ -80,14 +83,14 @@ export default definePlugin({
         },
         profilePictures: {
             type: "boolean",
-            label: "Full-resolution profile pictures",
-            hint: "Adds a save button to Contact Info that fetches the original, not the small crop.",
+            label: "Download profile pictures",
+            hint: "Uses the largest cached picture WhatsApp exposes, with the displayed image as a fallback.",
             default: true
         },
         saveCaptions: {
             type: "boolean",
             label: "Save captions alongside media",
-            hint: "Writes a matching .txt file when the media has a caption.",
+            hint: "Writes a matching .txt caption for individual media and Status downloads.",
             default: true
         },
         filenameFormat: {
@@ -103,6 +106,7 @@ export default definePlugin({
 
     start(ctx) {
         injectStyles(ctx);
+        hookSelectionDownloads(ctx);
         hookStatusViewer(ctx);
         hookVoiceNotes(ctx);
         hookViewOnce(ctx);

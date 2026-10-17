@@ -1,5 +1,6 @@
 import { definePlugin, type PluginContext } from "@whatsforge/core";
-import { copyText, isMessageBubble } from "../shared/safety";
+import { canonicalMessageId, findMessage } from "../shared/message-model";
+import { copyText, isMessageBubble, isSerializedMessageId, jidOf, serializeKey } from "../shared/safety";
 
 /**
  * Anti-Revoke & Message Edit History.
@@ -53,14 +54,14 @@ export default definePlugin({
     settings: {
         showDeletedInChat: {
             type: "boolean",
-            label: "Show rewind badge on deleted messages",
-            hint: "Renders a small rewind icon on 'This message was deleted' bubbles.",
+            label: "Show Rewind on deleted messages",
+            hint: "Adds a Rewind button at the end of deleted message bubbles.",
             default: true
         },
         showEditedInChat: {
             type: "boolean",
-            label: "Show rewind badge on edited messages",
-            hint: "Renders a small history icon on edited message bubbles.",
+            label: "Show Rewind on edited messages",
+            hint: "Adds a Rewind button at the end of edited message bubbles.",
             default: true
         },
         autoRevealDeleted: {
@@ -105,8 +106,8 @@ export default definePlugin({
             else if (pending.length < PENDING_LIMIT) pending.push(job);
         };
 
-        captureMessages(ctx, withDb);
-        hookOwnRevokes(ctx, withDb);
+        const capture = captureMessages(ctx, withDb);
+        hookRevokes(ctx, capture);
         injectStyles(ctx);
 
         ctx.dispose(() => {
@@ -167,7 +168,7 @@ export default definePlugin({
             if ((deleted && showDeleted) || (!deleted && showEdited)) continue;
             const bubble = badge.closest<HTMLElement>("div[data-id]");
             if (bubble) delete bubble.dataset.wfRewindDecorated;
-            badge.remove();
+            (badge.closest(".wf-rewind-action") ?? badge).remove();
         }
 
         if (ctx.settings.autoRevealDeleted !== true) {
@@ -330,122 +331,61 @@ function trimRevisions(revisions: StoredMessageRevision[]): void {
    Event Hooks & ID Serialization
    ========================================================================= */
 
-function serializeId(value: unknown): string {
-    if (!value) return "";
-    if (typeof value === "string") return value;
-    if (typeof value === "object") {
-        const obj = value as Record<string, unknown>;
-
-        // The key's own string form first, for the same reason core's messageId
-        // prefers it: that is the spelling MsgCollection and the DOM both use, and
-        // it keeps the addressing-mode suffix that rebuilding from parts loses. A
-        // record filed under a rebuilt id cannot be found from a bubble again.
-        try {
-            const own = String(value);
-            if (!own.startsWith("[object ") && own.split("_").length >= 3) return own;
-        } catch {
-            // A key with a throwing toString still has its pieces below.
-        }
-
-        if (typeof obj._serialized === "string") return obj._serialized;
-        if (typeof obj.serialized === "string") return obj.serialized;
-        // Minification fallback (e.g. $1 in WA-JS minified objects)
-        for (const key of Object.keys(obj)) {
-            const candidate = obj[key];
-            if (typeof candidate === "string" && /^(true|false)_.+_.+/.test(candidate)) {
-                return candidate;
-            }
-        }
-        const fromMe = obj.fromMe ? "true" : "false";
-        const remote = typeof obj.remote === "string" ? obj.remote : "";
-        const id = typeof obj.id === "string" ? obj.id : "";
-        const participant = typeof obj.participant === "string" ? obj.participant : "";
-        const base = remote || id ? `${fromMe}_${remote}_${id}` : "";
-        return participant && base ? `${base}_${participant}` : base;
-    }
-    return String(value);
+function historyMessageId(ctx: PluginContext, msg: Record<string, unknown>): string {
+    const current = ctx.messageId(msg) || serializeKey(msg.id);
+    const original = msg.type === "revoked" ? serializeKey(msg.protocolMessageKey) : "";
+    // Revoke replaces the MID; protocolMessageKey retains the original MsgKey.
+    // Keep this history identity separate from the live key used by other plugins.
+    if (
+        isSerializedMessageId(original) &&
+        isSerializedMessageId(current) &&
+        original.split("_").slice(0, 2).join("_") === current.split("_").slice(0, 2).join("_")
+    )
+        return original;
+    return current;
 }
 
-/**
- * Capture, off WhatsApp's own message collection.
- *
- * This used to listen on `window.WPP` — WA-JS's global. WhatsForge does not load
- * WA-JS and never will (see the project notes: it rewrites WhatsApp's webpack
- * registry and broke outgoing sends in the predecessor), so `WPP` was always
- * undefined, every handler below was dead, and the plugin recorded nothing at all.
- * `ctx.onMessage` is the same three signals off `MsgCollection`.
- */
-function captureMessages(ctx: PluginContext, withDb: (job: (db: IDBDatabase) => void) => void): void {
-    const idOf = (msg: Record<string, unknown>) => ctx.messageId(msg) ?? serializeId(msg.id);
+function historyBubbleId(ctx: PluginContext, id: string): string {
+    const model = findMessage(ctx, id);
+    return (model && historyMessageId(ctx, model)) || canonicalMessageId(ctx, id);
+}
 
-    // Text only. The body is what a deletion takes away and what a diff needs;
-    // keeping media would mean a second copy of every photo on the account.
-    const textOf = (msg: Record<string, unknown>) =>
-        String(msg.body ?? msg.caption ?? "").slice(0, MAX_CAPTURED_TEXT);
+/** Capture from WhatsApp's own message collection; no WA-JS runtime is involved. */
+function captureMessages(
+    ctx: PluginContext,
+    withDb: (job: (db: IDBDatabase) => void) => void
+): (msg: Record<string, unknown>) => void {
+    const capture = (msg: Record<string, unknown>, edited = false) => {
+        if (msg.type === "revoked") return;
+        const id = historyMessageId(ctx, msg);
+        // Media bytes are not archived, but a caption is useful even with an empty body.
+        const text = (
+            (typeof msg.body === "string" && msg.body) ||
+            (typeof msg.caption === "string" && msg.caption) ||
+            ""
+        ).slice(0, MAX_CAPTURED_TEXT);
+        if (!isSerializedMessageId(id) || !text) return;
 
-    const chatOf = (msg: Record<string, unknown>) => {
-        const id = msg.id as Record<string, unknown> | undefined;
-        const remote = id?.remote;
-        return serializeId(remote) || serializeId(id?.fromMe ? msg.to : msg.from);
-    };
-
-    ctx.onMessage("added", msg => {
-        const id = idOf(msg);
-        const text = textOf(msg);
-        if (!id || !text) return;
-
+        // Snapshot before awaiting storage: native revoke clears and rekeys this model.
+        const now = Date.now();
+        const snapshot: StoredMessageHistory = {
+            id,
+            chatId: id.split("_")[1]!,
+            sender: jidOf(msg.author) || jidOf(msg.from) || jidOf(id.split("_")[3]),
+            originalText: text,
+            currentText: text,
+            isDeleted: false,
+            isEdited: edited || Boolean(msg.latestEditMsgKey),
+            createdAt: typeof msg.t === "number" ? msg.t * 1000 : now,
+            updatedAt: now,
+            revisions: [{ text, timestamp: now }]
+        };
         withDb(db => {
             mutateRecord(db, id, existing => {
-                // Already known: WhatsApp re-adds models on reconnect, and treating
-                // that as a new message would reset the revision list.
-                if (existing) return;
-                const now = Date.now();
-                return {
-                    id,
-                    chatId: chatOf(msg),
-                    sender: serializeId(msg.author ?? msg.from),
-                    originalText: text,
-                    currentText: text,
-                    isDeleted: false,
-                    isEdited: false,
-                    createdAt: typeof msg.t === "number" ? msg.t * 1000 : now,
-                    updatedAt: now,
-                    revisions: [{ text, timestamp: now }]
-                };
-            });
-        });
-    });
-
-    ctx.onMessage("edited", msg => {
-        const id = idOf(msg);
-        const text = textOf(msg);
-        if (!id || !text) return;
-
-        withDb(db => {
-            mutateRecord(db, id, existing => {
-                const now = Date.now();
-                if (!existing) {
-                    // Edited before we ever saw it — record what it says now so the
-                    // badge can be honest that the earlier text is not available.
-                    return {
-                        id,
-                        chatId: chatOf(msg),
-                        sender: serializeId(msg.author ?? msg.from),
-                        originalText: text,
-                        currentText: text,
-                        isDeleted: false,
-                        isEdited: true,
-                        createdAt: now,
-                        updatedAt: now,
-                        revisions: [{ text, timestamp: now }]
-                    };
-                }
-
-                // `change:body` fires on WhatsApp's own re-hydration too, so an
-                // unchanged body must not add a revision or the drawer fills with
-                // identical entries.
-                if (existing.currentText === text) return;
-
+                if (!existing) return snapshot;
+                // Re-adds must not reset history. Duplicate edit signals and late
+                // hydration after a revoke must not produce spurious revisions.
+                if (!edited || existing.isDeleted || existing.currentText === text) return;
                 existing.isEdited = true;
                 existing.currentText = text;
                 existing.updatedAt = now;
@@ -454,11 +394,13 @@ function captureMessages(ctx: PluginContext, withDb: (job: (db: IDBDatabase) => 
                 return existing;
             });
         });
-    });
+    };
 
+    ctx.onMessage("added", msg => capture(msg));
+    ctx.onMessage("edited", msg => capture(msg, true));
     ctx.onMessage("revoked", msg => {
-        const id = idOf(msg);
-        if (!id) return;
+        const id = historyMessageId(ctx, msg);
+        if (!isSerializedMessageId(id)) return;
         const notify = ctx.settings.notifyOnRevoke === true;
 
         withDb(db => {
@@ -479,51 +421,47 @@ function captureMessages(ctx: PluginContext, withDb: (job: (db: IDBDatabase) => 
             });
         });
     });
+
+    // Activation can follow initial hydration; those models will not emit another
+    // add event. Capture loaded text without fetching any chat history.
+    const collection = ctx.alias("messages")?.MsgCollection as
+        | { getModelsArray?: () => Record<string, unknown>[]; models?: Record<string, unknown>[] }
+        | undefined;
+    const loaded = collection?.getModelsArray?.() ?? collection?.models;
+    if (Array.isArray(loaded)) for (const msg of loaded) capture(msg);
+    return capture;
 }
 
 /**
- * Your own deletions.
- *
- * The collection event covers messages deleted by anyone, including you, so this
- * is belt and braces — but it fires before the model changes, which is the only
- * way to be sure of the text when you delete something yourself.
- *
- * The export is `sendRevoke` / `revoke`, not `sendRevokeMsgs`: that name is on
- * `Cmd`, and looking for it here meant this hook never installed either.
+ * Capture the intact model before native deletion. sendRevoke accepts a record
+ * envelope, while revoke accepts the model itself. The later collection event
+ * marks deletion; a failed send must not mark an otherwise intact message deleted.
  */
-function hookOwnRevokes(ctx: PluginContext, withDb: (job: (db: IDBDatabase) => void) => void): void {
+function hookRevokes(ctx: PluginContext, capture: (msg: Record<string, unknown>) => void): void {
     const revokeAction = ctx.alias("revokeMessage");
     if (!revokeAction) {
         ctx.log.debug("revokeMessage did not resolve; relying on collection events alone");
         return;
     }
 
-    const method = ["sendRevoke", "revoke"].find(m => typeof revokeAction[m] === "function");
-    if (!method) {
-        ctx.log.debug("no revoke function on revokeMessage; relying on collection events alone");
-        return;
+    for (const method of ["sendRevoke", "revoke"]) {
+        if (typeof revokeAction[method] !== "function") continue;
+        ctx.wrap(
+            revokeAction,
+            method,
+            (original, ...args) => {
+                try {
+                    const input = args[0] as Record<string, unknown> | undefined;
+                    const msg = input?.type === "message" ? input.data : input;
+                    if (msg && typeof msg === "object") capture(msg as Record<string, unknown>);
+                } catch {
+                    ctx.log.warn("pre-delete capture failed; native deletion is unaffected");
+                }
+                return original(...args);
+            },
+            `revokeMessage.${method}`
+        );
     }
-
-    ctx.wrap(
-        revokeAction,
-        method,
-        (original, ...args) => {
-            const msg = args[0] as Record<string, unknown> | undefined;
-            const id = msg ? (ctx.messageId(msg) ?? serializeId(msg.id)) : "";
-            if (id) {
-                withDb(db => {
-                    mutateRecord(db, id, existing => {
-                        if (!existing || existing.isDeleted) return;
-                        existing.isDeleted = true;
-                        existing.updatedAt = Date.now();
-                        return existing;
-                    });
-                });
-            }
-            return original(...args);
-        },
-        `revokeMessage.${method}`
-    );
 }
 
 /* =========================================================================
@@ -543,6 +481,7 @@ function closeCard(): void {
     if (!activeCard) return;
     activeCard.element.remove();
     activeCard.badge.classList.remove("wf-badge-active");
+    activeCard.badge.setAttribute("aria-expanded", "false");
     activeCard = null;
 }
 
@@ -550,6 +489,20 @@ function closeDrawer(): void {
     if (!activeDrawer) return;
     activeDrawer.remove();
     activeDrawer = null;
+}
+
+function rewindActionHost(bubble: HTMLElement): HTMLElement | undefined {
+    const container = bubble.querySelector<HTMLElement>("[data-testid='msg-container']");
+    const meta = (container ?? bubble).querySelector<HTMLElement>(
+        "[data-testid*='msg-meta'], [data-testid*='message-meta']"
+    );
+    if (!container) return meta?.parentElement ?? bubble;
+    if (!meta) return;
+    // The metadata is often nested in a float. Follow its branch to the painted
+    // message body, keeping the footer out of the avatar and timestamp slots.
+    let body = meta;
+    while (body.parentElement && body.parentElement !== container) body = body.parentElement;
+    return body === meta ? container : body;
 }
 
 function hookBubbleDecorations(ctx: PluginContext, db: IDBDatabase): void {
@@ -563,7 +516,7 @@ function hookBubbleDecorations(ctx: PluginContext, db: IDBDatabase): void {
             if (stopped || bubble.dataset.wfRevealPending !== token) return;
             delete bubble.dataset.wfRevealPending;
             if (
-                serializeId(bubble.getAttribute("data-id")) !== messageId ||
+                historyBubbleId(ctx, bubble.dataset.id || "") !== messageId ||
                 ctx.settings.autoRevealDeleted !== true ||
                 !rec?.originalText ||
                 !bubble.isConnected ||
@@ -591,18 +544,26 @@ function hookBubbleDecorations(ctx: PluginContext, db: IDBDatabase): void {
         }
         for (const bubble of bubbles) {
             if (!isMessageBubble(bubble)) continue;
-            const messageId = serializeId(bubble.getAttribute("data-id"));
+            const messageId = historyBubbleId(ctx, bubble.dataset.id || "");
             if (!messageId) continue;
 
-            const isDeleted = bubble.querySelector("[data-icon='recalled-msg']") !== null;
+            const model = findMessage(ctx, bubble.dataset.id || "");
+            const isDeleted =
+                model?.type === "revoked" || bubble.querySelector("[data-icon='recalled-msg']") !== null;
             const isEdited =
                 !isDeleted &&
                 bubble.querySelector("[data-icon='pencil'], [data-testid='msg-edited']") !== null;
 
             const decorationKey = `${messageId}:${isDeleted ? "deleted" : isEdited ? "edited" : "original"}`;
-            if (bubble.dataset.wfRewindDecorated && bubble.dataset.wfRewindDecorated !== decorationKey) {
+            if (
+                bubble.dataset.wfRewindDecorated &&
+                (bubble.dataset.wfRewindDecorated !== decorationKey ||
+                    !bubble.querySelector(".wf-rewind-badge"))
+            ) {
                 if (activeCard && bubble.contains(activeCard.badge)) closeCard();
-                for (const stale of bubble.querySelectorAll(".wf-rewind-badge, .wf-revealed-text"))
+                for (const stale of bubble.querySelectorAll(
+                    ".wf-rewind-action, .wf-rewind-badge, .wf-revealed-text"
+                ))
                     stale.remove();
                 delete bubble.dataset.wfRewindDecorated;
                 delete bubble.dataset.wfRevealPending;
@@ -642,21 +603,25 @@ function hookBubbleDecorations(ctx: PluginContext, db: IDBDatabase): void {
             if (isDeleted && ctx.settings.showDeletedInChat !== true) continue;
             if (isEdited && ctx.settings.showEditedInChat !== true) continue;
 
-            // Mount Badge
+            const host = rewindActionHost(bubble);
+            if (!host) continue;
             bubble.dataset.wfRewindDecorated = decorationKey;
+            const action = document.createElement("div");
+            action.className = "wf-rewind-action";
             const badge = document.createElement("button");
             badge.type = "button";
             badge.className = `wf-rewind-badge${isDeleted ? " wf-rewind-badge--deleted" : ""}`;
-            badge.setAttribute("aria-label", isDeleted ? "View deleted message" : "View edit history");
-            badge.setAttribute("title", isDeleted ? "View deleted message" : "View edit history");
-            badge.innerHTML = HISTORY_ICON_SVG;
+            badge.setAttribute("aria-label", isDeleted ? "Rewind deleted message" : "Rewind edit history");
+            badge.setAttribute("aria-haspopup", "dialog");
+            badge.setAttribute("aria-expanded", "false");
+            badge.innerHTML = `${HISTORY_ICON_SVG}<span>Rewind</span>`;
 
             badge.addEventListener("click", async event => {
                 event.preventDefault();
                 event.stopPropagation();
                 if (
                     !bubble.isConnected ||
-                    serializeId(bubble.getAttribute("data-id")) !== messageId ||
+                    historyBubbleId(ctx, bubble.dataset.id || "") !== messageId ||
                     bubble.dataset.wfRewindDecorated !== decorationKey
                 )
                     return;
@@ -665,18 +630,11 @@ function hookBubbleDecorations(ctx: PluginContext, db: IDBDatabase): void {
                     return;
                 }
                 closeCard();
-                openPopover(badge, messageId, isDeleted, db);
+                openPopover(ctx, badge, messageId, isDeleted, db);
             });
 
-            // Find optimal position inside bubble
-            const meta = bubble.querySelector(
-                "[data-testid*='msg-meta'], [data-testid*='message-meta'], div[class*='meta']"
-            );
-            if (meta) {
-                meta.prepend(badge);
-            } else {
-                bubble.appendChild(badge);
-            }
+            action.append(badge);
+            host.append(action);
 
             // Auto-reveal text if enabled
             if (isDeleted && ctx.settings.autoRevealDeleted === true) {
@@ -705,7 +663,9 @@ function hookBubbleDecorations(ctx: PluginContext, db: IDBDatabase): void {
         stopped = true;
         closeCard();
         closeDrawer();
-        for (const el of document.querySelectorAll(".wf-rewind-badge, .wf-revealed-text")) {
+        for (const el of document.querySelectorAll(
+            ".wf-rewind-action, .wf-rewind-badge, .wf-revealed-text"
+        )) {
             const bubble = el.closest<HTMLElement>("div[data-id]");
             if (bubble) delete bubble.dataset.wfRewindDecorated;
             el.remove();
@@ -714,9 +674,15 @@ function hookBubbleDecorations(ctx: PluginContext, db: IDBDatabase): void {
     });
 }
 
-function openPopover(badge: HTMLElement, messageId: string, isDeleted: boolean, db: IDBDatabase): void {
+function openPopover(
+    ctx: PluginContext,
+    badge: HTMLElement,
+    messageId: string,
+    isDeleted: boolean,
+    db: IDBDatabase
+): void {
     const bubble = badge.closest<HTMLElement>("div[data-id]");
-    if (!bubble || bubble.getAttribute("data-id") !== messageId) return;
+    if (!bubble || historyBubbleId(ctx, bubble.dataset.id || "") !== messageId) return;
     const pop = document.createElement("div");
     pop.className = "wf-rewind-popover";
     pop.setAttribute("role", "dialog");
@@ -725,13 +691,14 @@ function openPopover(badge: HTMLElement, messageId: string, isDeleted: boolean, 
     pop.innerHTML = `<div class="wf-rewind-loading">Loading message record…</div>`;
     document.body.appendChild(pop);
     badge.classList.add("wf-badge-active");
+    badge.setAttribute("aria-expanded", "true");
     activeCard = { element: pop, badge };
 
     positionPopover(badge, pop);
 
     getRecord(db, messageId).then(record => {
         if (!activeCard || activeCard.element !== pop) return;
-        if (!badge.isConnected || bubble.getAttribute("data-id") !== messageId) {
+        if (!badge.isConnected || historyBubbleId(ctx, bubble.dataset.id || "") !== messageId) {
             closeCard();
             return;
         }
@@ -888,38 +855,52 @@ function escapeHtml(str: string): string {
 
 function injectStyles(ctx: PluginContext): void {
     ctx.style(`
+.wf-rewind-action {
+    display: flex;
+    justify-content: flex-end;
+    clear: both;
+    padding: 0 8px 8px;
+    margin-block-start: 4px;
+    box-sizing: border-box;
+}
 .wf-rewind-badge {
+    --wf-rewind-base: var(--incoming-background, #242626);
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 20px;
-    height: 20px;
-    padding: 0;
-    margin: 0 4px;
-    border-radius: 4px;
-    border: none;
-    background: color-mix(in srgb, var(--primary, #00a884) 14%, transparent);
-    color: var(--primary, #00a884);
+    gap: 6px;
+    min-block-size: 30px;
+    box-sizing: border-box;
+    padding: 4px 10px;
+    margin: 0;
+    border-radius: 999px;
+    border: 1px solid color-mix(in srgb, #25d366 40%, var(--wf-rewind-base));
+    background: linear-gradient(110deg, color-mix(in srgb, #25d366 22%, var(--wf-rewind-base)), color-mix(in srgb, #84e9cf 12%, var(--wf-rewind-base)));
+    color: var(--primary, #e9edef);
+    box-shadow: 0 2px 8px color-mix(in srgb, #25d366 12%, transparent);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 20px;
+    white-space: nowrap;
     cursor: pointer;
-    vertical-align: middle;
-    transition: transform 120ms cubic-bezier(0.16, 1, 0.3, 1), opacity 160ms ease, background-color 120ms ease;
-    transform: scale(0.95);
-    opacity: 0.85;
+    transition: box-shadow 180ms ease-out, border-color 180ms ease-out, transform 120ms ease-out;
 }
-.wf-rewind-badge:hover {
-    transform: scale(1);
-    opacity: 1;
-    background: color-mix(in srgb, var(--primary, #00a884) 25%, transparent);
+.wf-rewind-badge svg { flex: none; width: 14px; height: 14px; }
+.wf-rewind-badge:hover, .wf-rewind-badge:focus-visible, .wf-rewind-badge.wf-badge-active {
+    border-color: #25d366;
+    box-shadow: 0 2px 14px color-mix(in srgb, #25d366 28%, transparent);
 }
-.wf-rewind-badge:active, .wf-badge-active {
-    transform: scale(0.95);
+.wf-rewind-badge:hover { transform: translateY(-1px); }
+.wf-rewind-badge:focus-visible {
+    outline: 2px solid var(--primary, #e9edef);
+    outline-offset: 2px;
 }
-.wf-rewind-badge--deleted {
-    background: color-mix(in srgb, var(--wds-cool-gray-negative, #ea4335) 14%, transparent);
-    color: var(--wds-cool-gray-negative, #ea4335);
-}
-.wf-rewind-badge--deleted:hover {
-    background: color-mix(in srgb, var(--wds-cool-gray-negative, #ea4335) 25%, transparent);
+.wf-rewind-badge:active { transform: scale(0.97); }
+@media (prefers-reduced-motion: reduce) {
+    .wf-rewind-badge { transition: none; }
+    .wf-rewind-badge:hover, .wf-rewind-badge:active { transform: none; }
+    .wf-rewind-popover { animation: none !important; }
 }
 
 .wf-revealed-text {

@@ -1,5 +1,7 @@
 import { definePlugin } from "@whatsforge/core";
+import { canonicalMessageId } from "../shared/message-model";
 import { isMessageBubble, serializeKey } from "../shared/safety";
+import { isVoiceSpeedControl } from "../shared/surfaces";
 
 /**
  * Voice Note Playback Speed+.
@@ -25,7 +27,7 @@ export default definePlugin({
         rate: {
             type: "slider",
             label: "Default playback speed",
-            hint: "Applies to voice notes and video messages as they start playing.",
+            hint: "Applies when voice notes start playing. Click their existing speed button to change it.",
             default: 1.25,
             min: 0.25,
             max: 4,
@@ -51,17 +53,66 @@ export default definePlugin({
             rate: number;
             pitch: boolean;
             applied: number | undefined;
+            desired: number;
             released: boolean;
             cleanup: () => void;
         };
         const entries = new Map<string, Entry>();
         const bindings = new WeakSet<object>();
+        const controls = new Map<
+            HTMLElement,
+            {
+                id: string;
+                text: Text;
+                originalText: string;
+                originalLabel: string | null;
+                appliedText: string;
+                appliedLabel: string;
+                click: EventListener;
+            }
+        >();
         let stopped = false;
         const rate = () => Math.min(4, Math.max(0.25, Number(ctx.settings.rate) || 1));
-        const apply = (entry: Entry, speed = rate()) => {
+        const apply = (entry: Entry, speed = entry.desired) => {
+            entry.desired = speed;
             entry.applied = speed;
             entry.audio.preservesPitch = ctx.settings.preservePitch === true;
-            entry.audio.playbackRate = speed;
+            if (entry.audio.playbackRate !== speed) entry.audio.playbackRate = speed;
+        };
+        const paint = () => {
+            for (const [button, control] of controls) {
+                const entry = entries.get(control.id);
+                if (!entry) continue;
+                if (control.text.nodeValue !== control.appliedText)
+                    control.originalText = control.text.nodeValue ?? "";
+                const label = button.getAttribute("aria-label");
+                if (label !== control.appliedLabel) control.originalLabel = label;
+                control.appliedText = `${entry.desired}×`;
+                control.appliedLabel = `Change playback speed, currently ${entry.desired}× (0.25× to 4×)`;
+                if (control.text.nodeValue !== control.appliedText)
+                    control.text.nodeValue = control.appliedText;
+                if (label !== control.appliedLabel) button.setAttribute("aria-label", control.appliedLabel);
+            }
+        };
+        const change = (id: string, direction: number, loop: boolean) => {
+            const entry = entries.get(id);
+            if (!entry) return false;
+            const next = Math.round(entry.desired * 4) + direction;
+            apply(entry, (loop ? ((next - 1 + 16) % 16) + 1 : Math.max(1, Math.min(16, next))) / 4);
+            paint();
+            return true;
+        };
+        const restore = (button: HTMLElement) => {
+            const control = controls.get(button);
+            if (!control) return;
+            button.removeEventListener("click", control.click, true);
+            if (control.text.nodeValue === control.appliedText) control.text.nodeValue = control.originalText;
+            if (button.getAttribute("aria-label") === control.appliedLabel) {
+                if (control.originalLabel === null) button.removeAttribute("aria-label");
+                else button.setAttribute("aria-label", control.originalLabel);
+            }
+            delete button.dataset.wfAudioSpeed;
+            controls.delete(button);
         };
         const release = (id: string, entry: Entry) => {
             if (entry.released) return;
@@ -89,23 +140,27 @@ export default definePlugin({
                 rate: audio.playbackRate,
                 pitch: audio.preservesPitch,
                 applied: undefined,
+                desired: rate(),
                 released: false,
                 cleanup: () => undefined
             };
             const play = () => {
-                if (!stopped && entry.applied === undefined) apply(entry);
+                if (!stopped) apply(entry);
             };
             const changed = () => {
-                // Accept native speed changes. Polling must never overwrite them.
-                if (audio.playbackRate !== entry.applied) {
+                // WhatsApp reapplies its three-value preference on resume and in React effects.
+                // Keep its enum valid; the extended rate belongs to this player only.
+                if (!stopped && entry.applied !== undefined && audio.playbackRate !== entry.applied) {
                     entry.rate = audio.playbackRate;
-                    entry.applied = audio.playbackRate;
+                    apply(entry);
                 }
             };
             audio.addEventListener("play", play);
+            audio.addEventListener("playing", play);
             audio.addEventListener("ratechange", changed);
             entry.cleanup = () => {
                 audio.removeEventListener("play", play);
+                audio.removeEventListener("playing", play);
                 audio.removeEventListener("ratechange", changed);
             };
             entries.set(id, entry);
@@ -144,61 +199,111 @@ export default definePlugin({
                 ctx.reportFeature?.(
                     "Voice-note speed",
                     "ready",
-                    "Attached to WhatsApp's voice-note player; use the inline speed selector."
+                    "Use WhatsApp's existing speed button for 0.25× to 4× playback."
                 );
             }
+            const prefs = ctx.module?.("WAWebPttPrefs")?.PttPrefs as Record<string, any> | undefined;
+            if (prefs && !bindings.has(prefs)) {
+                for (const [key, direction, loop] of [
+                    ["advancePlaybackRateFor", 1, true],
+                    ["increasePlaybackRateFor", 1, false],
+                    ["decreasePlaybackRateFor", -1, false]
+                ] as const) {
+                    if (typeof prefs[key] !== "function") continue;
+                    ctx.wrap(
+                        prefs,
+                        key,
+                        (original, ...args) => {
+                            const id = serializeKey(args[0]);
+                            const result = original(...args);
+                            // Let the host reveal its control and schedule its normal dismissal.
+                            // Its persisted rate still stays within the native 1 / 1.5 / 2 enum.
+                            if (id) change(id, direction, loop);
+                            return result;
+                        },
+                        "Native voice speed shortcut"
+                    );
+                }
+                bindings.add(prefs);
+            }
             const main = document.querySelector("#main");
-            if (!main) return;
-            for (const bubble of main.querySelectorAll<HTMLElement>("div[data-id]")) {
+            const current = new Set<HTMLElement>();
+            for (const bubble of main?.querySelectorAll<HTMLElement>("div[data-id]") ?? []) {
                 if (!isMessageBubble(bubble)) continue;
-                const id = bubble.dataset.id!;
-                const media = bubble.querySelector<HTMLMediaElement>("audio, video");
+                const domId = bubble.dataset.id!;
+                const id = canonicalMessageId(ctx, domId);
+                if (!id) continue;
+                const media = bubble.querySelector<HTMLMediaElement>("audio");
                 if (media && !entries.has(id)) bind(id, media);
                 const entry = entries.get(id);
-                let select = bubble.querySelector<HTMLSelectElement>(".wf-audio-rate");
-                if (!entry) {
-                    select?.remove();
-                    continue;
-                }
-                if (select && select.dataset.messageId !== id) {
-                    select.remove();
-                    select = null;
-                }
-                if (!select) {
-                    const host = bubble.querySelector(
-                        "[data-testid*='msg-meta'], [data-testid*='message-meta']"
-                    );
-                    if (!host) continue;
-                    select = document.createElement("select");
-                    select.className = "wf-audio-rate";
-                    select.dataset.messageId = id;
-                    select.setAttribute("aria-label", "Playback speed for this message");
-                    for (let speed = 0.25; speed <= 4; speed += 0.25) {
-                        const option = document.createElement("option");
-                        option.value = String(speed);
-                        option.textContent = `${speed}×`;
-                        select.append(option);
+                if (!entry) continue;
+                for (const button of bubble.querySelectorAll<HTMLElement>("button, [role='button']")) {
+                    if (!isVoiceSpeedControl(button)) continue;
+                    const existing = controls.get(button);
+                    if (existing && (existing.id !== id || !button.contains(existing.text))) restore(button);
+                    if (!controls.has(button)) {
+                        const walker = document.createTreeWalker(button, NodeFilter.SHOW_TEXT);
+                        let text: Text | undefined;
+                        while (walker.nextNode()) {
+                            if (/^\s*\d+(?:[.,]\d+)?[×x]\s*$/.test(walker.currentNode.textContent ?? "")) {
+                                text = walker.currentNode as Text;
+                                break;
+                            }
+                        }
+                        if (!text) continue;
+                        const click: EventListener = event => {
+                            if (
+                                stopped ||
+                                bubble.dataset.id !== domId ||
+                                canonicalMessageId(ctx, domId) !== id ||
+                                !isVoiceSpeedControl(button) ||
+                                !entries.has(id)
+                            )
+                                return;
+                            event.preventDefault();
+                            event.stopImmediatePropagation();
+                            prefs?.delayClearPlaybackRateControl?.();
+                            change(id, 1, true);
+                        };
+                        controls.set(button, {
+                            id,
+                            text,
+                            originalText: text.nodeValue ?? "",
+                            originalLabel: button.getAttribute("aria-label"),
+                            appliedText: "",
+                            appliedLabel: "",
+                            click
+                        });
+                        button.addEventListener("click", click, true);
+                        button.dataset.wfAudioSpeed = "true";
                     }
-                    const control = select;
-                    control.addEventListener("click", event => event.stopPropagation());
-                    control.addEventListener("change", event => {
-                        event.stopPropagation();
-                        const current = entries.get(id);
-                        if (bubble.dataset.id === id && current) apply(current, Number(control.value));
-                    });
-                    host.append(select);
+                    current.add(button);
                 }
-                select.value = String(entry.applied === undefined ? rate() : entry.audio.playbackRate);
             }
+            for (const button of controls.keys()) if (!current.has(button)) restore(button);
+            paint();
             for (const [id, entry] of entries) {
                 if (entry.audio instanceof HTMLMediaElement && !entry.audio.isConnected) release(id, entry);
             }
         };
         refreshAudio = () => {
-            for (const entry of entries.values()) apply(entry);
+            for (const entry of entries.values()) apply(entry, rate());
             scan();
         };
-        ctx.interval(scan, 800);
+        ctx.interval(scan, 500);
+        let queued = false;
+        ctx.observe(
+            document.body,
+            { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-hidden"] },
+            () => {
+                if (queued || stopped) return;
+                queued = true;
+                queueMicrotask(() => {
+                    queued = false;
+                    if (!stopped) scan();
+                });
+            }
+        );
         ctx.listen(
             document,
             "play",
@@ -210,16 +315,11 @@ export default definePlugin({
             },
             { capture: true }
         );
-        ctx.style(
-            `.wf-audio-rate { margin-inline-start:6px; max-width:64px; border:0; border-radius:6px; padding:2px; font:inherit; color:var(--text-secondary,#8696a0); background:var(--background-default,#202c33); } .wf-audio-rate:focus-visible { outline:2px solid var(--primary,#25d366); outline-offset:2px; }`
-        );
         scan();
         ctx.dispose(() => {
             stopped = true;
             for (const [id, entry] of entries) release(id, entry);
-            document.querySelectorAll(".wf-audio-rate").forEach(control => {
-                control.remove();
-            });
+            for (const button of controls.keys()) restore(button);
             refreshAudio = undefined;
         });
     },

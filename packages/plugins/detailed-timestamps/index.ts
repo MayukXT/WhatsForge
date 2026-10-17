@@ -1,4 +1,5 @@
 import { definePlugin, type PluginContext } from "@whatsforge/core";
+import { findMessage } from "../shared/message-model";
 import { isMessageBubble } from "../shared/safety";
 
 /**
@@ -180,9 +181,8 @@ function setupHoverDateTooltips(ctx: PluginContext, getSkew: () => number): void
         if (timeNode.getAttribute("data-wf-hover-date") === id) return;
         restore(timeNode);
 
-        // This used to read Date.now(), so every message in the chat claimed to
-        // have been sent today. The bubble's data-id is the serialized message key,
-        // which is exactly how MsgCollection is indexed.
+        // Resolve the bubble's short MID within the current chat before reading
+        // the model timestamp; the DOM and collection keys are not interchangeable.
         const sent = sentAt(ctx, id);
         if (sent === undefined) return;
 
@@ -206,10 +206,7 @@ function setupHoverDateTooltips(ctx: PluginContext, getSkew: () => number): void
 /** The message's own send time in seconds, or undefined if it is not in the collection. */
 function sentAt(ctx: PluginContext, serialized: string): number | undefined {
     if (!serialized) return undefined;
-    const store = ctx.alias("messages") as
-        | { MsgCollection?: { get?: (id: string) => Record<string, unknown> | undefined } }
-        | undefined;
-    const msg = store?.MsgCollection?.get?.(serialized);
+    const msg = findMessage(ctx, serialized);
     const t = msg?.t;
     return typeof t === "number" && Number.isFinite(t) && t > 0 ? t : undefined;
 }
