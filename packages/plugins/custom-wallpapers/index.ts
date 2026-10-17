@@ -1,5 +1,7 @@
 import { definePlugin, type PluginContext } from "@whatsforge/core";
+import { closeDialog, openDialog } from "../shared/dialog";
 import { jidOf, safeJid, safeWallpaperValue } from "../shared/safety";
+import { findInfoSurface, targetJidFromInfoSurface } from "../shared/surfaces";
 
 /**
  * Custom Chat Wallpaper per Contact.
@@ -109,6 +111,10 @@ function restoreMainWallpaper(): void {
 }
 
 function hookChatWallpaper(ctx: PluginContext): void {
+    if (typeof window !== "undefined")
+        ctx.listen(window, "whatsforge:preferences-changed", () => {
+            activeChatJid = "";
+        });
     const updateWallpaper = () => {
         const main = document.querySelector<HTMLElement>("#main");
         if (!main) {
@@ -140,7 +146,8 @@ function hookChatWallpaper(ctx: PluginContext): void {
                 backgroundPosition: main.style.backgroundPosition
             };
             main.dataset.wfCustomWallpaper = "true";
-            const dim = Math.min(80, Math.max(0, Number(ctx.settings.defaultDim) || 20));
+            const requestedDim = Number(ctx.settings.defaultDim);
+            const dim = Number.isFinite(requestedDim) ? Math.min(80, Math.max(0, requestedDim)) : 20;
             if (/^(?:https?:\/\/|data:image\/)/i.test(customVal)) {
                 const cssValue = customVal.replace(/["\\)]/g, match => `\\${match}`);
                 main.style.backgroundImage = `linear-gradient(rgba(0, 0, 0, ${dim / 100}), rgba(0, 0, 0, ${dim / 100})), url("${cssValue}")`;
@@ -160,23 +167,28 @@ function hookChatWallpaper(ctx: PluginContext): void {
     ctx.dispose(() => {
         restoreMainWallpaper();
         activeChatJid = "";
-        activeWallpaperModal?.remove();
+        closeDialog(activeWallpaperModal);
         activeWallpaperModal = null;
     });
 }
 
 function hookContactInfoDrawer(ctx: PluginContext): void {
     const scan = () => {
-        const contactDrawer = document.querySelector(
-            "#app [role='region']:has(header span[dir='auto']), div[data-testid='contact-info-drawer'], div[data-testid='chat-info-drawer']"
-        );
-        if (!contactDrawer || contactDrawer.querySelector(".wf-contact-wallpaper-row")) return;
+        const contactDrawer = findInfoSurface();
+        if (!contactDrawer) return;
+        const jid = targetJidFromInfoSurface(contactDrawer);
+        const existing = contactDrawer.querySelector<HTMLElement>(".wf-contact-wallpaper-row");
+        if (jid && existing?.dataset.wfJid === jid) return;
+        existing?.remove();
+        if (!jid) return;
 
         // Locate Chat Settings or Actions section inside drawer
         const container = contactDrawer.querySelector("div[role='list'], div:has(> div[role='button'])");
         if (!container) return;
 
-        const row = document.createElement("div");
+        const row = document.createElement("button");
+        row.type = "button";
+        row.dataset.wfJid = jid;
         row.className = "wf-contact-wallpaper-row";
         row.setAttribute("role", "button");
         row.innerHTML = `
@@ -190,7 +202,8 @@ function hookContactInfoDrawer(ctx: PluginContext): void {
         row.addEventListener("click", event => {
             event.preventDefault();
             event.stopPropagation();
-            openWallpaperPickerModal(activeChatJid);
+            if (!contactDrawer.isConnected || targetJidFromInfoSurface(contactDrawer) !== jid) return;
+            openWallpaperPickerModal(jid);
         });
 
         container.appendChild(row);
@@ -205,10 +218,48 @@ function hookContactInfoDrawer(ctx: PluginContext): void {
     });
 }
 
+const UPLOAD_ICON_SVG = `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>`;
+
+function compressImageFile(file: File, callback: (dataUrl: string) => void): void {
+    const reader = new FileReader();
+    reader.onload = e => {
+        const raw = e.target?.result as string;
+        if (!raw) return;
+        const img = new Image();
+        img.onload = () => {
+            const maxDim = 1920;
+            let width = img.naturalWidth;
+            let height = img.naturalHeight;
+            if (width > maxDim || height > maxDim) {
+                if (width > height) {
+                    height = Math.round((height * maxDim) / width);
+                    width = maxDim;
+                } else {
+                    width = Math.round((width * maxDim) / height);
+                    height = maxDim;
+                }
+            }
+            const canvas = document.createElement("canvas");
+            canvas.width = width;
+            canvas.height = height;
+            const ctx = canvas.getContext("2d");
+            if (ctx) {
+                ctx.drawImage(img, 0, 0, width, height);
+                callback(canvas.toDataURL("image/jpeg", 0.82));
+            } else {
+                callback(raw);
+            }
+        };
+        img.onerror = () => callback(raw);
+        img.src = raw;
+    };
+    reader.readAsDataURL(file);
+}
+
 function openWallpaperPickerModal(jid: string): void {
     if (!jid) return;
-    activeWallpaperModal?.remove();
-    const current = getWallpapers()[jid] || "";
+    closeDialog(activeWallpaperModal);
+    let currentVal = getWallpapers()[jid] || "";
 
     const backdrop = document.createElement("div");
     backdrop.className = "wf-wp-backdrop";
@@ -216,41 +267,133 @@ function openWallpaperPickerModal(jid: string): void {
     backdrop.innerHTML = `
         <div class="wf-wp-modal">
             <div class="wf-wp-header">
-                <h3>Set Custom Chat Wallpaper</h3>
-                <button type="button" class="wf-wp-close">✕</button>
+                <div class="wf-wp-header-text">
+                    <h3>Chat Wallpaper</h3>
+                    <span class="wf-wp-sub">Custom background for this contact</span>
+                </div>
+                <button type="button" class="wf-wp-close" aria-label="Close">✕</button>
             </div>
             <div class="wf-wp-body">
-                <label for="wf-wp-input">Image URL or Color (Hex / RGB):</label>
-                <input id="wf-wp-input" class="wf-wp-input" placeholder="https://example.com/wallpaper.jpg or #1a237e" value="${escapeHtml(current)}" />
-                <div class="wf-wp-presets">
-                    <span>Quick presets:</span>
-                    <button type="button" class="wf-wp-chip" data-val="#0f172a">Dark Slate</button>
-                    <button type="button" class="wf-wp-chip" data-val="#1e1b4b">Midnight Blue</button>
-                    <button type="button" class="wf-wp-chip" data-val="#14532d">Forest Green</button>
-                    <button type="button" class="wf-wp-chip" data-val="#4a044e">Deep Purple</button>
+                <!-- Live Preview Mockup -->
+                <div class="wf-wp-preview-wrap">
+                    <div class="wf-wp-preview-box" id="wf-wp-preview">
+                        <div class="wf-wp-mock-bubble in">Hey, what do you think?</div>
+                        <div class="wf-wp-mock-bubble out">Looks clean and sharp!</div>
+                    </div>
+                </div>
+
+                <!-- Local File Upload Dropzone -->
+                <label class="wf-wp-dropzone" id="wf-wp-dropzone" tabindex="0" role="button" aria-label="Upload wallpaper image">
+                    <input type="file" id="wf-wp-file-input" accept="image/*" style="display:none;" />
+                    <div class="wf-wp-drop-icon">${UPLOAD_ICON_SVG}</div>
+                    <div class="wf-wp-drop-details">
+                        <span class="wf-wp-drop-title">Upload image from computer</span>
+                        <span class="wf-wp-drop-hint">Click or drag image here (PNG, JPG, WebP)</span>
+                    </div>
+                </label>
+
+                <div class="wf-wp-divider"><span>or enter URL / color</span></div>
+
+                <!-- URL or Color Input -->
+                <label for="wf-wp-input">Image URL or color</label><input id="wf-wp-input" class="wf-wp-input" placeholder="https://example.com/wallpaper.jpg or #0f172a" value="${escapeHtml(currentVal)}" />
+
+                <!-- Palette Swatches -->
+                <div class="wf-wp-palette">
+                    <span class="wf-wp-palette-label">Presets:</span>
+                    <button type="button" class="wf-wp-swatch" data-val="#0b141a" title="WhatsApp Dark" style="background:#0b141a"></button>
+                    <button type="button" class="wf-wp-swatch" data-val="#0f172a" title="Dark Slate" style="background:#0f172a"></button>
+                    <button type="button" class="wf-wp-swatch" data-val="#1e1b4b" title="Midnight Indigo" style="background:#1e1b4b"></button>
+                    <button type="button" class="wf-wp-swatch" data-val="#064e3b" title="Deep Forest" style="background:#064e3b"></button>
+                    <button type="button" class="wf-wp-swatch" data-val="#3b0764" title="Dark Plum" style="background:#3b0764"></button>
+                    <button type="button" class="wf-wp-swatch" data-val="#18181b" title="Charcoal" style="background:#18181b"></button>
                 </div>
             </div>
             <div class="wf-wp-actions">
-                ${current ? `<button type="button" class="wf-wp-btn-remove">Remove</button>` : ""}
+                ${currentVal ? `<button type="button" class="wf-wp-btn-remove">Remove</button>` : ""}
                 <button type="button" class="wf-wp-btn-cancel">Cancel</button>
                 <button type="button" class="wf-wp-btn-save">Apply Wallpaper</button>
             </div>
         </div>
     `;
 
-    document.body.appendChild(backdrop);
+    openDialog(backdrop, "Chat wallpaper", () => {
+        if (activeWallpaperModal === backdrop) activeWallpaperModal = null;
+    });
     activeWallpaperModal = backdrop;
 
+    const preview = backdrop.querySelector<HTMLElement>("#wf-wp-preview");
     const input = backdrop.querySelector<HTMLInputElement>("#wf-wp-input");
+    const fileInput = backdrop.querySelector<HTMLInputElement>("#wf-wp-file-input");
+    const dropzone = backdrop.querySelector<HTMLElement>("#wf-wp-dropzone");
 
-    backdrop.querySelectorAll<HTMLButtonElement>(".wf-wp-chip").forEach(chip => {
-        chip.addEventListener("click", () => {
-            if (input) input.value = chip.dataset.val || "";
+    const updatePreview = (val: string) => {
+        if (!preview) return;
+        if (/^(?:https?:\/\/|data:image\/)/i.test(val)) {
+            const escaped = val.replace(/["\\)]/g, m => `\\${m}`);
+            preview.style.backgroundImage = `linear-gradient(rgba(0,0,0,0.25), rgba(0,0,0,0.25)), url("${escaped}")`;
+            preview.style.backgroundColor = "transparent";
+        } else if (val) {
+            preview.style.backgroundImage = "none";
+            preview.style.backgroundColor = val;
+        } else {
+            preview.style.backgroundImage = "none";
+            preview.style.backgroundColor = "var(--background-default, #111b21)";
+        }
+    };
+
+    updatePreview(currentVal);
+
+    input?.addEventListener("input", () => {
+        currentVal = input.value.trim();
+        updatePreview(currentVal);
+    });
+
+    dropzone?.addEventListener("keydown", event => {
+        if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            fileInput?.click();
+        }
+    });
+    fileInput?.addEventListener("change", () => {
+        const file = fileInput.files?.[0];
+        if (!file) return;
+        compressImageFile(file, dataUrl => {
+            currentVal = dataUrl;
+            if (input) input.value = "(Local Image Loaded)";
+            updatePreview(dataUrl);
+        });
+    });
+
+    dropzone?.addEventListener("dragover", e => {
+        e.preventDefault();
+        dropzone.classList.add("dragover");
+    });
+    dropzone?.addEventListener("dragleave", () => {
+        dropzone.classList.remove("dragover");
+    });
+    dropzone?.addEventListener("drop", e => {
+        e.preventDefault();
+        dropzone.classList.remove("dragover");
+        const file = e.dataTransfer?.files?.[0];
+        if (!file?.type.startsWith("image/")) return;
+        compressImageFile(file, dataUrl => {
+            currentVal = dataUrl;
+            if (input) input.value = "(Local Image Loaded)";
+            updatePreview(dataUrl);
+        });
+    });
+
+    backdrop.querySelectorAll<HTMLButtonElement>(".wf-wp-swatch").forEach(swatch => {
+        swatch.addEventListener("click", () => {
+            const val = swatch.dataset.val || "";
+            currentVal = val;
+            if (input) input.value = val;
+            updatePreview(val);
         });
     });
 
     const close = () => {
-        backdrop.remove();
+        closeDialog(backdrop);
         if (activeWallpaperModal === backdrop) activeWallpaperModal = null;
     };
 
@@ -267,10 +410,9 @@ function openWallpaperPickerModal(jid: string): void {
     });
 
     backdrop.querySelector(".wf-wp-btn-save")?.addEventListener("click", () => {
-        const val = input?.value.trim() || "";
-        if (!saveWallpaper(jid, val)) {
+        if (!saveWallpaper(jid, currentVal)) {
             input?.setCustomValidity(
-                "Use an https/http image URL, a small data image, or a CSS hex/RGB color."
+                "Use an uploaded image, an https/http image link, or a CSS hex/RGB color."
             );
             input?.reportValidity();
             return;
@@ -290,6 +432,7 @@ function escapeHtml(str: string): string {
 function injectStyles(ctx: PluginContext): void {
     ctx.style(`
 .wf-contact-wallpaper-row {
+    width:100%; border:0; background:transparent; text-align:start; font:inherit;
     display: flex;
     align-items: center;
     gap: 16px;
@@ -309,74 +452,209 @@ function injectStyles(ctx: PluginContext): void {
 .wf-contact-wallpaper-row .wf-row-title { font-size: 14px; color: var(--text-primary, #e9edef); font-weight: 500; }
 .wf-contact-wallpaper-row .wf-row-subtitle { font-size: 12px; color: var(--text-muted, #667781); }
 
-/* Modal */
+/* Minimalist Wallpaper Modal */
 .wf-wp-backdrop {
     position: fixed;
     inset: 0;
     z-index: 10006;
-    background: rgba(0, 0, 0, 0.65);
+    background: rgba(0, 0, 0, 0.72);
     display: flex;
     align-items: center;
     justify-content: center;
     padding: 16px;
+    backdrop-filter: blur(4px);
+    animation: wf-wp-fade 150ms ease-out;
+}
+@keyframes wf-wp-fade {
+    from { opacity: 0; }
+    to { opacity: 1; }
 }
 .wf-wp-modal {
     width: 440px;
     max-width: 100%;
-    background: var(--background-default, #111b21);
-    border: 1px solid var(--border-subtle, #222e35);
+    background: #111b21;
+    border: 1px solid #222e35;
     border-radius: 12px;
-    box-shadow: 0 16px 36px rgba(0, 0, 0, 0.45);
-    color: var(--text-primary, #e9edef);
+    box-shadow: 0 20px 48px rgba(0, 0, 0, 0.55);
+    color: #e9edef;
     overflow: hidden;
     animation: wf-wp-in 180ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 @keyframes wf-wp-in {
-    from { opacity: 0; transform: scale(0.95); }
+    from { opacity: 0; transform: scale(0.96); }
     to { opacity: 1; transform: scale(1); }
 }
 .wf-wp-header {
-    height: 54px;
-    padding: 0 18px;
+    height: 58px;
+    padding: 0 20px;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    background: var(--panel-header-background, #202c33);
-    border-bottom: 1px solid var(--border-subtle, #222e35);
+    background: #182229;
+    border-bottom: 1px solid #222e35;
 }
-.wf-wp-header h3 { margin: 0; font-size: 14.5px; font-weight: 600; }
-.wf-wp-close { background: transparent; border: none; color: var(--text-secondary, #8696a0); cursor: pointer; font-size: 16px; }
-.wf-wp-body { padding: 18px; display: flex; flex-direction: column; gap: 10px; }
-.wf-wp-body label { font-size: 12.5px; color: var(--text-secondary, #8696a0); }
-.wf-wp-input {
-    height: 38px;
-    padding: 0 12px;
-    border-radius: 8px;
-    border: 1px solid var(--border-subtle, #222e35);
-    background: var(--input-background, #2a3942);
-    color: var(--text-primary, #e9edef);
-    font-size: 13.5px;
-    outline: none;
-}
-.wf-wp-presets { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
-.wf-wp-presets span { font-size: 11px; color: var(--text-muted, #667781); }
-.wf-wp-chip {
-    padding: 3px 8px;
-    border-radius: 6px;
-    border: 1px solid var(--border-subtle, #222e35);
-    background: var(--input-background, #2a3942);
-    color: var(--text-secondary, #8696a0);
-    font-size: 11px;
+.wf-wp-header-text { display: flex; flex-direction: column; gap: 2px; }
+.wf-wp-header-text h3 { margin: 0; font-size: 14.5px; font-weight: 600; color: #e9edef; }
+.wf-wp-sub { font-size: 11.5px; color: #8696a0; }
+.wf-wp-close {
+    background: transparent;
+    border: none;
+    color: #8696a0;
     cursor: pointer;
+    font-size: 16px;
+    padding: 4px;
+    border-radius: 4px;
+    transition: color 120ms ease;
 }
-.wf-wp-chip:hover { color: var(--primary, #00a884); border-color: var(--primary, #00a884); }
-.wf-wp-actions { display: flex; justify-content: flex-end; gap: 8px; padding: 14px 18px; background: var(--panel-header-background, #202c33); border-top: 1px solid var(--border-subtle, #222e35); }
+.wf-wp-close:hover { color: #e9edef; }
+
+.wf-wp-body { padding: 18px 20px; display: flex; flex-direction: column; gap: 14px; }
+
+/* Live Preview Mock */
+.wf-wp-preview-wrap {
+    border-radius: 8px;
+    overflow: hidden;
+    border: 1px solid #222e35;
+}
+.wf-wp-preview-box {
+    height: 110px;
+    background-color: #111b21;
+    background-size: cover;
+    background-position: center;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 8px;
+    padding: 12px 14px;
+    transition: background 160ms ease;
+}
+.wf-wp-mock-bubble {
+    padding: 5px 10px;
+    border-radius: 6px;
+    font-size: 12px;
+    line-height: 1.4;
+    max-width: 80%;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+}
+.wf-wp-mock-bubble.in {
+    align-self: flex-start;
+    background: #202c33;
+    color: #e9edef;
+}
+.wf-wp-mock-bubble.out {
+    align-self: flex-end;
+    background: #005c4b;
+    color: #e9edef;
+}
+
+/* Dropzone */
+.wf-wp-dropzone {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 12px 16px;
+    border: 1px dashed #2a3942;
+    border-radius: 8px;
+    background: #182229;
+    cursor: pointer;
+    transition: border-color 150ms ease, background-color 150ms ease;
+}
+.wf-wp-dropzone:hover, .wf-wp-dropzone.dragover {
+    border-color: #00a884;
+    background: rgba(0, 168, 132, 0.08);
+}
+.wf-wp-drop-icon {
+    color: #00a884;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+.wf-wp-drop-details { display: flex; flex-direction: column; gap: 2px; }
+.wf-wp-drop-title { font-size: 13px; font-weight: 500; color: #e9edef; }
+.wf-wp-drop-hint { font-size: 11px; color: #8696a0; }
+
+.wf-wp-divider {
+    display: flex;
+    align-items: center;
+    text-align: center;
+    color: #667781;
+    font-size: 11px;
+}
+.wf-wp-divider::before, .wf-wp-divider::after {
+    content: '';
+    flex: 1;
+    border-bottom: 1px solid #222e35;
+}
+.wf-wp-divider span { padding: 0 8px; }
+
+.wf-wp-input {
+    height: 36px;
+    padding: 0 12px;
+    border-radius: 6px;
+    border: 1px solid #222e35;
+    background: #182229;
+    color: #e9edef;
+    font-size: 13px;
+    outline: none;
+    transition: border-color 120ms ease;
+}
+.wf-wp-input:focus { border-color: #00a884; }
+
+.wf-wp-palette { display: flex; align-items: center; gap: 8px; }
+.wf-wp-palette-label { font-size: 11.5px; color: #8696a0; }
+.wf-wp-swatch {
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    cursor: pointer;
+    transition: transform 120ms cubic-bezier(0.16, 1, 0.3, 1), border-color 120ms ease;
+}
+.wf-wp-swatch:hover { transform: scale(1.15); border-color: #00a884; }
+.wf-wp-swatch:active { transform: scale(0.95); }
+
+.wf-wp-actions {
+    display: flex;
+    justify-content: flex-end;
+    align-items: center;
+    gap: 8px;
+    padding: 12px 20px;
+    background: #182229;
+    border-top: 1px solid #222e35;
+}
 .wf-wp-btn-cancel, .wf-wp-btn-remove {
-    height: 34px; padding: 0 14px; border-radius: 6px; border: 1px solid var(--border-subtle, #222e35); background: transparent; color: var(--text-primary, #e9edef); font-size: 12.5px; cursor: pointer;
+    height: 34px;
+    padding: 0 14px;
+    border-radius: 6px;
+    border: 1px solid #222e35;
+    background: transparent;
+    color: #e9edef;
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 120ms ease;
 }
-.wf-wp-btn-remove { color: var(--wds-cool-gray-negative, #ea4335); border-color: var(--wds-cool-gray-negative, #ea4335); margin-right: auto; }
+.wf-wp-btn-cancel:hover { background: rgba(255, 255, 255, 0.06); }
+.wf-wp-btn-remove {
+    color: #ea4335;
+    border-color: rgba(234, 67, 53, 0.3);
+    margin-right: auto;
+}
+.wf-wp-btn-remove:hover { background: rgba(234, 67, 53, 0.1); }
 .wf-wp-btn-save {
-    height: 34px; padding: 0 16px; border-radius: 6px; border: none; background: var(--primary, #00a884); color: #111b21; font-weight: 600; font-size: 12.5px; cursor: pointer;
+    height: 34px;
+    padding: 0 16px;
+    border-radius: 6px;
+    border: none;
+    background: #00a884;
+    color: #111b21;
+    font-weight: 600;
+    font-size: 12.5px;
+    cursor: pointer;
+    transition: transform 100ms ease, opacity 120ms ease;
 }
+.wf-wp-btn-save:hover { opacity: 0.94; }
+.wf-wp-btn-save:active { transform: scale(0.97); }
+
 `);
 }

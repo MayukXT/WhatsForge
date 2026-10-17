@@ -19,8 +19,8 @@ const CAPS = ["MAX_PINNED_CHATS", "MAX_PINNED_CHATS_PREMIUM", "MAX_PINNED_NEWSLE
 
 export default definePlugin({
     id: "unlimited-pins",
-    name: "Unlimited chat pins",
-    description: "Pin as many direct chats and groups as you need without the 3-chat limit.",
+    name: "Extended chat pin limit",
+    description: "Raise the local chat pin limit up to 100 where WhatsApp supports it.",
     authors: ["WhatsForge"],
     version: "1.1.0",
     category: "productivity",
@@ -31,9 +31,13 @@ export default definePlugin({
     caveat: "Client-side limit extension only. WhatsApp may reject, cap, or change sync behavior; no account or device limit is guaranteed.",
     compatibility: ctx => {
         const module = ctx.module(LIMITS_MODULE);
-        return typeof module?.MAX_PINNED_CHATS === "number"
+        if (typeof module?.MAX_PINNED_CHATS !== "number") {
+            return `${LIMITS_MODULE}.MAX_PINNED_CHATS is unavailable`;
+        }
+        const descriptor = Object.getOwnPropertyDescriptor(module, "MAX_PINNED_CHATS");
+        return descriptor?.writable === true || typeof descriptor?.set === "function"
             ? true
-            : `${LIMITS_MODULE}.MAX_PINNED_CHATS is unavailable`;
+            : `${LIMITS_MODULE}.MAX_PINNED_CHATS is read-only`;
     },
 
     settings: {
@@ -101,12 +105,9 @@ function applyLimits(ctx: PluginContext): void {
         const current = module[cap];
         if (typeof current !== "number") continue;
         if (!original.has(cap)) original.set(cap, current);
-        if (cap === "MAX_PINNED_NEWSLETTERS" && !channels) {
-            module[cap] = original.get(cap) ?? current;
-            continue;
-        }
         try {
-            module[cap] = wanted;
+            module[cap] =
+                cap === "MAX_PINNED_NEWSLETTERS" && !channels ? (original.get(cap) ?? current) : wanted;
         } catch {
             ctx.log.warn(`${LIMITS_MODULE}.${cap} is read-only; leaving WhatsApp's value unchanged`);
         }
@@ -115,10 +116,16 @@ function applyLimits(ctx: PluginContext): void {
     // Written, not assumed: these are plain properties, but a future build could
     // freeze the module and then nothing above would have taken effect.
     if (module.MAX_PINNED_CHATS !== wanted) {
+        ctx.reportFeature?.("Local pin limit", "unsupported", "WhatsApp rejected the local limit change.");
         ctx.log.warn(`${LIMITS_MODULE}.MAX_PINNED_CHATS would not take a new value — the limit is unchanged`);
         return;
     }
     ctx.log.debug(`pin limit raised to ${wanted}`);
+    ctx.reportFeature?.(
+        "Local pin limit",
+        "ready",
+        `Local limit set to ${wanted}. Server and other-device persistence is not verified.`
+    );
 }
 
 function restoreLimits(ctx: PluginContext): void {
@@ -143,15 +150,15 @@ function highlightPinnedRows(ctx: PluginContext): void {
         if (!pane) return;
 
         const wanted = ctx.settings.highlightPinned === true;
+        for (const row of pane.querySelectorAll<HTMLElement>("[data-wf-pinned]")) {
+            if (!wanted || !row.querySelector("[data-icon='pinned']")) delete row.dataset.wfPinned;
+        }
         if (!wanted) {
-            for (const row of pane.querySelectorAll<HTMLElement>("[data-wf-pinned]")) {
-                delete row.dataset.wfPinned;
-            }
             return;
         }
 
         for (const icon of pane.querySelectorAll<HTMLElement>("[data-icon='pinned']")) {
-            const row = icon.closest<HTMLElement>("[role='listitem']");
+            const row = icon.closest<HTMLElement>("[role='listitem'], [role='row']");
             if (row && !row.dataset.wfPinned) row.dataset.wfPinned = "true";
         }
     };
@@ -167,7 +174,7 @@ function highlightPinnedRows(ctx: PluginContext): void {
 
 function injectStyles(ctx: PluginContext): void {
     ctx.style(`
-#pane-side [role="listitem"][data-wf-pinned="true"] {
+#pane-side :is([role="listitem"], [role="row"])[data-wf-pinned="true"] {
     background-color: color-mix(in srgb, var(--primary, #00a884) 4%, transparent);
 }
 `);

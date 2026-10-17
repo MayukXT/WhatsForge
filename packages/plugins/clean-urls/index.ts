@@ -33,7 +33,7 @@ const DEFAULT_PARAMS = [
 export default definePlugin({
     id: "clean-urls",
     name: "Clean links",
-    description: "Strip tracking junk out of links you paste, and links you open.",
+    description: "Strip tracking parameters from pasted, copied and opened links.",
     authors: ["WhatsForge"],
     version: "1.0.0",
     category: "privacy",
@@ -42,6 +42,12 @@ export default definePlugin({
     permissions: ["ui"],
 
     settings: {
+        onCopy: {
+            type: "boolean",
+            label: "Clean links in copied message text",
+            hint: "Applies to selected message text copied to the clipboard.",
+            default: true
+        },
         onPaste: {
             type: "boolean",
             label: "Clean links I paste",
@@ -69,9 +75,31 @@ export default definePlugin({
     start(ctx) {
         ctx.listen(
             document,
+            "copy",
+            event => {
+                if (ctx.settings.onCopy !== true) return;
+                const selection = window.getSelection();
+                const node = selection?.anchorNode;
+                const element = node instanceof Element ? node : node?.parentElement;
+                if (!element?.closest("#main .message-in, #main .message-out")) return;
+                const text = selection?.toString() ?? "";
+                const cleaned = cleanAll(text, matcher(ctx));
+                const clipboard = (event as ClipboardEvent).clipboardData;
+                if (clipboard && cleaned !== text) {
+                    clipboard.setData("text/plain", cleaned);
+                    event.preventDefault();
+                }
+            },
+            { capture: true }
+        );
+        ctx.listen(
+            document,
             "paste",
             event => {
                 if (ctx.settings.onPaste !== true) return;
+                const target = event.target;
+                if (!(target instanceof Element) || !target.closest("#main footer [contenteditable='true']"))
+                    return;
                 const clip = (event as ClipboardEvent).clipboardData;
                 const text = clip?.getData("text/plain");
                 if (!text) return;
@@ -101,6 +129,7 @@ export default definePlugin({
                 if (ctx.settings.onOpen !== true) return;
                 const target = event.target;
                 if (!(target instanceof Element)) return;
+                if (!target.closest("#main")) return;
                 const anchor = target.closest("a[href]");
                 if (!(anchor instanceof HTMLAnchorElement)) return;
 

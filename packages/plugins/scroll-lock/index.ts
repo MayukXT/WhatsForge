@@ -1,5 +1,6 @@
 import { definePlugin } from "@whatsforge/core";
 import { isMessageBubble } from "../shared/safety";
+import { messageScroller } from "../shared/surfaces";
 
 /**
  * Stops the message list moving under you while you are reading older messages.
@@ -40,7 +41,7 @@ export default definePlugin({
 
     start(ctx) {
         let scroller: HTMLElement | undefined;
-        let anchor: { row: HTMLElement; offset: number } | undefined;
+        let anchor: { row: HTMLElement; id: string; offset: number } | undefined;
 
         /**
          * WhatsApp's class names are hashed per build, so the scroller is found by
@@ -48,16 +49,12 @@ export default definePlugin({
          * that both overflows and is allowed to scroll.
          */
         const findScroller = (): HTMLElement | undefined => {
-            if (scroller?.isConnected) return scroller;
             const main = document.querySelector("#main");
             if (!main) return undefined;
-            for (const el of main.querySelectorAll<HTMLElement>("div")) {
-                if (el.scrollHeight <= el.clientHeight + 40) continue;
-                if (!/auto|scroll/.test(getComputedStyle(el).overflowY)) continue;
-                scroller = el;
-                return el;
-            }
-            return undefined;
+            if (scroller?.isConnected && main.contains(scroller)) return scroller;
+            anchor = undefined;
+            scroller = messageScroller(main);
+            return scroller;
         };
 
         const remember = () => {
@@ -74,8 +71,9 @@ export default definePlugin({
             // the eye is on, and the one worth keeping still.
             for (const row of sc.querySelectorAll<HTMLElement>("div[data-id]")) {
                 if (!isMessageBubble(row)) continue;
-                if (row.offsetTop + row.offsetHeight > sc.scrollTop) {
-                    anchor = { row, offset: sc.scrollTop - row.offsetTop };
+                const rect = row.getBoundingClientRect();
+                if (rect.bottom > sc.getBoundingClientRect().top) {
+                    anchor = { row, id: row.dataset.id!, offset: rect.top - sc.getBoundingClientRect().top };
                     return;
                 }
             }
@@ -85,11 +83,15 @@ export default definePlugin({
         const restore = () => {
             const sc = findScroller();
             if (!sc || !anchor) return;
-            if (!anchor.row.isConnected) {
+            if (!anchor.row.isConnected || !sc.contains(anchor.row) || anchor.row.dataset.id !== anchor.id) {
                 anchor = undefined;
                 return;
             }
-            const want = anchor.row.offsetTop + anchor.offset;
+            const want =
+                sc.scrollTop +
+                anchor.row.getBoundingClientRect().top -
+                sc.getBoundingClientRect().top -
+                anchor.offset;
             // The 1px slack keeps this from fighting sub-pixel layout and from
             // re-entering through the scroll event our own write produces.
             if (Math.abs(sc.scrollTop - want) > 1) sc.scrollTop = want;
@@ -98,6 +100,8 @@ export default definePlugin({
         // Scroll events do not bubble, so the only way to hear about the message
         // list's is to listen in the capture phase from the top.
         ctx.listen(document, "scroll", remember, { capture: true, passive: true });
+        ctx.listen(document, "load", restore, { capture: true });
+        ctx.listen(window, "resize", restore);
 
         // Observed from the body rather than the scroller: switching chat replaces
         // the whole pane, and an observer bound to the old one would go quiet.

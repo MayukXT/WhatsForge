@@ -1,4 +1,5 @@
 import { definePlugin, type PluginContext } from "@whatsforge/core";
+import { closeDialog, openDialog } from "../shared/dialog";
 import { safeJid } from "../shared/safety";
 
 /**
@@ -52,13 +53,17 @@ let activeModal: HTMLElement | null = null;
 
 function closeModal(): void {
     if (!activeModal) return;
-    activeModal.remove();
+    closeDialog(activeModal);
     activeModal = null;
 }
 
 function injectDirectChatButton(ctx: PluginContext): void {
     const scan = () => {
-        const sideHeader = document.querySelector("#side header div:last-child");
+        const header = document.querySelector("#side header");
+        const native = header
+            ?.querySelector("[data-icon='new-chat-outline'], [data-icon='new-chat']")
+            ?.closest("button, [role='button']");
+        const sideHeader = header?.querySelector("[role='toolbar']") ?? native?.parentElement;
         if (!sideHeader || sideHeader.querySelector(".wf-direct-msg-btn")) return;
 
         const btn = document.createElement("button");
@@ -124,16 +129,18 @@ function openDirectChatModal(ctx: PluginContext): void {
     `;
 
     backdrop.appendChild(modal);
-    document.body.appendChild(backdrop);
+    openDialog(
+        backdrop,
+        "Chat with unsaved number",
+        () => {
+            if (activeModal === backdrop) activeModal = null;
+        },
+        "#wf-phone-input"
+    );
     activeModal = backdrop;
 
     const input = modal.querySelector<HTMLInputElement>("#wf-phone-input");
-    setTimeout(() => {
-        if (input) {
-            input.focus();
-            input.setSelectionRange(input.value.length, input.value.length);
-        }
-    }, 50);
+    input?.setSelectionRange(input.value.length, input.value.length);
 
     backdrop.addEventListener("click", event => {
         if (event.target === backdrop) closeModal();
@@ -142,8 +149,11 @@ function openDirectChatModal(ctx: PluginContext): void {
     modal.querySelector(".wf-direct-close")?.addEventListener("click", closeModal);
     modal.querySelector(".wf-direct-cancel")?.addEventListener("click", closeModal);
 
-    modal.querySelector("form")?.addEventListener("submit", event => {
+    const submit = modal.querySelector<HTMLButtonElement>(".wf-direct-submit");
+    input?.addEventListener("input", () => input.setCustomValidity(""));
+    modal.querySelector("form")?.addEventListener("submit", async event => {
         event.preventDefault();
+        if (submit?.disabled) return;
         const raw = input?.value || "";
         input?.setCustomValidity("");
         const defaultCode = String(ctx.settings.defaultCountryCode || "+1").trim();
@@ -153,7 +163,13 @@ function openDirectChatModal(ctx: PluginContext): void {
         const validDefault = /^\d{1,3}$/.test(normalizedDefault);
         const cleaned = hasPlus ? digits : `${normalizedDefault}${digits}`;
         const jid = safeJid(`${cleaned}@c.us`);
-        if ((!hasPlus && !validDefault) || !jid || !/^\d{7,15}@c\.us$/.test(jid)) {
+        if (
+            !/^[+\d\s().-]+$/.test(raw) ||
+            (raw.match(/\+/g)?.length ?? 0) > 1 ||
+            (!hasPlus && !validDefault) ||
+            !jid ||
+            !/^[1-9]\d{6,14}@c\.us$/.test(jid)
+        ) {
             if (input) {
                 input.style.borderColor = "var(--wds-cool-gray-negative, #ea4335)";
                 input.setCustomValidity("Enter 7–15 digits, including a valid country code.");
@@ -164,17 +180,37 @@ function openDirectChatModal(ctx: PluginContext): void {
         if (input) input.style.borderColor = "";
 
         // Open chat via WhatsApp Web command or link route
-        const cmd = ctx.alias("cmd");
-        const openChatAt = (cmd as Record<string, unknown> | undefined)?.openChatAt;
-        if (typeof openChatAt === "function") {
+        const cmd = ctx.alias("cmd")?.Cmd as { openChatAt?: (params: unknown) => unknown } | undefined;
+        const createWid = ctx.module("WAWebWidFactory")?.createWid as ((jid: string) => unknown) | undefined;
+        const findChat = ctx.module("WAWebFindChatAction")?.findOrCreateLatestChat as
+            | ((wid: unknown, source: string) => Promise<{ chat?: unknown }>)
+            | undefined;
+        if (
+            typeof cmd?.openChatAt === "function" &&
+            typeof createWid === "function" &&
+            typeof findChat === "function"
+        ) {
+            if (submit) submit.disabled = true;
             try {
-                const result = (openChatAt as (params: unknown) => unknown)({ jid });
-                if (result && typeof (result as Promise<unknown>).then === "function") {
-                    void (result as Promise<unknown>).catch(() => undefined);
-                }
+                const found = await findChat(createWid(jid), "whatsforgeDirectMessage");
+                if (activeModal !== backdrop) return;
+                if (!found?.chat) throw Error("Chat unavailable");
+                const entryPoints = ctx.module("WAWebChatEntryPoint")?.ChatEntryPoint as
+                    | Record<string, unknown>
+                    | undefined;
+                await cmd.openChatAt({
+                    chat: found.chat,
+                    msgContext: null,
+                    chatEntryPoint: entryPoints?.NewChat ?? "NewChat"
+                });
             } catch {
-                if (input) input.setCustomValidity("WhatsApp could not open that chat in this version.");
+                if (input && activeModal === backdrop) {
+                    input.setCustomValidity("WhatsApp could not open that chat in this version.");
+                    input.reportValidity();
+                }
                 return;
+            } finally {
+                if (submit) submit.disabled = false;
             }
         } else {
             const a = document.createElement("a");
@@ -187,7 +223,7 @@ function openDirectChatModal(ctx: PluginContext): void {
             a.remove();
         }
 
-        closeModal();
+        if (activeModal === backdrop) closeModal();
     });
 }
 

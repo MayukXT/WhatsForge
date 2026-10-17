@@ -61,8 +61,8 @@ export default definePlugin({
         },
         showMilliseconds: {
             type: "boolean",
-            label: "Show millisecond precision (Developer)",
-            hint: "Appends .SSS to all formatted timestamps.",
+            label: "Show millisecond digits (Developer)",
+            hint: "Displays .SSS from the available timestamp. Second-resolution messages do not gain millisecond precision.",
             default: false
         }
     },
@@ -121,6 +121,7 @@ export default definePlugin({
             (original, ...args) => {
                 const at = args[0];
                 if (typeof at !== "number" || !Number.isFinite(at) || at <= 0) return original(...args);
+                if (!Number.isFinite(new Date((at + skew()) * 1000).getTime())) return original(...args);
                 return format(at);
             },
             "Clock.timestampStr"
@@ -138,13 +139,17 @@ let clearHoverDates: (() => void) | undefined;
 
 function setupHoverDateTooltips(ctx: PluginContext, getSkew: () => number): void {
     const originalTitles = new WeakMap<HTMLElement, string | null>();
+    const appliedTitles = new WeakMap<HTMLElement, string>();
     const restore = (node: HTMLElement) => {
         const original = originalTitles.get(node);
         if (original === undefined) return;
-        if (original === null) node.removeAttribute("title");
-        else node.setAttribute("title", original);
+        if (node.getAttribute("title") === appliedTitles.get(node)) {
+            if (original === null) node.removeAttribute("title");
+            else node.setAttribute("title", original);
+        }
         node.removeAttribute("data-wf-hover-date");
         originalTitles.delete(node);
+        appliedTitles.delete(node);
     };
 
     clearHoverDates = () => {
@@ -171,17 +176,20 @@ function setupHoverDateTooltips(ctx: PluginContext, getSkew: () => number): void
             restore(timeNode);
             return;
         }
-        if (timeNode.hasAttribute("data-wf-hover-date")) return;
+        const id = bubble.getAttribute("data-id") || "";
+        if (timeNode.getAttribute("data-wf-hover-date") === id) return;
+        restore(timeNode);
 
         // This used to read Date.now(), so every message in the chat claimed to
         // have been sent today. The bubble's data-id is the serialized message key,
         // which is exactly how MsgCollection is indexed.
-        const sent = sentAt(ctx, bubble.getAttribute("data-id") || "");
+        const sent = sentAt(ctx, id);
         if (sent === undefined) return;
 
         originalTitles.set(timeNode, timeNode.getAttribute("title"));
-        timeNode.setAttribute("data-wf-hover-date", "true");
+        timeNode.setAttribute("data-wf-hover-date", id);
         const stamp = new Date((sent + getSkew()) * 1000);
+        if (!Number.isFinite(stamp.getTime())) return;
         timeNode.setAttribute(
             "title",
             stamp.toLocaleDateString(undefined, {
@@ -191,6 +199,7 @@ function setupHoverDateTooltips(ctx: PluginContext, getSkew: () => number): void
                 day: "numeric"
             })
         );
+        appliedTitles.set(timeNode, timeNode.getAttribute("title")!);
     });
 }
 

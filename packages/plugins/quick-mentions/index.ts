@@ -56,6 +56,25 @@ let isCollapsed = false;
 
 function hookQuickMentionsBar(ctx: PluginContext): void {
     isCollapsed = ctx.settings.defaultCollapsed === true;
+    let lastDefault = isCollapsed;
+    let cancelPicker: (() => void) | undefined;
+    let composing = false;
+    ctx.listen(
+        document,
+        "compositionstart",
+        () => {
+            composing = true;
+        },
+        { capture: true }
+    );
+    ctx.listen(
+        document,
+        "compositionend",
+        () => {
+            composing = false;
+        },
+        { capture: true }
+    );
 
     const scan = () => {
         const footer = document.querySelector("#main footer");
@@ -70,7 +89,10 @@ function hookQuickMentionsBar(ctx: PluginContext): void {
         const activeChat = (
             chatStore as { getActive?: () => Record<string, unknown> } | undefined
         )?.getActive?.();
-        if (!activeChat) return;
+        if (!activeChat) {
+            document.querySelector(".wf-mentions-bar")?.remove();
+            return;
+        }
 
         const jid = jidOf(activeChat.id) || jidOf(activeChat);
         if (!jid.endsWith("@g.us") && activeChat.isGroup !== true) {
@@ -82,9 +104,24 @@ function hookQuickMentionsBar(ctx: PluginContext): void {
         const participants = extractParticipants(activeChat);
         const requestedMax = Number(ctx.settings.maxVisible);
         const max = Number.isFinite(requestedMax) ? Math.min(16, Math.max(4, requestedMax)) : 8;
-        const visible = participants.slice(0, max);
-        const signature = `${max}:${ctx.settings.showNames === true}`;
+        const pictures = ctx.alias("profilePics")?.ProfilePicThumbCollection as
+            | { get?: (id: string) => { img?: string } }
+            | undefined;
+        const visible = participants.slice(0, max).map(participant => {
+            const source = pictures?.get?.(participant.id)?.img;
+            return {
+                ...participant,
+                avatar: typeof source === "string" && /^(https:\/\/|blob:)/.test(source) ? source : ""
+            };
+        });
+        const signature = JSON.stringify([max, ctx.settings.showNames === true, visible]);
         let bar = footer.parentElement?.querySelector<HTMLElement>(".wf-mentions-bar");
+        const collapsedDefault = ctx.settings.defaultCollapsed === true;
+        if (collapsedDefault !== lastDefault) {
+            lastDefault = collapsedDefault;
+            isCollapsed = collapsedDefault;
+        }
+        bar?.classList.toggle("collapsed", isCollapsed);
         if (visible.length === 0) {
             bar?.remove();
             return;
@@ -104,8 +141,8 @@ function hookQuickMentionsBar(ctx: PluginContext): void {
                     ${visible
                         .map(
                             p => `
-                        <button type="button" class="wf-mention-chip" data-jid="${p.id}" data-name="${escapeHtml(p.name)}" title="@${escapeHtml(p.name)}">
-                            <div class="wf-chip-avatar">${DEFAULT_AVATAR_SVG}</div>
+                        <button type="button" class="wf-mention-chip" data-jid="${escapeHtml(p.id)}" data-name="${escapeHtml(p.name)}" title="@${escapeHtml(p.name)}" aria-label="Mention ${escapeHtml(p.name)}">
+                            <div class="wf-chip-avatar">${p.avatar ? `<img src="${escapeHtml(p.avatar)}" alt="" width="28" height="28" style="border-radius:50%;object-fit:cover" />` : DEFAULT_AVATAR_SVG}</div>
                             ${ctx.settings.showNames === true ? `<span class="wf-chip-name">${escapeHtml(p.name)}</span>` : ""}
                         </button>
                     `
@@ -124,11 +161,24 @@ function hookQuickMentionsBar(ctx: PluginContext): void {
         });
 
         bar.querySelectorAll<HTMLButtonElement>(".wf-mention-chip").forEach(btn => {
+            btn.addEventListener("mousedown", event => event.preventDefault());
             btn.addEventListener("click", event => {
                 event.preventDefault();
                 event.stopPropagation();
+                const isCurrent = () => {
+                    try {
+                        const current = (
+                            chatStore as { getActive?: () => Record<string, unknown> } | undefined
+                        )?.getActive?.();
+                        return footer.isConnected && (jidOf(current?.id) || jidOf(current)) === jid;
+                    } catch {
+                        return false;
+                    }
+                };
+                if (composing || !isCurrent()) return;
                 const name = btn.dataset.name || "user";
-                insertMentionIntoComposer(name, btn.dataset.jid || "");
+                cancelPicker?.();
+                cancelPicker = insertMentionIntoComposer(name, btn.dataset.jid || "", isCurrent);
             });
         });
 
@@ -138,6 +188,7 @@ function hookQuickMentionsBar(ctx: PluginContext): void {
     ctx.interval(scan, 1000);
 
     ctx.dispose(() => {
+        cancelPicker?.();
         document.querySelector(".wf-mentions-bar")?.remove();
         isCollapsed = false;
     });
@@ -145,9 +196,7 @@ function hookQuickMentionsBar(ctx: PluginContext): void {
 
 function extractParticipants(chat: Record<string, unknown>): Array<{ id: string; name: string }> {
     const list: Array<{ id: string; name: string }> = [];
-    const groupMeta = (chat.groupMetadata || (chat as Record<string, unknown>).groupMetadata) as
-        | Record<string, unknown>
-        | undefined;
+    const groupMeta = chat.groupMetadata as Record<string, unknown> | undefined;
     const rawParticipants = groupMeta?.participants;
     const participants = (
         Array.isArray(rawParticipants)
@@ -173,11 +222,29 @@ function extractParticipants(chat: Record<string, unknown>): Array<{ id: string;
     return list;
 }
 
-function insertMentionIntoComposer(name: string, jid: string): void {
+function insertMentionIntoComposer(
+    name: string,
+    jid: string,
+    isCurrent: () => boolean
+): (() => void) | undefined {
     const composer = document.querySelector<HTMLElement>("#main footer div[contenteditable='true']");
     if (!composer) return;
 
+    const selectionBefore = window.getSelection();
+    const priorRange = selectionBefore?.rangeCount ? selectionBefore.getRangeAt(0) : undefined;
+    const retained =
+        priorRange && composer.contains(priorRange.commonAncestorContainer)
+            ? priorRange.cloneRange()
+            : undefined;
     composer.focus();
+    const caret = retained ?? document.createRange();
+    if (!retained) {
+        caret.selectNodeContents(composer);
+        caret.collapse(false);
+    }
+    const selectionNow = window.getSelection();
+    selectionNow?.removeAllRanges();
+    selectionNow?.addRange(caret);
     const tagText = `@${name} `;
     let inserted = false;
     try {
@@ -190,8 +257,12 @@ function insertMentionIntoComposer(name: string, jid: string): void {
         const range = selection?.rangeCount ? selection.getRangeAt(0) : undefined;
         if (range && composer.contains(range.commonAncestorContainer)) {
             range.deleteContents();
-            range.insertNode(document.createTextNode(tagText));
-            range.collapse(false);
+            const text = document.createTextNode(tagText);
+            range.insertNode(text);
+            range.setStartAfter(text);
+            range.collapse(true);
+            selection?.removeAllRanges();
+            selection?.addRange(range);
         } else {
             composer.append(document.createTextNode(tagText));
         }
@@ -207,14 +278,34 @@ function insertMentionIntoComposer(name: string, jid: string): void {
     // WhatsApp may open its own mention picker in response to the input event.
     // Selecting it creates the native mention entity; if this build does not
     // expose that picker, the visible text is the safe fallback.
-    setTimeout(() => {
-        const options = document.querySelectorAll<HTMLElement>("[role='option'], [data-testid*='mention']");
+    const draft = composer.textContent;
+    let attempts = 0;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const choose = () => {
+        if (cancelled) return;
+        if (!composer.isConnected || composer.textContent !== draft || !isCurrent()) return;
+        const listId = composer.getAttribute("aria-controls") || composer.getAttribute("aria-owns");
+        const list = listId ? document.getElementById(listId) : null;
+        const options = list
+            ? list.querySelectorAll<HTMLElement>("[role='option']")
+            : document.querySelectorAll<HTMLElement>(
+                  "#main [data-testid*='mention'] [role='option'], #main [data-testid*='mention'][role='option']"
+              );
         const option = [...options].find(candidate => {
             const candidateId = candidate.getAttribute("data-id") || candidate.dataset.jid || "";
-            return (jid && candidateId.includes(jid)) || candidate.textContent?.trim() === name;
+            return jid && candidateId === jid;
         });
-        option?.click();
-    }, 80);
+        const byName = [...options].filter(candidate => candidate.textContent?.trim() === name);
+        const match = option ?? (byName.length === 1 ? byName[0] : undefined);
+        if (match) match.click();
+        else if (++attempts < 12) timer = setTimeout(choose, 80);
+    };
+    timer = setTimeout(choose, 80);
+    return () => {
+        cancelled = true;
+        clearTimeout(timer);
+    };
 }
 
 function escapeHtml(str: string): string {

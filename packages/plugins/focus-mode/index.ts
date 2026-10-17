@@ -1,5 +1,9 @@
-import { definePlugin, type PluginContext } from "@whatsforge/core";
-import { isMessageBubble } from "../shared/safety";
+import {
+    blockNotifications,
+    definePlugin,
+    type PluginContext,
+    refreshNotificationPolicy
+} from "@whatsforge/core";
 
 /**
  * Focus Mode (Do Not Disturb).
@@ -25,6 +29,7 @@ export default definePlugin({
         "quiet mode"
     ],
     permissions: ["ui"],
+    caveat: "Uses the current WhatsApp notification and call UI hooks. Check feature status after a WhatsApp update; alerts already displayed may remain.",
 
     settings: {
         muteCalls: {
@@ -34,7 +39,7 @@ export default definePlugin({
         },
         muteMessages: {
             type: "boolean",
-            label: "Mute message notification chimes",
+            label: "Mute message sounds and notifications",
             default: true
         },
         showIndicator: {
@@ -45,57 +50,146 @@ export default definePlugin({
     },
 
     start(ctx) {
-        hookNotificationAudio(ctx);
+        ctx.dispose(blockNotifications(() => ctx.settings.muteMessages === true));
+        hookNativeNotifications(ctx);
+        hookDesktopNotifications(ctx);
         hookCallPopups(ctx);
         injectSidebarIndicator(ctx);
         injectStyles(ctx);
     },
 
     settingsChanged(ctx) {
-        if (ctx.settings.muteMessages !== true) restoreFocusAudio?.();
+        refreshNotificationPolicy();
         rewriteCallStyle?.(callPopupCss(ctx));
     }
 });
 
+/** These contracts were checked in the Windows hybrid client's loaded factories. */
+function hookNativeNotifications(ctx: PluginContext): void {
+    const bindings = new WeakMap<object, Set<string>>();
+    const install = (
+        target: Record<string, unknown> | undefined,
+        method: string,
+        mute: () => boolean,
+        result: () => unknown
+    ): boolean => {
+        if (!target || typeof target[method] !== "function") return false;
+        const descriptor = Object.getOwnPropertyDescriptor(target, method);
+        if (descriptor && !descriptor.writable && !descriptor.configurable) return false;
+        const bound = bindings.get(target) ?? new Set<string>();
+        bindings.set(target, bound);
+        if (!bound.has(method)) {
+            ctx.wrap(
+                target,
+                method,
+                (original, ...args) => (mute() ? result() : original(...args)),
+                `Focus ${method}`
+            );
+            bound.add(method);
+        }
+        return true;
+    };
+    const messages = () => ctx.settings.muteMessages === true;
+    const calls = () => ctx.settings.muteCalls === true;
+    const scan = () => {
+        const windows = ctx.module?.("WAWebWindowsNotificationHelpers");
+        const banner = install(windows, "showMessageNotification", messages, () => undefined);
+        install(windows, "playTone", messages, () => undefined);
+        const backend = ctx.module?.("WAWebNotificationBackend");
+        let messageHooks = 0;
+        for (const method of [
+            "showMsgNotification",
+            "showReactionNotification",
+            "showCommentNotification",
+            "showPollVoteNotification",
+            "showStatusNotification"
+        ]) {
+            if (install(backend, method, messages, () => Promise.resolve())) messageHooks++;
+        }
+        const notification = ctx.module?.("WAWebNotificationsCallNotification");
+        install(notification, "showCallNotification", calls, () => Promise.resolve());
+        install(notification, "showMissedCallNotification", calls, () => Promise.resolve());
+        const ringtone = ctx.module?.("WAWebCallRingtone");
+        const ring = install(ringtone, "playCallRingtone", calls, () => undefined);
+        const mutes = ctx.alias("mutes")?.MuteCollection as Record<string, unknown> | undefined;
+        const callBanner = install(mutes, "getGlobalCallNotifications", calls, () => false);
+        install(mutes, "getGlobalCallRingtone", calls, () => false);
+        const gating = ctx.module?.("WAWebVoipGatingUtils");
+        // The host's incoming-call path checks this gate and the call-banner
+        // preference separately. Both are needed to suppress its automatic popout.
+        const popout = install(gating, "isWinHybridPlusIncomingPopoutEnabled", calls, () => false);
+        ctx.reportFeature?.(
+            "Message alerts",
+            !messages() ? "inactive" : banner && messageHooks ? "ready" : "waiting",
+            banner && messageHooks
+                ? "Windows notification bridge and message alerts are intercepted."
+                : "Waiting for WhatsApp's native notification modules."
+        );
+        ctx.reportFeature?.(
+            "Incoming call alerts",
+            !calls() ? "inactive" : ring && callBanner && popout ? "ready" : "waiting",
+            ring && callBanner && popout
+                ? "Incoming ringing and automatic call popouts are intercepted; active calls are unchanged."
+                : "Waiting for WhatsApp's call sound and popout modules."
+        );
+    };
+    scan();
+    ctx.interval(scan, 1000);
+}
+
 const MOON_ICON_SVG = `<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M12.3 2a10 10 0 0 0-1.9 20 10 10 0 0 0 9.8-7.7 7.5 7.5 0 0 1-7.9-12.3Z"/></svg>`;
 
-function hookNotificationAudio(ctx: PluginContext): void {
-    const silenced = new Map<HTMLAudioElement, { muted: boolean }>();
-    restoreFocusAudio = () => {
-        for (const [audio, state] of silenced) {
-            if (!audio.isConnected) continue;
-            audio.muted = state.muted;
-        }
-        silenced.clear();
-    };
-    ctx.dispose(() => {
-        restoreFocusAudio?.();
-        restoreFocusAudio = undefined;
-    });
-
-    // Silence HTMLAudioElement notifications
-    ctx.listen(
-        document,
-        "play",
-        event => {
-            const audio = event.target;
-            if (audio instanceof HTMLAudioElement) {
-                if (
-                    ctx.settings.muteMessages !== true ||
-                    audio.closest("#main") ||
-                    isMessageBubble(audio.closest("div[data-id]"))
-                )
-                    return;
-                // Check if this is a short notification sound rather than a voice note
-                if (audio.duration && audio.duration < 3) {
-                    if (!silenced.has(audio)) silenced.set(audio, { muted: audio.muted });
-                    audio.muted = true;
-                    audio.pause();
-                }
+function hookDesktopNotifications(ctx: PluginContext): void {
+    if (typeof window === "undefined") return;
+    const original = window.Notification;
+    if (original) {
+        const proxy = new Proxy(original, {
+            construct(target, args) {
+                if (ctx.settings.muteMessages !== true) return Reflect.construct(target, args);
+                // The host still owns the notification lifecycle, even when no
+                // toast is displayed. A bare EventTarget has no close() method.
+                const notification = new EventTarget();
+                const options = (args[1] ?? {}) as NotificationOptions;
+                return Object.assign(notification, {
+                    title: String(args[0] ?? ""),
+                    body: options.body ?? "",
+                    tag: options.tag ?? "",
+                    data: options.data ?? null,
+                    onclick: null,
+                    onclose: null,
+                    onerror: null,
+                    onshow: null,
+                    close() {
+                        /* No native toast was created. */
+                    }
+                });
+            },
+            get(target, key) {
+                if (key === "requestPermission") return target.requestPermission.bind(target);
+                return Reflect.get(target, key, target);
             }
-        },
-        { capture: true }
-    );
+        });
+        try {
+            window.Notification = proxy;
+            ctx.dispose(() => {
+                if (window.Notification === proxy) window.Notification = original;
+            });
+        } catch (err) {
+            ctx.log.warn("desktop notifications cannot be intercepted in this build", err);
+        }
+    }
+
+    if (typeof ServiceWorkerRegistration !== "undefined") {
+        const prototype = ServiceWorkerRegistration.prototype;
+        if (typeof prototype.showNotification === "function") {
+            ctx.wrap(
+                prototype as unknown as Record<string, unknown>,
+                "showNotification",
+                (original, ...args) =>
+                    ctx.settings.muteMessages === true ? Promise.resolve() : original(...args)
+            );
+        }
+    }
 }
 
 function hookCallPopups(ctx: PluginContext): void {
@@ -107,17 +201,14 @@ function hookCallPopups(ctx: PluginContext): void {
 
 function callPopupCss(ctx: PluginContext): string {
     if (ctx.settings.muteCalls !== true) return "";
-    // Suppress call modal overlays
+    // Suppress incoming call modal overlays and banners
     return `
-div[data-testid="incoming-call-modal"],
-div[data-testid="call-modal"],
-div[role="dialog"]:has([data-icon="phone"]) {
+div[data-testid="incoming-call"], div[data-testid="incoming-call-banner"] {
     display: none !important;
 }
 `;
 }
 
-let restoreFocusAudio: (() => void) | undefined;
 let rewriteCallStyle: ((css: string) => void) | undefined;
 
 function injectSidebarIndicator(ctx: PluginContext): void {
@@ -128,11 +219,17 @@ function injectSidebarIndicator(ctx: PluginContext): void {
         }
 
         const header = document.querySelector("#side header");
-        if (!header || header.querySelector(".wf-focus-indicator")) return;
+        if (!header) return;
+        const title = `Focus: message alerts ${ctx.settings.muteMessages === true ? "muted" : "allowed"}; call alerts ${ctx.settings.muteCalls === true ? "muted" : "allowed"}. Check plugin feature status for host support.`;
+        const existing = header.querySelector<HTMLElement>(".wf-focus-indicator");
+        if (existing) {
+            existing.title = title;
+            return;
+        }
 
         const badge = document.createElement("div");
         badge.className = "wf-focus-indicator";
-        badge.setAttribute("title", "Focus Mode is Active (Calls and notifications muted)");
+        badge.setAttribute("title", title);
         badge.innerHTML = `${MOON_ICON_SVG}<span>Focus</span>`;
 
         header.querySelector("div:first-child")?.appendChild(badge);
@@ -161,11 +258,6 @@ function injectStyles(ctx: PluginContext): void {
     font-weight: 600;
     letter-spacing: 0.02em;
     user-select: none;
-    animation: wf-focus-pulse 3s infinite ease-in-out;
-}
-@keyframes wf-focus-pulse {
-    0%, 100% { opacity: 0.9; }
-    50% { opacity: 0.6; }
 }
 `);
 }

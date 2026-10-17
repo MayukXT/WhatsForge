@@ -1,15 +1,18 @@
 import { definePlugin, type PluginContext } from "@whatsforge/core";
-import { isMessageBubble, isRenderableMediaSource, jidOf, mediaSource } from "../shared/safety";
+import { isMessageBubble, isRenderableMediaSource, mediaSource } from "../shared/safety";
 import {
     avatarImageIn,
     avatarOverlayHost,
     findInfoSurface,
+    findStatusViewer,
     isVisibleElement,
+    rectInHost,
+    statusActions,
     targetJidFromInfoSurface
 } from "../shared/surfaces";
 
 /**
- * Universal media downloader and vault.
+ * Downloads media already available in the client.
  *
  * Replaces the old `status-saver` plugin, which did one of these four jobs.
  *
@@ -23,12 +26,12 @@ import {
  * button appears.
  *
  * The one exception is profile pictures, where WhatsApp itself hands us a plain
- * URL to the uncompressed original (`imgFull`) alongside the thumbnail it shows.
+ * URL (`imgFull` on some builds) alongside the thumbnail. Resolution is source-dependent.
  */
 export default definePlugin({
     id: "media-vault",
-    name: "Media downloader & vault",
-    description: "Save voice notes, statuses, view-once media and full-resolution profile pictures.",
+    name: "Media downloads",
+    description: "Download available voice notes, Status media and profile pictures.",
     authors: ["WhatsForge"],
     version: "1.0.0",
     category: "media",
@@ -54,7 +57,7 @@ export default definePlugin({
     // WhatsForge database.
     permissions: ["ui", "messages:read", "chats:read", "messages:store"],
     accountRisk: "low",
-    caveat: "Saving a view-once photo keeps a copy the sender expected to disappear. The button only works while WhatsApp has already rendered the media; it never re-fetches hidden or expired content.",
+    caveat: "Downloads available media; there is no persistent vault. Hidden or expired View Once media cannot be recovered. Profile quality depends on the source WhatsApp exposes.",
 
     settings: {
         voiceNotes: {
@@ -258,7 +261,7 @@ function acknowledge(button: HTMLElement, ok: boolean): void {
         button.removeAttribute("aria-busy");
     }
     button.innerHTML = ok ? CHECK_ICON : FAIL_ICON;
-    button.title = ok ? "Saved" : "Could not save — try again";
+    button.title = ok ? "Download requested" : "Could not download — try again";
     button.classList.add(ok ? "done" : "failed");
     setTimeout(() => {
         button.innerHTML = DOWNLOAD_ICON;
@@ -300,22 +303,6 @@ function activeChatName(ctx: PluginContext): string {
     return typeof name === "string" && name ? name : "Chat";
 }
 
-function activeChatJid(ctx: PluginContext): string {
-    const chats = ctx.alias("chats");
-    const collection = (chats as Record<string, unknown> | undefined)?.ChatCollection;
-    const current = (collection as { getActive?: () => Record<string, unknown> } | undefined)?.getActive?.();
-    return jidOf(current?.id) || jidOf(current);
-}
-
-/**
- * Every media element WhatsApp has decrypted, indexed by its blob URL.
- *
- * The bubble in the DOM and the model in the collection have no attribute in
- * common to join on, so matching is by position: the nth media bubble in the
- * thread is the nth media message. Good enough to recover a caption and a
- * view-once flag, and nothing depends on it being right — a miss just means a
- * plainer filename.
- */
 function captionNear(bubble: Element): string | undefined {
     const text = bubble.querySelector<HTMLElement>(".copyable-text span[dir='auto'], span.selectable-text");
     const caption = text?.innerText?.trim();
@@ -325,8 +312,6 @@ function captionNear(bubble: Element): string | undefined {
 /* =========================================================================
    Status and stories
    ========================================================================= */
-
-const STATUS_MODAL = "[data-animate-status-v3-modal='true'], div[data-testid='status-v3-modal']";
 
 function isVisible(element: Element): boolean {
     const node = element as HTMLElement;
@@ -353,74 +338,8 @@ function mediaIn(container: Element): HTMLVideoElement | HTMLImageElement | unde
 }
 
 function statusModal(): HTMLElement | undefined {
-    const known = document.querySelector<HTMLElement>(STATUS_MODAL);
-    if (known && isVisible(known) && mediaIn(known)) return known;
-
-    // Some desktop builds keep the status test id off the outer dialog. A
-    // visible dialog or status-labelled root containing rendered media is the
-    // conservative fallback; ordinary chat bubbles are not full-screen roots.
-    const labelled = [
-        ...document.querySelectorAll<HTMLElement>(
-            "div[role='dialog'], [data-testid*='status'], [data-animate*='status'], [aria-label*='status' i]"
-        )
-    ].filter(element => isVisible(element) && Boolean(mediaIn(element)));
-    labelled.sort((left, right) => {
-        const a = left.getBoundingClientRect();
-        const b = right.getBoundingClientRect();
-        return b.width * b.height - a.width * a.height;
-    });
-    if (labelled[0]) return labelled[0];
-
-    // The current viewer can be an unlabelled fixed WebView layer. Walk up from
-    // rendered media and accept only a large fixed/absolute container so this
-    // cannot accidentally attach a status action to a normal message bubble.
-    const viewportArea = Math.max(1, window.innerWidth * window.innerHeight);
-    for (const media of [...document.querySelectorAll<HTMLVideoElement | HTMLImageElement>("video, img")]) {
-        if (!isVisible(media) || !isRenderableMediaSource(mediaSource(media))) continue;
-        let candidate = media.parentElement;
-        for (let depth = 0; candidate && depth < 10; depth += 1, candidate = candidate.parentElement) {
-            const style = getComputedStyle(candidate);
-            const rect = candidate.getBoundingClientRect();
-            const area = rect.width * rect.height;
-            if (
-                (style.position === "fixed" || style.position === "absolute") &&
-                area >= viewportArea * 0.45 &&
-                rect.width >= window.innerWidth * 0.45 &&
-                rect.height >= window.innerHeight * 0.65 &&
-                mediaIn(candidate)
-            ) {
-                return candidate;
-            }
-        }
-    }
-    return undefined;
-}
-
-function statusActionContainer(modal: HTMLElement): HTMLElement | undefined {
-    const header = modal.querySelector<HTMLElement>("header");
-    const toolbar =
-        header?.querySelector<HTMLElement>("[role='toolbar']") ||
-        modal.querySelector<HTMLElement>("[role='toolbar']");
-    if (toolbar && isVisibleElement(toolbar)) return toolbar;
-
-    const candidates = [...(header || modal).querySelectorAll<HTMLElement>("div, span")]
-        .map(element => ({
-            element,
-            buttons: [...element.children].filter(child => child.matches("button, [role='button']")).length
-        }))
-        .filter(candidate => candidate.buttons > 0 && isVisibleElement(candidate.element));
-    candidates.sort((left, right) => {
-        if (right.buttons !== left.buttons) return right.buttons - left.buttons;
-        const a = left.element.getBoundingClientRect();
-        const b = right.element.getBoundingClientRect();
-        return a.width * a.height - b.width * b.height;
-    });
-    return (
-        candidates[0]?.element ||
-        header ||
-        modal.querySelector<HTMLElement>("button")?.parentElement ||
-        undefined
-    );
+    const viewer = findStatusViewer();
+    return viewer && mediaIn(viewer) ? viewer : undefined;
 }
 
 function hookStatusViewer(ctx: PluginContext): void {
@@ -438,7 +357,10 @@ function hookStatusViewer(ctx: PluginContext): void {
             return;
         }
 
-        const actions = statusActionContainer(modal);
+        const actions = statusActions(modal);
+        for (const stale of document.querySelectorAll(".wf-dl-btn--status")) {
+            if (!actions?.contains(stale)) stale.remove();
+        }
         if (!actions || actions.querySelector(".wf-dl-btn--status")) return;
 
         const button = makeButton("Download status", "wf-dl-btn--status wf-dl-btn--overlay");
@@ -446,6 +368,7 @@ function hookStatusViewer(ctx: PluginContext): void {
             event.preventDefault();
             event.stopPropagation();
 
+            if (!modal.isConnected || statusModal() !== modal) return;
             const media = mediaIn(modal);
             if (!media) {
                 acknowledge(button, false);
@@ -514,6 +437,8 @@ function hookVoiceNotes(ctx: PluginContext): void {
    ========================================================================= */
 
 function hookViewOnce(ctx: PluginContext): void {
+    const viewerSelector =
+        "div[role='dialog']:has(header [data-icon='status-v3-viewonce']), div[role='dialog']:has(header [data-icon='view-once'])";
     const scan = () => {
         if (ctx.settings.viewOnce !== true) {
             for (const b of document.querySelectorAll(".wf-dl-btn--once")) b.remove();
@@ -522,18 +447,22 @@ function hookViewOnce(ctx: PluginContext): void {
 
         // WhatsApp opens view-once media in its own full-screen viewer, labelled with
         // its own icon. Anything on screen there has already been decrypted.
-        const viewer = document.querySelector<HTMLElement>(
-            "div[role='dialog']:has([data-icon='status-v3-viewonce']), div[role='dialog']:has([data-icon='view-once'])"
+        const viewer = [...document.querySelectorAll<HTMLElement>(viewerSelector)].find(
+            candidate => isVisibleElement(candidate) && mediaIn(candidate)
         );
+        for (const old of document.querySelectorAll(".wf-dl-btn--once"))
+            if (!viewer?.contains(old)) old.remove();
         if (!viewer) return;
 
-        const actions = viewer.querySelector("header div:last-child, div[role='toolbar']") ?? viewer;
+        const actions = statusActions(viewer);
+        if (!actions) return;
         if (actions.querySelector(".wf-dl-btn--once")) return;
 
         const button = makeButton("Save this view-once media", "wf-dl-btn--once wf-dl-btn--overlay");
         button.addEventListener("click", async event => {
             event.preventDefault();
             event.stopPropagation();
+            if (!isVisibleElement(viewer) || !viewer.matches(viewerSelector)) return;
             const media = mediaIn(viewer);
             if (!media) {
                 acknowledge(button, false);
@@ -557,11 +486,8 @@ function hookViewOnce(ctx: PluginContext): void {
    ========================================================================= */
 
 /**
- * The uncompressed original, from WhatsApp's own collection.
- *
- * `ProfilePicThumbCollection` holds both: `img` is the small crop the UI shows and
- * `imgFull` is the original upload. Saving what is on screen gets you a ~96px
- * thumbnail, which is the whole reason this reads the model instead.
+ * Prefer the represented contact's larger cached source when available.
+ * Field names do not prove the original upload's resolution; never promise that.
  */
 function fullProfilePicture(ctx: PluginContext, jid: string): string | undefined {
     const module = ctx.alias("profilePics");
@@ -588,7 +514,7 @@ function hookProfilePicture(ctx: PluginContext): void {
         const drawer = findInfoSurface();
         if (!drawer) return;
 
-        const jid = targetJidFromInfoSurface(drawer) || activeChatJid(ctx);
+        const jid = targetJidFromInfoSurface(drawer);
         const image = avatarImageIn(drawer);
         const existing = drawer.querySelector<HTMLElement>(".wf-profile-avatar-action");
         if (!image || !jid) {
@@ -602,16 +528,29 @@ function hookProfilePicture(ctx: PluginContext): void {
             return;
         }
 
-        if (existing && existing.dataset.wfJid === jid && existing.parentElement === host) return;
+        const position = (control: HTMLElement) => {
+            const rect = rectInHost(image.getBoundingClientRect(), host);
+            control.style.left = `${rect.left + rect.width - 34}px`;
+            control.style.top = `${rect.top + rect.height - 34}px`;
+            control.style.right = "auto";
+            control.style.bottom = "auto";
+        };
+        if (existing && existing.dataset.wfJid === jid && existing.parentElement === host) {
+            position(existing);
+            return;
+        }
         existing?.remove();
 
         host.classList.add("wf-profile-avatar-host");
         const button = makeButton("Download profile picture", "wf-profile-avatar-action");
         button.dataset.wfJid = jid;
-        button.title = "Download profile picture (full resolution)";
+        button.title = "Download available profile picture";
 
         const activate = async () => {
-            const source = fullProfilePicture(ctx, jid) ?? mediaSource(image);
+            if (!drawer.isConnected || targetJidFromInfoSurface(drawer) !== jid) return;
+            const currentImage = avatarImageIn(drawer);
+            if (!currentImage) return;
+            const source = fullProfilePicture(ctx, jid) ?? mediaSource(currentImage);
             if (!isRenderableMediaSource(source || "")) return;
             const who = drawer.querySelector("header span[dir='auto']")?.textContent?.trim() ?? "Contact";
             await runSave(button, () => saveFrom(ctx, source, "Avatar", who, "jpg"));
@@ -624,6 +563,7 @@ function hookProfilePicture(ctx: PluginContext): void {
         });
 
         host.append(button);
+        position(button);
     };
 
     ctx.interval(scan, 1000);
@@ -636,6 +576,12 @@ function hookProfilePicture(ctx: PluginContext): void {
 function injectStyles(ctx: PluginContext): void {
     ctx.style(`
 .wf-dl-btn {
+    appearance: none;
+    box-sizing: border-box;
+    padding: 0;
+    min-width: 0;
+    min-height: 0;
+    line-height: 0;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -646,6 +592,7 @@ function injectStyles(ctx: PluginContext): void {
     border-radius: 50%;
     transition: transform 120ms cubic-bezier(0.16, 1, 0.3, 1), background-color 120ms ease, color 120ms ease;
 }
+.wf-dl-btn svg { display:block; flex:none; }
 .wf-dl-btn:active { transform: scale(0.94); }
 .wf-dl-btn.done { color: var(--primary, #00a884); }
 .wf-dl-btn.failed { color: var(--wds-cool-gray-negative, #ea4335); }

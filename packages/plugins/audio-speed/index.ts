@@ -1,4 +1,5 @@
 import { definePlugin } from "@whatsforge/core";
+import { isMessageBubble, serializeKey } from "../shared/safety";
 
 /**
  * Voice Note Playback Speed+.
@@ -40,73 +41,186 @@ export default definePlugin({
     },
 
     start(ctx) {
-        const touched = new Map<HTMLMediaElement, { rate: number; preservesPitch: boolean }>();
-        const boundedRate = () => {
-            const requested = Number(ctx.settings.rate);
-            return Number.isFinite(requested) ? Math.min(4, Math.max(0.25, requested)) : 1;
+        type AudioLike = Pick<
+            HTMLMediaElement,
+            "playbackRate" | "preservesPitch" | "addEventListener" | "removeEventListener"
+        >;
+        type Entry = {
+            audio: AudioLike;
+            refs: number;
+            rate: number;
+            pitch: boolean;
+            applied: number | undefined;
+            released: boolean;
+            cleanup: () => void;
         };
-        const applyTo = (audio: HTMLMediaElement) => {
-            if (!touched.has(audio)) {
-                touched.set(audio, { rate: audio.playbackRate, preservesPitch: audio.preservesPitch });
-            }
+        const entries = new Map<string, Entry>();
+        const bindings = new WeakSet<object>();
+        let stopped = false;
+        const rate = () => Math.min(4, Math.max(0.25, Number(ctx.settings.rate) || 1));
+        const apply = (entry: Entry, speed = rate()) => {
+            entry.applied = speed;
+            entry.audio.preservesPitch = ctx.settings.preservePitch === true;
+            entry.audio.playbackRate = speed;
+        };
+        const release = (id: string, entry: Entry) => {
+            if (entry.released) return;
+            entry.released = true;
+            entry.cleanup();
             try {
-                audio.preservesPitch = ctx.settings.preservePitch === true;
-                audio.playbackRate = boundedRate();
+                if (entry.audio.playbackRate === entry.applied) entry.audio.playbackRate = entry.rate;
+                if (entry.audio.preservesPitch === (ctx.settings.preservePitch === true))
+                    entry.audio.preservesPitch = entry.pitch;
             } catch {
-                // A media element can be torn down between the event and this
-                // assignment. It must never affect WhatsApp's event loop.
+                /* A host player may have already been disposed. */
+            }
+            if (entries.get(id) === entry) entries.delete(id);
+        };
+        const bind = (id: string, audio: AudioLike): Entry => {
+            const current = entries.get(id);
+            if (current?.audio === audio) {
+                current.refs++;
+                return current;
+            }
+            if (current) release(id, current);
+            const entry: Entry = {
+                audio,
+                refs: 1,
+                rate: audio.playbackRate,
+                pitch: audio.preservesPitch,
+                applied: undefined,
+                released: false,
+                cleanup: () => undefined
+            };
+            const play = () => {
+                if (!stopped && entry.applied === undefined) apply(entry);
+            };
+            const changed = () => {
+                // Accept native speed changes. Polling must never overwrite them.
+                if (audio.playbackRate !== entry.applied) {
+                    entry.rate = audio.playbackRate;
+                    entry.applied = audio.playbackRate;
+                }
+            };
+            audio.addEventListener("play", play);
+            audio.addEventListener("ratechange", changed);
+            entry.cleanup = () => {
+                audio.removeEventListener("play", play);
+                audio.removeEventListener("ratechange", changed);
+            };
+            entries.set(id, entry);
+            return entry;
+        };
+        const scan = () => {
+            const store = ctx.module?.("WAWebPttMsgAudioStore")?.MsgAudioStore as
+                | Record<string, unknown>
+                | undefined;
+            if (store && typeof store.acquireAudio === "function" && !bindings.has(store)) {
+                ctx.wrap(
+                    store,
+                    "acquireAudio",
+                    (original, ...args) => {
+                        const handle = original(...args) as
+                            | { audio?: AudioLike; dispose?: () => void }
+                            | undefined;
+                        const id = serializeKey((args[0] as { id?: unknown } | undefined)?.id);
+                        if (!id || !handle?.audio || typeof handle.dispose !== "function") return handle;
+                        const entry = bind(id, handle.audio);
+                        let disposed = false;
+                        return {
+                            ...handle,
+                            dispose: () => {
+                                if (!disposed) {
+                                    disposed = true;
+                                    if (--entry.refs <= 0) release(id, entry);
+                                }
+                                handle.dispose!();
+                            }
+                        };
+                    },
+                    "Native voice-note player"
+                );
+                bindings.add(store);
+                ctx.reportFeature?.(
+                    "Voice-note speed",
+                    "ready",
+                    "Attached to WhatsApp's voice-note player; use the inline speed selector."
+                );
+            }
+            const main = document.querySelector("#main");
+            if (!main) return;
+            for (const bubble of main.querySelectorAll<HTMLElement>("div[data-id]")) {
+                if (!isMessageBubble(bubble)) continue;
+                const id = bubble.dataset.id!;
+                const media = bubble.querySelector<HTMLMediaElement>("audio, video");
+                if (media && !entries.has(id)) bind(id, media);
+                const entry = entries.get(id);
+                let select = bubble.querySelector<HTMLSelectElement>(".wf-audio-rate");
+                if (!entry) {
+                    select?.remove();
+                    continue;
+                }
+                if (select && select.dataset.messageId !== id) {
+                    select.remove();
+                    select = null;
+                }
+                if (!select) {
+                    const host = bubble.querySelector(
+                        "[data-testid*='msg-meta'], [data-testid*='message-meta']"
+                    );
+                    if (!host) continue;
+                    select = document.createElement("select");
+                    select.className = "wf-audio-rate";
+                    select.dataset.messageId = id;
+                    select.setAttribute("aria-label", "Playback speed for this message");
+                    for (let speed = 0.25; speed <= 4; speed += 0.25) {
+                        const option = document.createElement("option");
+                        option.value = String(speed);
+                        option.textContent = `${speed}×`;
+                        select.append(option);
+                    }
+                    const control = select;
+                    control.addEventListener("click", event => event.stopPropagation());
+                    control.addEventListener("change", event => {
+                        event.stopPropagation();
+                        const current = entries.get(id);
+                        if (bubble.dataset.id === id && current) apply(current, Number(control.value));
+                    });
+                    host.append(select);
+                }
+                select.value = String(entry.applied === undefined ? rate() : entry.audio.playbackRate);
+            }
+            for (const [id, entry] of entries) {
+                if (entry.audio instanceof HTMLMediaElement && !entry.audio.isConnected) release(id, entry);
             }
         };
-
-        const playing = new Set<HTMLMediaElement>();
-        const refresh = () => {
-            for (const media of playing) {
-                if (media.isConnected && !media.paused) applyTo(media);
-                else playing.delete(media);
-            }
+        refreshAudio = () => {
+            for (const entry of entries.values()) apply(entry);
+            scan();
         };
-        refreshAudio = refresh;
-
+        ctx.interval(scan, 800);
         ctx.listen(
             document,
             "play",
             event => {
-                const target = event.target;
-                if (!(target instanceof HTMLAudioElement) && !(target instanceof HTMLVideoElement)) return;
-                if (!target.closest("#main")) return;
-                playing.add(target);
-                applyTo(target);
+                scan();
+                for (const entry of entries.values())
+                    if ((entry.audio as unknown) === event.target && entry.applied === undefined)
+                        apply(entry);
             },
             { capture: true }
         );
-
-        ctx.listen(
-            document,
-            "pause",
-            event => {
-                const target = event.target;
-                if (target instanceof HTMLMediaElement) playing.delete(target);
-            },
-            { capture: true }
+        ctx.style(
+            `.wf-audio-rate { margin-inline-start:6px; max-width:64px; border:0; border-radius:6px; padding:2px; font:inherit; color:var(--text-secondary,#8696a0); background:var(--background-default,#202c33); } .wf-audio-rate:focus-visible { outline:2px solid var(--primary,#25d366); outline-offset:2px; }`
         );
-
-        ctx.interval(() => {
-            refresh();
-        }, 1000);
-
+        scan();
         ctx.dispose(() => {
-            for (const [media, state] of touched) {
-                if (!media.isConnected) continue;
-                try {
-                    media.playbackRate = state.rate;
-                    media.preservesPitch = state.preservesPitch;
-                } catch {
-                    // The element may have been removed during teardown.
-                }
-            }
-            playing.clear();
-            touched.clear();
-            if (refreshAudio === refresh) refreshAudio = undefined;
+            stopped = true;
+            for (const [id, entry] of entries) release(id, entry);
+            document.querySelectorAll(".wf-audio-rate").forEach(control => {
+                control.remove();
+            });
+            refreshAudio = undefined;
         });
     },
 

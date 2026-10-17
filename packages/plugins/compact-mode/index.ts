@@ -1,4 +1,5 @@
 import { definePlugin, type PluginContext } from "@whatsforge/core";
+import { chatJidFromRow } from "../shared/surfaces";
 
 /**
  * Compact Chat Density.
@@ -22,6 +23,7 @@ export default definePlugin({
         itemHeight: {
             type: "slider",
             label: "Chat list row height",
+            hint: "Applies when WhatsApp next renders the chat list. Reopen the list if a height change is waiting.",
             default: 52,
             min: 44,
             max: 72,
@@ -53,9 +55,60 @@ export default definePlugin({
     },
 
     start(ctx) {
+        appliedHeight = undefined;
         rewrite = ctx.style(generateCss(ctx));
+        const bound = new WeakSet<object>();
+        const scan = () => {
+            const flatList = ctx.module?.("WAWebFlatList.react");
+            if (flatList && typeof flatList.FlatList === "function" && !bound.has(flatList)) {
+                ctx.wrap(
+                    flatList,
+                    "FlatList",
+                    (original, ...args) => {
+                        const props = args[0] as
+                            | { testid?: string; data?: Array<{ type?: string; height?: number }> }
+                            | undefined;
+                        if (props?.testid !== "chat-list" || !Array.isArray(props.data))
+                            return original(...args);
+                        const height = requestedHeight(ctx);
+                        const data = props.data.map(item =>
+                            item.type === "ROW_CHATS" ? { ...item, height } : item
+                        );
+                        if (appliedHeight !== height) {
+                            appliedHeight = height;
+                            rewrite?.(generateCss(ctx));
+                        }
+                        ctx.reportFeature?.(
+                            "Chat density",
+                            "ready",
+                            "Chat row height and the native virtual list use the same measurement."
+                        );
+                        return original({ ...props, data }, ...args.slice(1));
+                    },
+                    "Chat list row measurements"
+                );
+                bound.add(flatList);
+            }
+            for (const row of document.querySelectorAll<HTMLElement>(
+                "[data-testid='chat-list'] [role='row'], #pane-side [role='listitem'], #pane-side [role='row']"
+            )) {
+                row.classList.toggle("wf-compact-row", Boolean(chatJidFromRow(row)));
+            }
+            if (appliedHeight !== requestedHeight(ctx))
+                ctx.reportFeature?.(
+                    "Chat density",
+                    "waiting",
+                    "Waiting for WhatsApp to render the chat list with the new height."
+                );
+        };
+        ctx.interval(scan, 1000);
+        scan();
         ctx.dispose(() => {
             rewrite = undefined;
+            appliedHeight = undefined;
+            document.querySelectorAll(".wf-compact-row").forEach(row => {
+                row.classList.remove("wf-compact-row");
+            });
         });
     },
 
@@ -65,24 +118,26 @@ export default definePlugin({
 });
 
 let rewrite: ((css: string) => void) | undefined;
+let appliedHeight: number | undefined;
+
+function requestedHeight(ctx: PluginContext): number {
+    const value = Number(ctx.settings.itemHeight);
+    return Number.isFinite(value) ? Math.min(72, Math.max(44, value)) : 52;
+}
 
 function generateCss(ctx: PluginContext): string {
-    const requestedHeight = Number(ctx.settings.itemHeight);
-    const height = Number.isFinite(requestedHeight) ? Math.min(72, Math.max(44, requestedHeight)) : 52;
     const avatars = String(ctx.settings.avatarSize || "small");
     const avatarPx = avatars === "small" ? 36 : 49;
 
-    const row = `#pane-side [role="listitem"]`;
+    const row = ".wf-compact-row";
     let css = `
 /* Row Height */
-${row} > div {
-    height: ${height}px !important;
-    min-height: ${height}px !important;
-}
+${appliedHeight ? `${row} > div { height: ${appliedHeight}px !important; min-height: ${appliedHeight}px !important; }` : ""}
 
 /* Avatar Sizing */
 ${row} [data-icon="default-user"],
-${row} img {
+${row} [data-testid='cell-frame-container'] > div:first-child img,
+${row} [data-testid='chat-avatar'] img {
     width: ${avatarPx}px !important;
     height: ${avatarPx}px !important;
 }
@@ -99,7 +154,9 @@ ${row} [data-icon="default-user"] {
 
     if (ctx.settings.hidePreviewText === true) {
         css += `
-${row} [role="gridcell"]:last-child > div:last-child {
+${row} [data-testid="last-msg-status"],
+${row} [data-testid="chat-list-item-message"],
+${row} [data-testid="cell-frame-secondary"] > span:first-child {
     display: none !important;
 }
 `;

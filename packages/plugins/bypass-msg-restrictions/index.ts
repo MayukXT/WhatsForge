@@ -5,8 +5,6 @@ import { copyText, isMessageBubble } from "../shared/safety";
  * Bypass Message Restrictions.
  *
  * Lifts client-side message restrictions in WhatsApp Web:
- * 1. View-Once helper: keeps currently rendered media actionable; it cannot
- *    restore a view-once item that WhatsApp did not put in the page.
  * 2. 1-Click OTP / Verification Code Chip: Auto-detects 4–8 digit auth codes and renders a quick copy chip.
  * 3. Copy-Protected Text: Restores standard text selection and copy actions on restricted channels.
  * 4. Forwarding limits are intentionally not bypassed: WhatsApp applies the
@@ -14,9 +12,8 @@ import { copyText, isMessageBubble } from "../shared/safety";
  */
 export default definePlugin({
     id: "bypass-msg-restrictions",
-    name: "Bypass message restrictions",
-    description:
-        "Keep rendered media actionable, restore local text selection, and copy verification codes without sending anything.",
+    name: "Copy tools & verification codes",
+    description: "Restore local text selection and copy verification codes from messages.",
     authors: ["WhatsForge"],
     version: "1.0.0",
     category: "privacy",
@@ -37,12 +34,6 @@ export default definePlugin({
     caveat: "Forwarding limits and View Once expiry are not bypassed. Only media already rendered by WhatsApp can be saved; no send or auto-forward path exists.",
 
     settings: {
-        bypassViewOnce: {
-            type: "boolean",
-            label: "Keep rendered View-Once media actionable",
-            hint: "Makes the currently rendered viewer easier to save; it cannot restore media after WhatsApp removes it.",
-            default: true
-        },
         quickCopyOtp: {
             type: "boolean",
             label: "1-Click OTP / Verification Code Copy",
@@ -62,19 +53,18 @@ export default definePlugin({
 
     start(ctx) {
         hookOtpDetector(ctx);
-        hookViewOnceProtection(ctx);
+        ctx.reportFeature?.(
+            "Unavailable View Once media",
+            "unsupported",
+            "This plugin cannot recover hidden or expired media. Media downloads can save an already rendered viewer."
+        );
         hookCopyProtectionBypass(ctx);
         injectStyles(ctx);
     },
 
     settingsChanged(ctx) {
         rewriteCopyStyles?.(copyProtectionCss(ctx));
-        if (ctx.settings.quickCopyOtp !== true) {
-            document.querySelectorAll<HTMLElement>(".wf-otp-chip").forEach(chip => {
-                chip.remove();
-                delete chip.closest<HTMLElement>("div[data-id]")?.dataset.wfOtpDecorated;
-            });
-        }
+        if (ctx.settings.quickCopyOtp !== true) clearOtpChips();
     }
 });
 
@@ -84,7 +74,15 @@ const OTP_CONTEXT_REGEX = /(?:code|otp|verification|pin|password|código|passcod
 const COPY_SVG = `<svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><path d="M16 1H6a2 2 0 0 0-2 2v12h2V3h10V1Zm3 4H10a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2Zm0 16h-9V7h9v14Z"/></svg>`;
 const CHECK_SVG = `<svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><path d="M9 16.17 4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41L9 16.17Z"/></svg>`;
 
+function clearOtpChips(): void {
+    document.querySelectorAll<HTMLElement>(".wf-otp-chip").forEach(chip => {
+        delete chip.closest<HTMLElement>("div[data-id]")?.dataset.wfOtpDecorated;
+        chip.remove();
+    });
+}
+
 function hookOtpDetector(ctx: PluginContext): void {
+    ctx.dispose(clearOtpChips);
     const scan = () => {
         if (ctx.settings.quickCopyOtp !== true) return;
         const main = document.querySelector("#main");
@@ -93,16 +91,15 @@ function hookOtpDetector(ctx: PluginContext): void {
         const bubbles = main.querySelectorAll<HTMLElement>("div[data-id]");
         for (const bubble of bubbles) {
             if (!isMessageBubble(bubble)) continue;
-            if (bubble.dataset.wfOtpDecorated === "true") continue;
             const textNode = bubble.querySelector("span.selectable-text");
             const text = textNode?.textContent || "";
-            if (!text || !OTP_CONTEXT_REGEX.test(text)) continue;
-
-            const match = text.match(OTP_REGEX);
-            if (!match) continue;
-
-            const otpCode = match[0];
-            bubble.dataset.wfOtpDecorated = "true";
+            const otpCode = OTP_CONTEXT_REGEX.test(text) ? text.match(OTP_REGEX)?.[0] : undefined;
+            const existing = bubble.querySelector(".wf-otp-chip");
+            if (otpCode && bubble.dataset.wfOtpDecorated === otpCode && existing) continue;
+            existing?.remove();
+            delete bubble.dataset.wfOtpDecorated;
+            if (!otpCode) continue;
+            bubble.dataset.wfOtpDecorated = otpCode;
 
             const chip = document.createElement("button");
             chip.type = "button";
@@ -131,41 +128,6 @@ function hookOtpDetector(ctx: PluginContext): void {
     };
 
     ctx.interval(scan, 800);
-}
-
-function hookViewOnceProtection(ctx: PluginContext): void {
-    const touched = new Map<HTMLElement, string>();
-    const restore = () => {
-        for (const [container, opacity] of touched) {
-            if (!container.isConnected) continue;
-            container.style.opacity = opacity;
-            delete container.dataset.wfViewOnceUnlocked;
-        }
-        touched.clear();
-    };
-    ctx.dispose(restore);
-
-    // This is a visual affordance only. It never intercepts a network request or
-    // recreates a view-once key that WhatsApp did not already render.
-    const scan = () => {
-        if (ctx.settings.bypassViewOnce !== true) {
-            restore();
-            return;
-        }
-
-        // Ensure View-Once media containers remain clickable and have download capabilities
-        const viewOnceOverlays = document.querySelectorAll<HTMLElement>("[data-icon='view-once']");
-        for (const icon of viewOnceOverlays) {
-            const container = icon.closest<HTMLElement>("div[role='button']");
-            if (container && !container.dataset.wfViewOnceUnlocked) {
-                touched.set(container, container.style.opacity);
-                container.dataset.wfViewOnceUnlocked = "true";
-                container.style.opacity = "1";
-            }
-        }
-    };
-
-    ctx.interval(scan, 1000);
 }
 
 function hookCopyProtectionBypass(ctx: PluginContext): void {

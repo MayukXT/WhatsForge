@@ -1,17 +1,18 @@
 import { definePlugin, type PluginContext } from "@whatsforge/core";
-import { copyText, isMessageBubble } from "../shared/safety";
+import { closeDialog, openDialog } from "../shared/dialog";
+import { inspectData } from "../shared/inspect-data";
+import { messageMenuAction } from "../shared/message-menu";
+import { copyText } from "../shared/safety";
 
 /**
- * Message JSON & Protobuf Inspector.
+ * Message model inspector.
  *
- * Adds an "Inspect Message Payload" action to message bubbles, allowing developers
- * and power users to inspect raw Protobuf attributes, headers, timestamps,
- * encryption markers, and internal JSON state.
+ * Offers bounded JSON inspection through the native message context menu.
  */
 export default definePlugin({
     id: "msg-inspector",
-    name: "Message payload inspector",
-    description: "Inspect raw Protobuf, JSON attributes, and metadata for any message.",
+    name: "Message model inspector",
+    description: "Inspect bounded message-model JSON and available DOM metadata.",
     authors: ["WhatsForge"],
     version: "1.0.0",
     category: "developer",
@@ -38,7 +39,6 @@ export default definePlugin({
     }
 });
 
-const CODE_ICON_SVG = `<svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="m9.4 16.6 4.6-4.6-4.6-4.6L8 8.8l3.2 3.2L8 15.2l1.4 1.4Zm5.2 0 4.6-4.6-4.6-4.6-1.4 1.4 3.2 3.2-3.2 3.2 1.4 1.4ZM6 18h12V6H6v12Z"/></svg>`;
 const COPY_SVG = `<svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M16 1H6a2 2 0 0 0-2 2v12h2V3h10V1Zm3 4H10a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2Zm0 16h-9V7h9v14Z"/></svg>`;
 const CHECK_SVG = `<svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M9 16.17 4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41L9 16.17Z"/></svg>`;
 
@@ -46,57 +46,20 @@ let activeModal: HTMLElement | null = null;
 
 function closeModal(): void {
     if (!activeModal) return;
-    activeModal.remove();
+    closeDialog(activeModal);
     activeModal = null;
 }
 
 function hookMessageInspector(ctx: PluginContext): void {
-    const scan = () => {
-        const main = document.querySelector("#main");
-        if (!main) return;
-
-        const bubbles = main.querySelectorAll<HTMLElement>("div[data-id]");
-        for (const bubble of bubbles) {
-            if (!isMessageBubble(bubble)) continue;
-            if (bubble.dataset.wfInspectDecorated === "true") continue;
-            const messageId = bubble.getAttribute("data-id");
-            if (!messageId) continue;
-
-            bubble.dataset.wfInspectDecorated = "true";
-
-            const btn = document.createElement("button");
-            btn.type = "button";
-            btn.className = "wf-inspect-btn";
-            btn.setAttribute("aria-label", "Inspect Message JSON");
-            btn.setAttribute("title", "Inspect Message Payload");
-            btn.innerHTML = CODE_ICON_SVG;
-
-            btn.addEventListener("click", event => {
-                event.preventDefault();
-                event.stopPropagation();
-                openInspectorModal(ctx, messageId, bubble);
-            });
-
-            const meta = bubble.querySelector("[data-testid*='msg-meta'], div[class*='meta']");
-            if (meta) {
-                meta.appendChild(btn);
-            } else {
-                bubble.appendChild(btn);
-            }
-        }
-    };
-
-    ctx.interval(scan, 1000);
-
-    ctx.listen(document, "keydown", event => {
-        if ((event as KeyboardEvent).key === "Escape" && activeModal) {
-            closeModal();
-        }
-    });
+    messageMenuAction(ctx, "wf-inspect-menu-item", "Inspect message JSON", (id, bubble) =>
+        openInspectorModal(ctx, id, bubble)
+    );
 
     ctx.dispose(() => {
         closeModal();
         for (const b of document.querySelectorAll(".wf-inspect-btn")) {
+            const bubble = b.closest<HTMLElement>("div[data-id]");
+            if (bubble) delete bubble.dataset.wfInspectDecorated;
             b.remove();
         }
     });
@@ -116,12 +79,12 @@ function openInspectorModal(ctx: PluginContext, messageId: string, bubble: HTMLE
         <div class="wf-inspect-modal">
             <div class="wf-inspect-header">
                 <div class="wf-inspect-title">
-                    <h3>Message Payload Inspector</h3>
+                    <h3>Message model JSON</h3>
                     <span>ID: ${escapeHtml(messageId.slice(0, 32))}…</span>
                 </div>
                 <div class="wf-inspect-header-actions">
                     <button type="button" class="wf-inspect-copy-btn">${COPY_SVG} Copy JSON</button>
-                    <button type="button" class="wf-inspect-close">✕</button>
+                    <button type="button" class="wf-inspect-close" aria-label="Close inspector">✕</button>
                 </div>
             </div>
             <div class="wf-inspect-body">
@@ -130,7 +93,9 @@ function openInspectorModal(ctx: PluginContext, messageId: string, bubble: HTMLE
         </div>
     `;
 
-    document.body.appendChild(backdrop);
+    openDialog(backdrop, "Message model inspector", () => {
+        if (activeModal === backdrop) activeModal = null;
+    });
     activeModal = backdrop;
 
     backdrop.addEventListener("click", e => {
@@ -142,7 +107,8 @@ function openInspectorModal(ctx: PluginContext, messageId: string, bubble: HTMLE
     copyBtn?.addEventListener("click", () => {
         void copyText(jsonStr).then(ok => {
             copyBtn.innerHTML = ok ? `${CHECK_SVG} Copied` : `${COPY_SVG} Copy failed`;
-            setTimeout(() => {
+            ctx.timeout(() => {
+                if (!copyBtn.isConnected) return;
                 copyBtn.innerHTML = `${COPY_SVG} Copy JSON`;
             }, 1500);
         });
@@ -160,25 +126,17 @@ function extractMessagePayload(
         messageId
     );
 
-    if (model) {
-        const out: Record<string, unknown> = {};
-        for (const [k, v] of Object.entries(model)) {
-            if (!ctx.settings.includeInternalKeys && (k.startsWith("__") || typeof v === "function"))
-                continue;
-            try {
-                JSON.stringify(v); // test serializability
-                out[k] = v;
-            } catch {
-                out[k] = String(v);
-            }
-        }
-        return out;
-    }
+    if (model)
+        return {
+            source: "WhatsApp message model (not raw Protobuf)",
+            data: inspectData(model, ctx.settings.includeInternalKeys === true)
+        };
 
     // Fallback payload from DOM attributes
     return {
         id: messageId,
-        text: bubble.textContent || "",
+        source: "DOM metadata; message model unavailable",
+        text: (bubble.textContent || "").slice(0, 8000),
         attributes: Array.from(bubble.attributes).reduce(
             (acc, a) => {
                 acc[a.name] = a.value;
