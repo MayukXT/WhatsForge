@@ -120,7 +120,7 @@ describe("WhatsForge plugins catalog", () => {
     });
 
     it("discovers all compiled-in plugins", () => {
-        expect(discovered.length).toBeGreaterThanOrEqual(17);
+        expect(discovered.length).toBeGreaterThanOrEqual(15);
     });
 
     const categoryIds = new Set(CATEGORIES.map(c => c.id));

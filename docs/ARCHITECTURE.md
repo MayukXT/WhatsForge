@@ -12,7 +12,7 @@ That single fact shapes the whole design. There is no local script bundle to edi
 2. **Everything is reversible.** Enabling and disabling a plugin takes effect immediately, without restarting WhatsApp, because every hook is a wrapper that can be unwrapped.
 3. **It has to look like it belongs.** WhatsForge's interface is built from WhatsApp's own React components and styled with WhatsApp's own design tokens. The panel uses the host's React and design tokens. Plugin DOM surfaces need their own compatibility and accessibility checks.
 4. **Failure is contained.** Startup failures tear down the plugin; guarded callbacks contain plugin errors, and failing hook wrappers fall through to the original call. Host-function exceptions retain their original behaviour. Direct page access and unmanaged async callbacks remain the plugin author's responsibility.
-5. **Local settings and history.** No telemetry, analytics, or cloud account. User-selected remote wallpaper URLs and external links still contact their destinations.
+5. **Local settings and history.** No telemetry, analytics, or cloud account. External links still contact their destinations.
 
 ## The three layers
 

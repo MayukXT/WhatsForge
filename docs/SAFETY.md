@@ -10,13 +10,13 @@ WhatsForge runs inside the official WhatsApp Desktop page. It does not replace W
 - **Contained failures.** Core cleans up failed startup, guards callbacks registered through its helpers, and falls through when a hook wrapper fails. Exceptions from WhatsApp's own functions propagate normally. These protections cannot isolate arbitrary JavaScript or unmanaged async work.
 - **Capability checks.** Missing required modules defer startup until later registrations; incompatible exports keep the plugin inactive with its settings intact. This does not certify an unknown WhatsApp version.
 - **Bounded startup reloads.** The resident loader waits for page readiness and attempts at most one recovery reload per page target and core build during its session. Repeated attach failures cannot keep reloading the same page. Logs explain when a manual restart is needed.
-- **Local data.** Configuration is kept in localStorage, with a last-good backup. AntiRevoke stores locally observed history in IndexedDB. There is no telemetry or cloud account. Remote wallpaper URLs and external links still make ordinary network requests.
+- **Local data.** Configuration is kept in localStorage, with a last-good backup. AntiRevoke stores locally observed history in IndexedDB. There is no telemetry or cloud account. External links still make ordinary network requests.
 
 The master switch stops plugins. It leaves appearance and the settings panel available; it is not an uninstall switch. Use the native installer to remove the loader and its Windows policy settings.
 
 ## Plugin limitations
 
-AntiRevoke can retain only content observed locally; it cannot recover messages deleted before observation. Media downloads cannot recreate missing View Once media or defeat server expiry. Pin-limit changes can be rejected by WhatsApp or fail to sync. Focus uses the current Windows hybrid notification and incoming-call hooks; compatibility and native delivery still need verification after client updates. Quick Mentions can fall back to plain visible text when a native mention picker is unavailable.
+AntiRevoke can retain only content observed locally; it cannot recover messages deleted before observation. Media downloads cannot recreate missing View Once media or defeat server expiry. Pin-limit changes can be rejected by WhatsApp or fail to sync. Focus uses the current Windows hybrid notification and incoming-call hooks; compatibility and native delivery still need verification after client updates.
 
 Ghost's local reading ledger stores message identifiers and reading anchors on this device, separately from WhatsApp receipts. Green means unseen locally; amber means locally read with receipts held. Observation does not send receipts. The manual action and optional mark-on-send behavior do. Settings backups/reset cover portable preferences, not this ledger, captured history, or uploaded sound bytes; those remain on the device.
 

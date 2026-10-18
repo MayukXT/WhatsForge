@@ -2,7 +2,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import timestamps from "../detailed-timestamps";
 import direct from "../direct-message";
-import mentions from "../quick-mentions";
 import scroll from "../scroll-lock";
 import { domContext } from "./dom-context";
 
@@ -78,55 +77,16 @@ it("opens a resolved native chat model, rejects invalid input and cancels stale 
     expect(open).toHaveBeenCalledTimes(1);
 });
 
-it("preserves mention drafts, chooses exact JID with duplicate names and pauses during IME", async () => {
-    vi.useFakeTimers();
-    document.body.innerHTML =
-        '<main id="main"><footer><div contenteditable="true" aria-controls="picker">draft </div></footer><div id="picker"><div role="option" data-jid="one@c.us">Alex</div><div role="option" data-jid="two@c.us">Alex</div></div></main>';
-    let chat: any = {
-        id: "group@g.us",
-        groupMetadata: {
-            participants: [
-                { id: "one@c.us", contact: { name: "Alex" } },
-                { id: "two@c.us", contact: { name: "Alex" } }
-            ]
-        }
-    };
-    const h = domContext(mentions);
-    h.ctx.alias = name =>
-        name === "chats"
-            ? { ChatCollection: { getActive: () => chat } }
-            : { ProfilePicThumbCollection: { get: () => ({ img: "blob:avatar" }) } };
-    h.start();
-    cleanup.push(h.stop);
-    h.scan();
-    const button = document.querySelector<HTMLButtonElement>('.wf-mention-chip[data-jid="two@c.us"]')!;
-    expect(button.querySelector("img")?.getAttribute("src")).toBe("blob:avatar");
-    const options = document.querySelectorAll<HTMLElement>("[role=option]");
-    const first = vi.fn();
-    const second = vi.fn();
-    options[0]!.addEventListener("click", first);
-    options[1]!.addEventListener("click", second);
-    document.dispatchEvent(new CompositionEvent("compositionstart"));
-    button.click();
-    expect(document.querySelector("[contenteditable]")?.textContent).toBe("draft ");
-    document.dispatchEvent(new CompositionEvent("compositionend"));
-    button.click();
-    await vi.advanceTimersByTimeAsync(90);
-    expect(document.querySelector("[contenteditable]")?.textContent).toContain("draft @Alex");
-    expect(second).toHaveBeenCalledTimes(1);
-    expect(first).not.toHaveBeenCalled();
-    button.click();
-    chat = { id: "other@g.us" };
-    await vi.advanceTimersByTimeAsync(90);
-    expect(second).toHaveBeenCalledTimes(1);
-});
-
-it("holds a viewport-relative reading anchor through image resize without fighting the bottom or recycled rows", () => {
+it.each([1, 2])("holds a reading anchor through image resize and row recycling at %sx scale", scale => {
     document.body.innerHTML =
         '<main id="main"><div id="messages" style="overflow-y:auto"><div class="message-in" data-id="false_person@c.us_A"></div></div></main>';
     const scroller = document.querySelector<HTMLElement>("#messages")!;
     const bubble = scroller.firstElementChild as HTMLElement;
-    Object.defineProperties(scroller, { scrollHeight: { value: 2000 }, clientHeight: { value: 500 } });
+    Object.defineProperties(scroller, {
+        scrollHeight: { value: 2000 },
+        clientHeight: { value: 500 },
+        offsetHeight: { value: 500 / scale }
+    });
     scroller.scrollTop = 500;
     const box = (top: number) => ({
         top,
@@ -150,11 +110,11 @@ it("holds a viewport-relative reading anchor through image resize without fighti
     scroller.dispatchEvent(new Event("scroll"));
     messageTop = 210;
     window.dispatchEvent(new Event("resize"));
-    expect(scroller.scrollTop).toBe(560);
+    expect(scroller.scrollTop).toBe(500 + 60 / scale);
     bubble.dataset.id = "false_person@c.us_B";
     messageTop = 300;
     window.dispatchEvent(new Event("resize"));
-    expect(scroller.scrollTop).toBe(560);
+    expect(scroller.scrollTop).toBe(500 + 60 / scale);
     scroller.scrollTop = 1500;
     scroller.dispatchEvent(new Event("scroll"));
     messageTop = 400;

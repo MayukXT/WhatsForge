@@ -2,10 +2,8 @@ import type { PluginContext } from "@whatsforge/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import bypass from "../bypass-msg-restrictions";
 import cleanUrls from "../clean-urls";
-import wallpapers from "../custom-wallpapers";
 import focus from "../focus-mode";
 import inspector from "../msg-inspector";
-import { safeWallpaperValue } from "../shared/safety";
 import pins from "../unlimited-pins";
 
 afterEach(() => vi.unstubAllGlobals());
@@ -122,34 +120,5 @@ describe("plugin regression cases", () => {
         vi.stubGlobal("document", { querySelectorAll: () => [chip] });
         bypass.settingsChanged?.(context({ quickCopyOtp: false }).ctx);
         expect(parent.dataset.wfOtpDecorated).toBeUndefined();
-    });
-
-    it("honors zero wallpaper dimming", () => {
-        const main = {
-            style: { backgroundImage: "", backgroundColor: "", backgroundSize: "", backgroundPosition: "" },
-            dataset: {},
-            isConnected: true
-        };
-        vi.stubGlobal("document", {
-            querySelector: (selector: string) => (selector === "#main" ? main : null),
-            querySelectorAll: () => []
-        });
-        vi.stubGlobal("localStorage", {
-            getItem: () => JSON.stringify({ "test@c.us": "https://example.com/image.png" })
-        });
-        const { ctx, timers, cleanup } = context({ defaultDim: 0 });
-        wallpapers.start?.(ctx);
-        try {
-            timers[0]?.();
-            expect(main.style.backgroundImage).toContain("rgba(0, 0, 0, 0)");
-        } finally {
-            for (const fn of cleanup.reverse()) fn();
-        }
-    });
-
-    it("rejects invalid hexadecimal color lengths", () => {
-        expect(safeWallpaperValue("#12345")).toBeUndefined();
-        expect(safeWallpaperValue("#1234567")).toBeUndefined();
-        expect(safeWallpaperValue("#1234")).toBe("#1234");
     });
 });

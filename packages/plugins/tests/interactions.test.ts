@@ -101,14 +101,20 @@ it("uses chat identity ahead of a sender preview and never borrows an ancestor's
     expect(chatJidFromRow(row)).toBe("");
 });
 
-it("applies voice speed to detached players, respects native changes and disposes once", () => {
+it("extends the native voice button, keeps the chosen speed on resume and restores on disable", () => {
     document.body.innerHTML =
-        '<div id="main"><div class="message-in" data-id="false_person@c.us_A"><span data-testid="msg-meta"></span></div></div>';
+        '<div id="main"><div class="message-in" data-id="false_person@c.us_A"><button aria-hidden="false" aria-label="Change playback speed, currently 1×"><span>1×</span></button><span data-testid="msg-meta"></span></div></div>';
+    const button = document.querySelector("button")!;
+    Object.assign(button, {
+        __reactFiberFixture: {
+            return: { memoizedProps: { playbackRate: 1, playbackRateButtonIsVisible: true } }
+        }
+    });
     const player = Object.assign(new EventTarget(), { playbackRate: 1, preservesPitch: false });
     const dispose = vi.fn();
     const store = { acquireAudio: (_msg: unknown) => ({ audio: player, dispose }) };
     const h = domContext(audio);
-    h.ctx.module = () => ({ MsgAudioStore: store });
+    h.ctx.module = name => (name === "WAWebPttMsgAudioStore" ? { MsgAudioStore: store } : undefined);
     h.start();
     cleanup.push(h.stop);
     const handle = store.acquireAudio({ id: "false_person@c.us_A" });
@@ -116,23 +122,102 @@ it("applies voice speed to detached players, respects native changes and dispose
     h.scan();
     expect(player.playbackRate).toBe(1.25);
     expect(player.preservesPitch).toBe(true);
-    const selector = document.querySelector<HTMLSelectElement>(".wf-audio-rate")!;
-    selector.value = "2.5";
-    selector.dispatchEvent(new Event("change"));
+    expect(document.querySelector("select")).toBeNull();
+    expect(button.textContent).toBe("1.25×");
+    const nativeClick = vi.fn();
+    button.addEventListener("click", nativeClick);
+    for (let i = 0; i < 5; i++) button.click();
     expect(player.playbackRate).toBe(2.5);
+    expect(button.textContent).toBe("2.5×");
+    expect(nativeClick).not.toHaveBeenCalled();
     player.playbackRate = 1.5;
     player.dispatchEvent(new Event("ratechange"));
     h.scan();
-    expect(player.playbackRate).toBe(1.5);
-    expect(selector.value).toBe("1.5");
+    expect(player.playbackRate).toBe(2.5);
+    player.playbackRate = 1.5;
+    player.dispatchEvent(new Event("play"));
+    expect(player.playbackRate).toBe(2.5);
     h.stop();
     expect(player.playbackRate).toBe(1.5);
+    expect(button.textContent).toBe("1×");
+    expect(button.getAttribute("aria-label")).toBe("Change playback speed, currently 1×");
     expect(player.preservesPitch).toBe(false);
     player.playbackRate = 3;
     handle.dispose();
     expect(player.playbackRate).toBe(3);
     expect(dispose).toHaveBeenCalledTimes(1);
     expect(document.querySelector(".wf-audio-rate")).toBeNull();
+});
+
+it("cycles every quarter speed using the native pill and releases recycled or hidden controls", () => {
+    document.body.innerHTML =
+        '<div id="main"><div class="message-in" data-id="false_person@c.us_A"><button aria-hidden="true"><span>1×</span></button><button>2×</button></div></div>';
+    const [button, unrelated] = [...document.querySelectorAll("button")] as [
+        HTMLButtonElement,
+        HTMLButtonElement
+    ];
+    const props = { playbackRate: 1, playbackRateButtonIsVisible: false };
+    Object.assign(button, { __reactFiberFixture: { memoizedProps: props } });
+    const player = Object.assign(new EventTarget(), { playbackRate: 1, preservesPitch: true });
+    const store = { acquireAudio: (_message: unknown) => ({ audio: player, dispose: vi.fn() }) };
+    const h = domContext(audio, { rate: 4 });
+    h.ctx.module = name => (name === "WAWebPttMsgAudioStore" ? { MsgAudioStore: store } : undefined);
+    h.start();
+    cleanup.push(h.stop);
+    store.acquireAudio({ id: "false_person@c.us_A" });
+    h.scan();
+    expect(button.dataset.wfAudioSpeed).toBeUndefined();
+    props.playbackRateButtonIsVisible = true;
+    button.setAttribute("aria-hidden", "false");
+    h.scan();
+    expect(button.textContent).toBe("4×");
+    for (let quarter = 1; quarter <= 16; quarter++) {
+        button.click();
+        expect(player.playbackRate).toBe(quarter / 4);
+        expect(button.textContent).toBe(`${quarter / 4}×`);
+    }
+    expect(unrelated.textContent).toBe("2×");
+    button.parentElement!.dataset.id = "false_person@c.us_OTHER";
+    const native = vi.fn();
+    button.addEventListener("click", native);
+    button.click();
+    expect(native).toHaveBeenCalledOnce();
+    h.scan();
+    expect(button.dataset.wfAudioSpeed).toBeUndefined();
+    expect(button.textContent).toBe("1×");
+    expect(player.playbackRate).toBe(4);
+});
+
+it("extends native voice keyboard shortcuts without putting custom rates in WhatsApp preferences", () => {
+    const player = Object.assign(new EventTarget(), { playbackRate: 1, preservesPitch: true });
+    const store = { acquireAudio: (_message: unknown) => ({ audio: player, dispose: vi.fn() }) };
+    const prefs = {
+        playbackRate: 1,
+        increasePlaybackRateFor: vi.fn((_id: string) => {
+            prefs.playbackRate = 1.5;
+        }),
+        decreasePlaybackRateFor: vi.fn((_id: string) => {
+            prefs.playbackRate = 1;
+        })
+    };
+    const h = domContext(audio, { rate: 3.75 });
+    h.ctx.module = name =>
+        name === "WAWebPttMsgAudioStore"
+            ? { MsgAudioStore: store }
+            : name === "WAWebPttPrefs"
+              ? { PttPrefs: prefs }
+              : undefined;
+    h.start();
+    cleanup.push(h.stop);
+    store.acquireAudio({ id: "false_person@c.us_A" });
+    prefs.increasePlaybackRateFor("false_person@c.us_A");
+    expect(player.playbackRate).toBe(4);
+    prefs.increasePlaybackRateFor("false_person@c.us_A");
+    expect(player.playbackRate).toBe(4);
+    expect(prefs.playbackRate).toBe(1.5);
+    for (let i = 0; i < 20; i++) prefs.decreasePlaybackRateFor("false_person@c.us_A");
+    expect(player.playbackRate).toBe(0.25);
+    expect(prefs.playbackRate).toBe(1);
 });
 
 it("matches compact chat heights to the virtualizer while preserving headers and unrelated lists", () => {

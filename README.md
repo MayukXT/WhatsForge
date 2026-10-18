@@ -26,6 +26,14 @@ The same executable is the installer, the background program and the repair/unin
 
 Full instructions, what it changes, and what to do when it breaks: [docs/INSTALL.md](docs/INSTALL.md).
 
+## Reading and downloads
+
+In **Media downloads**, enable **Download all selected attachments** and select the messages you want. The existing download button opens a folder chooser starting in Downloads. Mixed photos, videos and documents save individually, including supported album children. Existing filenames receive numbered copies; failed files can be retried separately.
+
+Ghost's manual receipt mode separates reading on this device from sending receipts. Reading through a message marks it and earlier messages locally. Green counts what remains; yellow counts locally read messages whose receipts are held, and the chat timestamp follows that color. New green messages temporarily replace the yellow count. Returning to a conversation resumes at the saved local position when its history is available. Previously unrecorded scroll positions cannot be reconstructed.
+
+IgnoreThem adds **Ignore** beside a contact's call/search buttons and **Ignore user** in message menus. Ignored messages collapse locally and can be revealed with **Show**.
+
 ## Writing plugins
 
 A plugin is one object describing what it needs and what it adds:
@@ -58,7 +66,7 @@ What we do about that:
 - No part of WhatsApp's protocol is reimplemented. Every message is sent and received by WhatsApp's own code.
 - Plugins declare what they can do — read messages, send messages, use the network — and you see it before enabling one.
 - No bundled plugin sends outgoing chat messages, and no general message-sending API is exposed. Ghost Mode can change read receipts and presence when enabled.
-- WhatsForge has no telemetry or cloud account. Settings and history stay local; opening external links or using a remote wallpaper contacts that website.
+- WhatsForge has no telemetry or cloud account. Settings and history stay local; opening external links contacts those websites.
 
 There are no guarantees of safety, and we do not make any. [docs/SAFETY.md](docs/SAFETY.md) explains what the actual risks are and how the design tries to limit them.
 
