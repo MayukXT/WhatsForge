@@ -67,7 +67,7 @@ export function BackupView(props?: BackupViewProps): Node {
         h(
             "p",
             { className: "wf-section-hint" },
-            "Includes settings, wallpapers, sound selections and ignored contacts. Captured messages, uploaded audio and local reading progress stay on this device."
+            "Includes settings, sound selections and ignored contacts. Captured messages, uploaded audio and local reading progress stay on this device."
         ),
         ...(JSON.parse(jsonString).preferences?.warnings ?? []).map((warning: string) =>
             h("p", { role: "alert", className: "wf-section-hint" }, warning)

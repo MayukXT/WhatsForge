@@ -80,6 +80,36 @@ export const PANEL_CSS = `
   --wf-t-fast: 120ms;
   --wf-t-med: 180ms;
   --wf-t-slow: 240ms;
+
+  --wf-local-unseen: #25d366;
+  --wf-local-unseen-fg: #092416;
+  --wf-local-held: #f4c34e;
+  --wf-local-held-fg: #302400;
+}
+
+#whatsforge-panel-mount {
+  /* Component tokens stay inside the panel; generic names collide with WhatsApp. */
+  --background: var(--wf-canvas);
+  --foreground: var(--wf-ink);
+  --card: var(--wf-surface);
+  --card-foreground: var(--wf-ink);
+  --popover: var(--wf-surface-raised);
+  --popover-foreground: var(--wf-ink);
+  --primary: var(--wf-accent);
+  --primary-foreground: #092416;
+  --secondary: var(--wf-surface-raised);
+  --secondary-foreground: var(--wf-ink);
+  --muted: var(--wf-surface-raised);
+  --muted-foreground: var(--wf-muted);
+  --accent: var(--wf-mint);
+  --accent-foreground: var(--wf-ink);
+  --destructive: var(--wf-danger-ink);
+  --destructive-foreground: var(--wf-ink);
+  --border: var(--wf-hairline);
+  --input: var(--wf-hairline-strong);
+  --ring: var(--wf-ink);
+  --radius: var(--wf-radius-tile);
+
 }
 
 /* Panel host -------------------------------------------------------------- */
@@ -1390,6 +1420,12 @@ button.wf-version-pill,
   cursor: not-allowed;
 }
 
+/* shadcn/ui switch/controls layer — maps to --wf-* tokens, no behavior change */
+.wf-switch .wf-slider { background: var(--muted, var(--wf-theme-switch-off)); }
+.wf-switch input:checked + .wf-slider { background: var(--primary, var(--wf-accent)); }
+.wf-opt-input, .wf-opt-select { border-color: var(--input, var(--wf-hairline-strong)); }
+.wf-opt-input:focus-visible, .wf-opt-select:focus-visible { outline-color: var(--ring, var(--wf-ink)); }
+
 .wf-option-disabled-note {
   margin: 0;
   padding: 12px 14px;
@@ -1541,14 +1577,21 @@ button.wf-version-pill,
   transform: translate(2px, -2px);
 }
 
-.wf-btn-danger {
+.wf-panel-host .wf-btn-danger {
   color: var(--wf-danger-ink);
   background: var(--wf-surface);
-  border: 1px solid rgb(122 46 39 / 40%);
+  border: 1px solid var(--wf-danger-ink);
+  transition: background-color var(--wf-t-fast) ease, box-shadow var(--wf-t-fast) ease;
 }
 
-.wf-btn-danger:hover {
-  background: var(--wf-danger-surface);
+.wf-btn-danger:hover,
+.wf-btn-danger:focus-visible {
+  background: var(--wf-surface-raised);
+  box-shadow: inset 0 0 0 1px var(--wf-danger-ink);
+}
+
+.wf-btn-danger:active {
+  background: var(--wf-canvas);
 }
 
 .wf-code-editor {
@@ -1874,36 +1917,40 @@ button.wf-version-pill,
   white-space: nowrap;
 }
 
-.wf-about-links {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 18px;
-  margin-top: 18px;
-}
-
 .wf-about-link {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  min-height: 28px;
+  align-self: flex-start;
+  gap: 5px;
+  min-height: 24px;
   color: var(--wf-ink);
   font-size: 13px;
   line-height: 20px;
-  text-decoration: none;
-  border-bottom: 1px solid var(--wf-hairline-strong);
+  text-decoration: underline;
+  text-decoration-color: var(--wf-hairline-strong);
+  text-underline-offset: 3px;
+  transition: color var(--wf-t-med) ease, text-decoration-color var(--wf-t-med) ease;
 }
 
 .wf-about-link svg:last-child {
-  transition: transform var(--wf-t-fast) var(--wf-ease), color var(--wf-t-fast) ease;
+  flex-shrink: 0;
+  opacity: 0;
+  transform: translate(-3px, 3px);
+  transition: opacity var(--wf-t-med) ease, transform var(--wf-t-med) var(--wf-ease);
 }
 
-.wf-about-link:hover {
+.wf-about-link:hover,
+.wf-about-link:focus-visible,
+.wf-about-link:active {
   color: var(--wf-accent);
-  border-color: var(--wf-accent);
+  text-decoration-color: currentColor;
 }
 
-.wf-about-link:hover svg:last-child {
-  transform: translate(2px, -2px);
+.wf-about-link:hover svg:last-child,
+.wf-about-link:focus-visible svg:last-child,
+.wf-about-link:active svg:last-child {
+  opacity: 1;
+  transform: translate(0, 0);
 }
 
 .wf-about-update {

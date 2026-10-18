@@ -87,7 +87,10 @@ function control(
         case "boolean":
             return h(
                 "label",
-                { className: `wf-switch${disabled ? " is-disabled" : ""}` },
+                {
+                    className: `wf-switch shadcn-switch${disabled ? " is-disabled" : ""}`,
+                    "data-shadcn": "switch"
+                },
                 h("input", {
                     id,
                     type: "checkbox",
@@ -96,7 +99,7 @@ function control(
                     disabled,
                     onChange: (e: { target: { checked: boolean } }) => set(e.target.checked)
                 }),
-                h("span", { className: "wf-slider" })
+                h("span", { className: "wf-slider shadcn-switch-thumb", "data-shadcn": "switch-thumb" })
             );
 
         case "select":
@@ -104,7 +107,7 @@ function control(
                 "select",
                 {
                     id,
-                    className: "wf-opt-select",
+                    className: "wf-opt-select shadcn-select",
                     "aria-label": option.label,
                     value: String(value ?? option.default),
                     disabled,
@@ -122,7 +125,7 @@ function control(
                 { className: "wf-opt-field" },
                 h(option.multiline ? "textarea" : "input", {
                     id,
-                    className: `wf-opt-input${typeof problem === "string" ? " invalid" : ""}`,
+                    className: `wf-opt-input shadcn-input${typeof problem === "string" ? " invalid" : ""}`,
                     "aria-label": option.label,
                     type: option.multiline ? undefined : "text",
                     rows: option.multiline ? 4 : undefined,
@@ -140,7 +143,7 @@ function control(
         case "number":
             return h("input", {
                 id,
-                className: "wf-opt-input wf-opt-input--number",
+                className: "wf-opt-input shadcn-input wf-opt-input--number",
                 "aria-label": option.label,
                 type: "number",
                 min: option.min,
@@ -159,7 +162,7 @@ function control(
             const unit = option.unit ? ` ${option.unit}` : "";
             return h(
                 "div",
-                { className: "wf-opt-slider" },
+                { className: "wf-opt-slider shadcn-slider" },
                 h("input", {
                     id,
                     type: "range",

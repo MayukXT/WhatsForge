@@ -70,7 +70,6 @@ const PLUGINS = [
         false,
         "Tighter chat list rows, smaller avatars, denser bubbles."
     ],
-    ["Custom chat wallpapers", "appearance", "safe", false, "Per-chat wallpaper images with dim control."],
     [
         "Detailed timestamps",
         "utility",
@@ -93,13 +92,6 @@ const PLUGINS = [
         "safe",
         true,
         "Start a chat straight from a raw phone number."
-    ],
-    [
-        "Quick group mentions bar",
-        "productivity",
-        "safe",
-        false,
-        "A member chip bar for @-mentioning people fast."
     ],
     ["Clean links", "privacy", "safe", true, "Strips tracking parameters from links you paste or open."],
     [

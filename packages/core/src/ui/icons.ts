@@ -876,257 +876,108 @@ export function WhatsForgeLogoIcon(props?: IconProps & { active?: boolean }): No
     return WhatsForgeInactiveLogo({ ...props, size, color });
 }
 
-/* ==========================================================================
-   Panel UI Vector Icons (24x24 viewBox)
-   ========================================================================== */
+/**
+ * Phosphor regular icons, rendered offline through the host React.
+ * https://github.com/phosphor-icons/core — MIT, Copyright (c) 2023 Phosphor Icons.
+ * Full notice: assets/licenses/Phosphor-LICENSE.txt, also included in the bundle.
+ */
 
+const PHOSPHOR = {
+    puzzle: `M220.27,158.54a8,8,0,0,0-7.7-.46,20,20,0,1,1,0-36.16A8,8,0,0,0,224,114.69V72a16,16,0,0,0-16-16H171.78a35.36,35.36,0,0,0,.22-4,36.11,36.11,0,0,0-11.36-26.24,36,36,0,0,0-60.55,23.62,36.56,36.56,0,0,0,.14,6.62H64A16,16,0,0,0,48,72v32.22a35.36,35.36,0,0,0-4-.22,36.12,36.12,0,0,0-26.24,11.36,35.7,35.7,0,0,0-9.69,27,36.08,36.08,0,0,0,33.31,33.6,35.68,35.68,0,0,0,6.62-.14V208a16,16,0,0,0,16,16H208a16,16,0,0,0,16-16V165.31A8,8,0,0,0,220.27,158.54ZM208,208H64V165.31a8,8,0,0,0-11.43-7.23,20,20,0,1,1,0-36.16A8,8,0,0,0,64,114.69V72h46.69a8,8,0,0,0,7.23-11.43,20,20,0,1,1,36.16,0A8,8,0,0,0,161.31,72H208v32.23a35.68,35.68,0,0,0-6.62-.14A36,36,0,0,0,204,176a35.36,35.36,0,0,0,4-.22Z`,
+    palette: `M200.77,53.89A103.27,103.27,0,0,0,128,24h-1.07A104,104,0,0,0,24,128c0,43,26.58,79.06,69.36,94.17A32,32,0,0,0,136,192a16,16,0,0,1,16-16h46.21a31.81,31.81,0,0,0,31.2-24.88,104.43,104.43,0,0,0,2.59-24A103.28,103.28,0,0,0,200.77,53.89Zm13,93.71A15.89,15.89,0,0,1,198.21,160H152a32,32,0,0,0-32,32,16,16,0,0,1-21.31,15.07C62.49,194.3,40,164,40,128a88,88,0,0,1,87.09-88h.9a88.35,88.35,0,0,1,88,87.25A88.86,88.86,0,0,1,213.81,147.6ZM140,76a12,12,0,1,1-12-12A12,12,0,0,1,140,76ZM96,100A12,12,0,1,1,84,88,12,12,0,0,1,96,100Zm0,56a12,12,0,1,1-12-12A12,12,0,0,1,96,156Zm88-56a12,12,0,1,1-12-12A12,12,0,0,1,184,100Z`,
+    gear: `M128,80a48,48,0,1,0,48,48A48.05,48.05,0,0,0,128,80Zm0,80a32,32,0,1,1,32-32A32,32,0,0,1,128,160Zm88-29.84q.06-2.16,0-4.32l14.92-18.64a8,8,0,0,0,1.48-7.06,107.21,107.21,0,0,0-10.88-26.25,8,8,0,0,0-6-3.93l-23.72-2.64q-1.48-1.56-3-3L186,40.54a8,8,0,0,0-3.94-6,107.71,107.71,0,0,0-26.25-10.87,8,8,0,0,0-7.06,1.49L130.16,40Q128,40,125.84,40L107.2,25.11a8,8,0,0,0-7.06-1.48A107.6,107.6,0,0,0,73.89,34.51a8,8,0,0,0-3.93,6L67.32,64.27q-1.56,1.49-3,3L40.54,70a8,8,0,0,0-6,3.94,107.71,107.71,0,0,0-10.87,26.25,8,8,0,0,0,1.49,7.06L40,125.84Q40,128,40,130.16L25.11,148.8a8,8,0,0,0-1.48,7.06,107.21,107.21,0,0,0,10.88,26.25,8,8,0,0,0,6,3.93l23.72,2.64q1.49,1.56,3,3L70,215.46a8,8,0,0,0,3.94,6,107.71,107.71,0,0,0,26.25,10.87,8,8,0,0,0,7.06-1.49L125.84,216q2.16.06,4.32,0l18.64,14.92a8,8,0,0,0,7.06,1.48,107.21,107.21,0,0,0,26.25-10.88,8,8,0,0,0,3.93-6l2.64-23.72q1.56-1.48,3-3L215.46,186a8,8,0,0,0,6-3.94,107.71,107.71,0,0,0,10.87-26.25,8,8,0,0,0-1.49-7.06Zm-16.1-6.5a73.93,73.93,0,0,1,0,8.68,8,8,0,0,0,1.74,5.48l14.19,17.73a91.57,91.57,0,0,1-6.23,15L187,173.11a8,8,0,0,0-5.1,2.64,74.11,74.11,0,0,1-6.14,6.14,8,8,0,0,0-2.64,5.1l-2.51,22.58a91.32,91.32,0,0,1-15,6.23l-17.74-14.19a8,8,0,0,0-5-1.75h-.48a73.93,73.93,0,0,1-8.68,0,8,8,0,0,0-5.48,1.74L100.45,215.8a91.57,91.57,0,0,1-15-6.23L82.89,187a8,8,0,0,0-2.64-5.1,74.11,74.11,0,0,1-6.14-6.14,8,8,0,0,0-5.1-2.64L46.43,170.6a91.32,91.32,0,0,1-6.23-15l14.19-17.74a8,8,0,0,0,1.74-5.48,73.93,73.93,0,0,1,0-8.68,8,8,0,0,0-1.74-5.48L40.2,100.45a91.57,91.57,0,0,1,6.23-15L69,82.89a8,8,0,0,0,5.1-2.64,74.11,74.11,0,0,1,6.14-6.14A8,8,0,0,0,82.89,69L85.4,46.43a91.32,91.32,0,0,1,15-6.23l17.74,14.19a8,8,0,0,0,5.48,1.74,73.93,73.93,0,0,1,8.68,0,8,8,0,0,0,5.48-1.74L155.55,40.2a91.57,91.57,0,0,1,15,6.23L173.11,69a8,8,0,0,0,2.64,5.1,74.11,74.11,0,0,1,6.14,6.14,8,8,0,0,0,5.1,2.64l22.58,2.51a91.32,91.32,0,0,1,6.23,15l-14.19,17.74A8,8,0,0,0,199.87,123.66Z`,
+    archive: `M224,48H32A16,16,0,0,0,16,64V88a16,16,0,0,0,16,16v88a16,16,0,0,0,16,16H208a16,16,0,0,0,16-16V104a16,16,0,0,0,16-16V64A16,16,0,0,0,224,48ZM208,192H48V104H208ZM224,88H32V64H224V88ZM96,136a8,8,0,0,1,8-8h48a8,8,0,0,1,0,16H104A8,8,0,0,1,96,136Z`,
+    code: `M69.12,94.15,28.5,128l40.62,33.85a8,8,0,1,1-10.24,12.29l-48-40a8,8,0,0,1,0-12.29l48-40a8,8,0,0,1,10.24,12.3Zm176,27.7-48-40a8,8,0,1,0-10.24,12.3L227.5,128l-40.62,33.85a8,8,0,1,0,10.24,12.29l48-40a8,8,0,0,0,0-12.29ZM162.73,32.48a8,8,0,0,0-10.25,4.79l-64,176a8,8,0,0,0,4.79,10.26A8.14,8.14,0,0,0,96,224a8,8,0,0,0,7.52-5.27l64-176A8,8,0,0,0,162.73,32.48Z`,
+    info: `M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm0,192a88,88,0,1,1,88-88A88.1,88.1,0,0,1,128,216Zm16-40a8,8,0,0,1-8,8,16,16,0,0,1-16-16V128a8,8,0,0,1,0-16,16,16,0,0,1,16,16v40A8,8,0,0,1,144,176ZM112,84a12,12,0,1,1,12,12A12,12,0,0,1,112,84Z`,
+    search: `M229.66,218.34l-50.07-50.06a88.11,88.11,0,1,0-11.31,11.31l50.06,50.07a8,8,0,0,0,11.32-11.32ZM40,112a72,72,0,1,1,72,72A72.08,72.08,0,0,1,40,112Z`,
+    x: `M205.66,194.34a8,8,0,0,1-11.32,11.32L128,139.31,61.66,205.66a8,8,0,0,1-11.32-11.32L116.69,128,50.34,61.66A8,8,0,0,1,61.66,50.34L128,116.69l66.34-66.35a8,8,0,0,1,11.32,11.32L139.31,128Z`,
+    trash: `M216,48H176V40a24,24,0,0,0-24-24H104A24,24,0,0,0,80,40v8H40a8,8,0,0,0,0,16h8V208a16,16,0,0,0,16,16H192a16,16,0,0,0,16-16V64h8a8,8,0,0,0,0-16ZM96,40a8,8,0,0,1,8-8h48a8,8,0,0,1,8,8v8H96Zm96,168H64V64H192ZM112,104v64a8,8,0,0,1-16,0V104a8,8,0,0,1,16,0Zm48,0v64a8,8,0,0,1-16,0V104a8,8,0,0,1,16,0Z`,
+    check: `M229.66,77.66l-128,128a8,8,0,0,1-11.32,0l-56-56a8,8,0,0,1,11.32-11.32L96,188.69,218.34,66.34a8,8,0,0,1,11.32,11.32Z`,
+    caret: `M181.66,133.66l-80,80a8,8,0,0,1-11.32-11.32L164.69,128,90.34,53.66a8,8,0,0,1,11.32-11.32l80,80A8,8,0,0,1,181.66,133.66Z`,
+    upRight: `M200,64V168a8,8,0,0,1-16,0V83.31L69.66,197.66a8,8,0,0,1-11.32-11.32L172.69,72H88a8,8,0,0,1,0-16H192A8,8,0,0,1,200,64Z`,
+    refresh: `M224,48V96a8,8,0,0,1-8,8H168a8,8,0,0,1,0-16h28.69L182.06,73.37a79.56,79.56,0,0,0-56.13-23.43h-.45A79.52,79.52,0,0,0,69.59,72.71,8,8,0,0,1,58.41,61.27a96,96,0,0,1,135,.79L208,76.69V48a8,8,0,0,1,16,0ZM186.41,183.29a80,80,0,0,1-112.47-.66L59.31,168H88a8,8,0,0,0,0-16H40a8,8,0,0,0-8,8v48a8,8,0,0,0,16,0V179.31l14.63,14.63A95.43,95.43,0,0,0,130,222.06h.53a95.36,95.36,0,0,0,67.07-27.33,8,8,0,0,0-11.18-11.44Z`,
+    checks: `M149.61,85.71l-89.6,88a8,8,0,0,1-11.22,0L10.39,136a8,8,0,1,1,11.22-11.41L54.4,156.79l84-82.5a8,8,0,1,1,11.22,11.42Zm96.1-11.32a8,8,0,0,0-11.32-.1l-84,82.5-18.83-18.5a8,8,0,0,0-11.21,11.42l24.43,24a8,8,0,0,0,11.22,0l89.6-88A8,8,0,0,0,245.71,74.39Z`,
+    download: `M224,144v64a8,8,0,0,1-8,8H40a8,8,0,0,1-8-8V144a8,8,0,0,1,16,0v56H208V144a8,8,0,0,1,16,0Zm-101.66,5.66a8,8,0,0,0,11.32,0l40-40a8,8,0,0,0-11.32-11.32L136,124.69V32a8,8,0,0,0-16,0v92.69L93.66,98.34a8,8,0,0,0-11.32,11.32Z`,
+    speaker: `M155.51,24.81a8,8,0,0,0-8.42.88L77.25,80H32A16,16,0,0,0,16,96v64a16,16,0,0,0,16,16H77.25l69.84,54.31A8,8,0,0,0,160,224V32A8,8,0,0,0,155.51,24.81ZM32,96H72v64H32ZM144,207.64,88,164.09V91.91l56-43.55Zm54-106.08a40,40,0,0,1,0,52.88,8,8,0,0,1-12-10.58,24,24,0,0,0,0-31.72,8,8,0,0,1,12-10.58ZM248,128a79.9,79.9,0,0,1-20.37,53.34,8,8,0,0,1-11.92-10.67,64,64,0,0,0,0-85.33,8,8,0,1,1,11.92-10.67A79.83,79.83,0,0,1,248,128Z`
+} as const;
+
+function phosphor(d: string, props?: IconProps): Node {
+    const s = props?.size ?? 18;
+    return h(
+        "svg",
+        {
+            viewBox: "0 0 256 256",
+            width: s,
+            height: s,
+            fill: props?.color ?? "currentColor",
+            className: props?.className,
+            "aria-hidden": true
+        },
+        h("path", { d }),
+        props?.title ? h("title", null, props.title) : null
+    );
+}
 export function PluginIcon(props?: IconProps): Node {
-    const size = props?.size ?? 20;
-    return h(
-        "svg",
-        {
-            viewBox: "0 0 24 24",
-            width: size,
-            height: size,
-            fill: "none",
-            stroke: props?.color ?? "currentColor",
-            strokeWidth: 2,
-            strokeLinecap: "round",
-            strokeLinejoin: "round",
-            className: props?.className,
-            "aria-hidden": true
-        },
-        h("path", { d: "M19.5 12.572l-7.5 7.428l-7.5 -7.428m0 0a5 5 0 1 1 7.5 -6.572a5 5 0 1 1 7.5 6.572" })
-    );
+    return phosphor(PHOSPHOR.puzzle, { ...props, size: props?.size ?? 18 });
 }
-
 export function ThemeIcon(props?: IconProps): Node {
-    const size = props?.size ?? 20;
-    return h(
-        "svg",
-        {
-            viewBox: "0 0 24 24",
-            width: size,
-            height: size,
-            fill: "none",
-            stroke: props?.color ?? "currentColor",
-            strokeWidth: 2,
-            strokeLinecap: "round",
-            strokeLinejoin: "round",
-            className: props?.className,
-            "aria-hidden": true
-        },
-        h("circle", { cx: 12, cy: 12, r: 9 }),
-        h("path", {
-            d: "M12 3a9 9 0 0 1 9 9c0 2.5-1.5 4.5-3.5 4.5h-1a2 2 0 0 0-2 2c0 1 .5 1.5.5 2.5a9 9 0 0 1-3-18z"
-        })
-    );
+    return phosphor(PHOSPHOR.palette, { ...props, size: props?.size ?? 18 });
 }
-
 export function SettingsIcon(props?: IconProps): Node {
-    const size = props?.size ?? 20;
-    return h(
-        "svg",
-        {
-            viewBox: "0 0 24 24",
-            width: size,
-            height: size,
-            fill: "none",
-            stroke: props?.color ?? "currentColor",
-            strokeWidth: 2,
-            strokeLinecap: "round",
-            strokeLinejoin: "round",
-            className: props?.className,
-            "aria-hidden": true
-        },
-        h("circle", { cx: 12, cy: 12, r: 3 }),
-        h("path", {
-            d: "M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"
-        })
-    );
+    return phosphor(PHOSPHOR.gear, { ...props, size: props?.size ?? 18 });
 }
-
 export function BackupIcon(props?: IconProps): Node {
-    const size = props?.size ?? 20;
-    return h(
-        "svg",
-        {
-            viewBox: "0 0 24 24",
-            width: size,
-            height: size,
-            fill: "none",
-            stroke: props?.color ?? "currentColor",
-            strokeWidth: 2,
-            strokeLinecap: "round",
-            strokeLinejoin: "round",
-            className: props?.className,
-            "aria-hidden": true
-        },
-        h("path", { d: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" }),
-        h("polyline", { points: "7 10 12 15 17 10" }),
-        h("line", { x1: 12, y1: 15, x2: 12, y2: 3 })
-    );
+    return phosphor(PHOSPHOR.archive, { ...props, size: props?.size ?? 18 });
 }
-
 export function DevIcon(props?: IconProps): Node {
-    const size = props?.size ?? 20;
-    return h(
-        "svg",
-        {
-            viewBox: "0 0 24 24",
-            width: size,
-            height: size,
-            fill: "none",
-            stroke: props?.color ?? "currentColor",
-            strokeWidth: 2,
-            strokeLinecap: "round",
-            strokeLinejoin: "round",
-            className: props?.className,
-            "aria-hidden": true
-        },
-        h("polyline", { points: "16 18 22 12 16 6" }),
-        h("polyline", { points: "8 6 2 12 8 18" })
-    );
+    return phosphor(PHOSPHOR.code, { ...props, size: props?.size ?? 18 });
 }
-
 export function InfoIcon(props?: IconProps): Node {
-    const size = props?.size ?? 20;
-    return h(
-        "svg",
-        {
-            viewBox: "0 0 24 24",
-            width: size,
-            height: size,
-            fill: "none",
-            stroke: props?.color ?? "currentColor",
-            strokeWidth: 2,
-            strokeLinecap: "round",
-            strokeLinejoin: "round",
-            className: props?.className,
-            "aria-hidden": true
-        },
-        h("circle", { cx: 12, cy: 12, r: 10 }),
-        h("line", { x1: 12, y1: 16, x2: 12, y2: 12 }),
-        h("line", { x1: 12, y1: 8, x2: 12.01, y2: 8 })
-    );
+    return phosphor(PHOSPHOR.info, { ...props, size: props?.size ?? 18 });
 }
-
 export function SearchIcon(props?: IconProps): Node {
-    const size = props?.size ?? 16;
-    return h(
-        "svg",
-        {
-            viewBox: "0 0 24 24",
-            width: size,
-            height: size,
-            fill: "none",
-            stroke: props?.color ?? "currentColor",
-            strokeWidth: 2,
-            strokeLinecap: "round",
-            strokeLinejoin: "round",
-            className: props?.className,
-            "aria-hidden": true
-        },
-        h("circle", { cx: 11, cy: 11, r: 8 }),
-        h("line", { x1: 21, y1: 21, x2: 16.65, y2: 16.65 })
-    );
+    const s = props?.size ?? 16;
+    return phosphor(PHOSPHOR.search, { ...props, size: s });
 }
-
 export function CloseIcon(props?: IconProps): Node {
-    const size = props?.size ?? 18;
-    return h(
-        "svg",
-        {
-            viewBox: "0 0 24 24",
-            width: size,
-            height: size,
-            fill: "none",
-            stroke: props?.color ?? "currentColor",
-            strokeWidth: 2.2,
-            strokeLinecap: "round",
-            strokeLinejoin: "round",
-            className: props?.className,
-            "aria-hidden": true
-        },
-        h("line", { x1: 18, y1: 6, x2: 6, y2: 18 }),
-        h("line", { x1: 6, y1: 6, x2: 18, y2: 18 })
-    );
+    const s = props?.size ?? 18;
+    return phosphor(PHOSPHOR.x, { ...props, size: s });
 }
-
 export function TrashIcon(props?: IconProps): Node {
-    const size = props?.size ?? 16;
-    return h(
-        "svg",
-        {
-            viewBox: "0 0 24 24",
-            width: size,
-            height: size,
-            fill: "none",
-            stroke: props?.color ?? "currentColor",
-            strokeWidth: 2,
-            strokeLinecap: "round",
-            strokeLinejoin: "round",
-            className: props?.className,
-            "aria-hidden": true
-        },
-        h("polyline", { points: "3 6 5 6 21 6" }),
-        h("path", { d: "M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" }),
-        h("line", { x1: 10, y1: 11, x2: 10, y2: 17 }),
-        h("line", { x1: 14, y1: 11, x2: 14, y2: 17 })
-    );
+    const s = props?.size ?? 16;
+    return phosphor(PHOSPHOR.trash, { ...props, size: s });
 }
-
 export function CheckIcon(props?: IconProps): Node {
-    const size = props?.size ?? 16;
-    return h(
-        "svg",
-        {
-            viewBox: "0 0 24 24",
-            width: size,
-            height: size,
-            fill: "none",
-            stroke: props?.color ?? "currentColor",
-            strokeWidth: 2.5,
-            strokeLinecap: "round",
-            strokeLinejoin: "round",
-            className: props?.className,
-            "aria-hidden": true
-        },
-        h("polyline", { points: "20 6 9 17 4 12" })
-    );
+    const s = props?.size ?? 16;
+    return phosphor(PHOSPHOR.check, { ...props, size: s });
 }
-
 export function ChevronIcon(props?: IconProps & { direction?: "right" | "down" | "left" | "up" }): Node {
-    const size = props?.size ?? 16;
-    const direction = props?.direction ?? "right";
-    const rotation = direction === "down" ? 90 : direction === "left" ? 180 : direction === "up" ? 270 : 0;
+    const s = props?.size ?? 16;
+    const dir = props?.direction ?? "right";
+    const rot = dir === "down" ? 90 : dir === "left" ? 180 : dir === "up" ? 270 : 0;
     return h(
         "svg",
         {
-            viewBox: "0 0 24 24",
-            width: size,
-            height: size,
-            fill: "none",
-            stroke: props?.color ?? "currentColor",
-            strokeWidth: 2,
-            strokeLinecap: "round",
-            strokeLinejoin: "round",
-            style: { transform: `rotate(${rotation}deg)` },
+            viewBox: "0 0 256 256",
+            width: s,
+            height: s,
+            fill: props?.color ?? "currentColor",
+            style: { transform: `rotate(${rot}deg)` },
             className: props?.className,
             "aria-hidden": true
         },
-        h("polyline", { points: "9 18 15 12 9 6" })
+        props?.title ? h("title", null, props.title) : null,
+        h("path", { d: PHOSPHOR.caret })
     );
 }
-
 export function GithubIcon(props?: IconProps): Node {
-    const size = props?.size ?? 18;
+    const s = props?.size ?? 18;
     return h(
         "svg",
         {
             viewBox: "0 0 24 24",
-            width: size,
-            height: size,
+            width: s,
+            height: s,
             fill: "currentColor",
             className: props?.className,
             "aria-hidden": true
@@ -1137,47 +988,23 @@ export function GithubIcon(props?: IconProps): Node {
         })
     );
 }
-
 export function ArrowUpRightIcon(props?: IconProps): Node {
-    const size = props?.size ?? 16;
-    return h(
-        "svg",
-        {
-            viewBox: "0 0 24 24",
-            width: size,
-            height: size,
-            fill: "none",
-            stroke: props?.color ?? "currentColor",
-            strokeWidth: 1.8,
-            strokeLinecap: "round",
-            strokeLinejoin: "round",
-            className: props?.className,
-            "aria-hidden": true
-        },
-        h("line", { x1: 7, y1: 17, x2: 17, y2: 7 }),
-        h("polyline", { points: "7 7 17 7 17 17" })
-    );
+    const s = props?.size ?? 16;
+    return phosphor(PHOSPHOR.upRight, { ...props, size: s });
 }
-
 export function RefreshIcon(props?: IconProps): Node {
-    const size = props?.size ?? 16;
-    return h(
-        "svg",
-        {
-            viewBox: "0 0 24 24",
-            width: size,
-            height: size,
-            fill: "none",
-            stroke: props?.color ?? "currentColor",
-            strokeWidth: 1.8,
-            strokeLinecap: "round",
-            strokeLinejoin: "round",
-            className: props?.className,
-            "aria-hidden": true
-        },
-        h("path", { d: "M20 11a8 8 0 0 0-14.7-4L3 9" }),
-        h("polyline", { points: "3 4 3 9 8 9" }),
-        h("path", { d: "M4 13a8 8 0 0 0 14.7 4L21 15" }),
-        h("polyline", { points: "21 20 21 15 16 15" })
-    );
+    const s = props?.size ?? 16;
+    return phosphor(PHOSPHOR.refresh, { ...props, size: s });
+}
+export function DownloadIcon(props?: IconProps): Node {
+    const s = props?.size ?? 14;
+    return phosphor(PHOSPHOR.download, { ...props, size: s });
+}
+export function SpeakerIcon(props?: IconProps): Node {
+    const s = props?.size ?? 16;
+    return phosphor(PHOSPHOR.speaker, { ...props, size: s });
+}
+export function ChecksIcon(props?: IconProps): Node {
+    const s = props?.size ?? 18;
+    return phosphor(PHOSPHOR.checks, { ...props, size: s });
 }

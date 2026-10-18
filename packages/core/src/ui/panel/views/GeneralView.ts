@@ -89,7 +89,7 @@ export function GeneralView(props?: GeneralViewProps): Node {
         h(
             "p",
             { className: "wf-section-hint" },
-            "Resets settings, themes, per-chat wallpapers, sound selections, and ignored contacts. Message history, uploaded audio, and local reading progress are kept."
+            "Resets settings, themes, sound selections, and ignored contacts. Message history, uploaded audio, and local reading progress are kept."
         ),
         h(
             "div",

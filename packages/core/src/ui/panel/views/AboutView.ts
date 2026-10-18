@@ -15,7 +15,7 @@ import {
     type UpdateInfo
 } from "../../../updater";
 import { h, type Node } from "../../host";
-import { ArrowUpRightIcon, GithubIcon, WhatsForgeAssetLogo } from "../../icons";
+import { ArrowUpRightIcon, WhatsForgeAssetLogo } from "../../icons";
 
 function updateLine(info: UpdateInfo): string {
     if (info.updateAvailable) return `Version ${info.latestVersion} is available.`;
@@ -63,34 +63,11 @@ export function AboutView(_props?: { onUpdate?: () => void }): Node {
                     { className: "wf-about-meta-grid" },
                     AboutMeta("Version", CURRENT_VERSION),
                     AboutMeta("Build", BUILD_ID),
-                    AboutMeta("Maintained by", REPO_OWNER),
-                    AboutMeta("License", "MIT")
-                ),
-                h(
-                    "div",
-                    { className: "wf-about-links" },
-                    h(
-                        "a",
-                        {
-                            href: `https://github.com/${REPO_OWNER}/${REPO_NAME}`,
-                            target: "_blank",
-                            rel: "noopener noreferrer",
-                            className: "wf-about-link"
-                        },
-                        GithubIcon({ size: 17 }),
-                        h("span", null, "GitHub"),
-                        ArrowUpRightIcon({ size: 15 })
-                    ),
-                    h(
-                        "a",
-                        {
-                            href: updateInfo.releaseUrl || RELEASES_URL,
-                            target: "_blank",
-                            rel: "noopener noreferrer",
-                            className: "wf-about-link"
-                        },
-                        h("span", null, "Releases"),
-                        ArrowUpRightIcon({ size: 15 })
+                    AboutMeta("Maintained by", "Mayuk XT", `https://github.com/${REPO_OWNER}`),
+                    AboutMeta(
+                        "License",
+                        "MIT",
+                        `https://github.com/${REPO_OWNER}/${REPO_NAME}/blob/main/LICENSE`
                     )
                 )
             )
@@ -173,12 +150,24 @@ export function AboutView(_props?: { onUpdate?: () => void }): Node {
     );
 }
 
-function AboutMeta(label: string, value: string): Node {
+function AboutMeta(label: string, value: string, href?: string): Node {
     return h(
         "div",
         { className: "wf-about-meta" },
         h("span", { className: "wf-about-meta-label" }, label),
-        h("span", { className: "wf-about-meta-value", title: value }, value)
+        href
+            ? h(
+                  "a",
+                  {
+                      href,
+                      target: "_blank",
+                      rel: "noopener noreferrer",
+                      className: "wf-about-meta-value wf-about-link"
+                  },
+                  h("span", null, value),
+                  ArrowUpRightIcon({ size: 14 })
+              )
+            : h("span", { className: "wf-about-meta-value", title: value }, value)
     );
 }
 

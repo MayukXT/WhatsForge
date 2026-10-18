@@ -47,6 +47,9 @@ const options = {
     // string, so it must be one self-contained expression with no imports and
     // nothing that assumes a module scope.
     legalComments: "none",
+    banner: {
+        js: `/*! Phosphor Icons (https://phosphoricons.com)\n${readFileSync(resolve(here, "../../assets/licenses/Phosphor-LICENSE.txt"), "utf8")}*/`
+    },
     minify: !dev,
     sourcemap: false,
     // Plugins import from "@whatsforge/core" rather than reaching into the tree,
