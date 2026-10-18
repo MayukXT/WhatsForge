@@ -1,6 +1,6 @@
 import { definePlugin } from "@whatsforge/core";
 import { isMessageBubble } from "../shared/safety";
-import { messageScroller } from "../shared/surfaces";
+import { messageScroller, rectInHost } from "../shared/surfaces";
 
 /**
  * Stops the message list moving under you while you are reading older messages.
@@ -73,7 +73,7 @@ export default definePlugin({
                 if (!isMessageBubble(row)) continue;
                 const rect = row.getBoundingClientRect();
                 if (rect.bottom > sc.getBoundingClientRect().top) {
-                    anchor = { row, id: row.dataset.id!, offset: rect.top - sc.getBoundingClientRect().top };
+                    anchor = { row, id: row.dataset.id!, offset: rectInHost(rect, sc).top - sc.scrollTop };
                     return;
                 }
             }
@@ -87,11 +87,7 @@ export default definePlugin({
                 anchor = undefined;
                 return;
             }
-            const want =
-                sc.scrollTop +
-                anchor.row.getBoundingClientRect().top -
-                sc.getBoundingClientRect().top -
-                anchor.offset;
+            const want = rectInHost(anchor.row.getBoundingClientRect(), sc).top - anchor.offset;
             // The 1px slack keeps this from fighting sub-pixel layout and from
             // re-entering through the scroll event our own write produces.
             if (Math.abs(sc.scrollTop - want) > 1) sc.scrollTop = want;

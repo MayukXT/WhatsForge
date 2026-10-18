@@ -1,7 +1,7 @@
 import { definePlugin, isRecentIncoming, type PluginContext, SCOPE_OPTIONS } from "@whatsforge/core";
 import { jidOf } from "../shared/safety";
 import { chatJidFromRow, chatModelFromRow, receiptChatRows, rectInHost } from "../shared/surfaces";
-import { type LocalReading, pendingMessageIds, startLocalReading } from "./local-reading";
+import { type LocalReading, pendingMentionIds, pendingMessageIds, startLocalReading } from "./local-reading";
 
 /**
  * Ghost Mode & Stealth.
@@ -86,7 +86,7 @@ export default definePlugin({
         keepUnreadAfterViewing: {
             type: "boolean",
             label: "Show locally read messages in yellow",
-            hint: "Green shows new unseen messages. Yellow shows messages read here with receipts held. Reading position is remembered locally.",
+            hint: "Reading through a message marks it and earlier messages locally. Green shows what remains; yellow shows receipts held. Your position is saved.",
             default: true,
             parent: "manualReadReceipts",
             when: values => values.manualReadReceipts === true
@@ -241,9 +241,9 @@ function hookReadReceipts(ctx: PluginContext, bindings: WeakMap<object, Set<stri
     const bound = bindings.get(unread) ?? new Set<string>();
     bindings.set(unread, bound);
 
-    // sendSeenDebounced is the one WhatsApp actually calls when you open a chat;
-    // the others are here because any of them reaching the socket sends a tick.
-    for (const method of ["sendSeen", "sendSeenDebounced", "markSeen"]) {
+    // markSeen applies incoming read-status sync; blocking it leaves this device
+    // stale after the phone reads a chat. Only the send actions emit receipts.
+    for (const method of ["sendSeen", "sendSeenDebounced"]) {
         if (typeof unread[method] !== "function" || bound.has(method)) continue;
         ctx.wrap(
             unread,
@@ -301,12 +301,12 @@ export async function sendManualReadReceipt(ctx: PluginContext, chatOrJid: unkno
 
     const target = chatActionTarget(ctx, chatOrJid);
     const jid = jidForChat(target) || jidForChat(chatOrJid);
-    if (!target || !jid) return false;
+    if (!target || !jid || manualSendTargets.has(jid)) return false;
     const args = readActionArgs(target);
     if (!args) return false;
 
     manualSendTargets.add(jid);
-    const observed = localReading?.().snapshot(jid) ?? [];
+    const observed = [...(localReading?.().snapshot(jid) ?? []), ...(localReading?.().mentions(jid) ?? [])];
     const before = (target as Record<string, unknown>).unreadCount;
     try {
         const result = (unread.sendSeen as (this: unknown, c: unknown) => unknown).call(unread, args);
@@ -340,11 +340,13 @@ function injectChatListMarkReadButtons(ctx: PluginContext, ledger: () => LocalRe
         const rows = receiptChatRows();
         const activeJid = activeChatJid(ctx);
         if (ctx.settings.manualReadReceipts !== true) {
-            document.querySelectorAll(".wf-local-count").forEach(badge => {
+            document.querySelectorAll(".wf-local-count, .wf-local-mention").forEach(badge => {
                 badge.remove();
             });
             document.querySelectorAll(".wf-reading-count").forEach(row => {
                 row.classList.remove("wf-reading-count");
+                row.removeAttribute("data-wf-reading-kind");
+                row.removeAttribute("data-wf-mention-kind");
             });
             document.querySelectorAll(".wf-mark-read-row-btn").forEach(button => {
                 button.remove();
@@ -373,8 +375,12 @@ function injectChatListMarkReadButtons(ctx: PluginContext, ledger: () => LocalRe
             // This keeps the list quiet and makes it impossible to mark the
             // wrong row after WhatsApp virtualizes or reorders the list.
             if (!unreadBadge || !inScope) {
-                row.querySelector(".wf-local-count")?.remove();
+                row.querySelectorAll(".wf-local-count, .wf-local-mention").forEach(badge => {
+                    badge.remove();
+                });
                 row.classList.remove("wf-reading-count");
+                delete row.dataset.wfReadingKind;
+                delete row.dataset.wfMentionKind;
                 row.querySelector(".wf-mark-read-row-btn")?.remove();
                 row.querySelector<HTMLElement>(".wf-mark-read-slot-host") &&
                     releaseActionHost(row.querySelector<HTMLElement>(".wf-mark-read-slot-host")!);
@@ -391,7 +397,13 @@ function injectChatListMarkReadButtons(ctx: PluginContext, ledger: () => LocalRe
                 nativeCount > 0 &&
                 ctx.settings.keepUnreadAfterViewing !== false
             ) {
-                if (model) ledger().reconcile(jid, nativeCount, pendingMessageIds(model));
+                const getters = ctx.alias("msgGetters") as Record<string, any> | undefined;
+                const pending = model ? pendingMessageIds(model, getters?.getIsUnreadType) : [];
+                const captured = model
+                    ? ledger().rememberMentions(jid, pendingMentionIds(model, pending))
+                    : false;
+                const reconciled = model ? ledger().reconcile(jid, nativeCount, pending) : false;
+                if (captured || reconciled) ledger().save();
                 const state = ledger().counts(jid, nativeCount);
                 let count = row.querySelector<HTMLElement>(".wf-local-count");
                 if (!count) {
@@ -407,11 +419,39 @@ function injectChatListMarkReadButtons(ctx: PluginContext, ledger: () => LocalRe
                     `${state.count} ${state.kind === "unseen" ? "messages not read locally" : "messages read locally; receipts not sent"}`
                 );
                 count.title = count.getAttribute("aria-label")!;
-                positionReceiptButton(count, unreadBadge, host);
                 row.classList.add("wf-reading-count");
+                row.dataset.wfReadingKind = state.kind;
+                const mentions = ledger().mentions(jid);
+                const heldMentions = new Set(ledger().snapshot(jid));
+                const mentionKind =
+                    mentions.length && mentions.every(id => heldMentions.has(id)) ? "held" : "unseen";
+                row.dataset.wfMentionKind = mentionKind;
+                const nativeMention = row.querySelector("[data-testid='icon-mentions']");
+                let mention = row.querySelector<HTMLElement>(".wf-local-mention");
+                if (mentions.length && !nativeMention) {
+                    if (!mention) {
+                        mention = document.createElement("span");
+                        mention.className = "wf-local-mention";
+                        mention.textContent = "@";
+                    }
+                    if (mention.parentElement !== host) host.insertBefore(mention, unreadBadge);
+                    const isHeld = mentionKind === "held";
+                    mention.dataset.kind = isHeld ? "held" : "unseen";
+                    mention.setAttribute(
+                        "aria-label",
+                        isHeld ? "Mention read locally; receipt not sent" : "Unread mention"
+                    );
+                    mention.title = mention.getAttribute("aria-label")!;
+                } else mention?.remove();
+                positionReceiptButton(count, unreadBadge, host);
             } else {
-                row.querySelector(".wf-local-count")?.remove();
+                if (nativeCount === 0 && ledger().reconcile(jid, 0)) ledger().save();
+                row.querySelectorAll(".wf-local-count, .wf-local-mention").forEach(badge => {
+                    badge.remove();
+                });
                 row.classList.remove("wf-reading-count");
+                delete row.dataset.wfReadingKind;
+                delete row.dataset.wfMentionKind;
             }
             if (ctx.settings.showInChatListRow !== true) {
                 row.querySelector(".wf-mark-read-row-btn")?.remove();
@@ -483,11 +523,13 @@ function injectChatListMarkReadButtons(ctx: PluginContext, ledger: () => LocalRe
     ctx.interval(scan, 1000);
     scan();
     ctx.dispose(() => {
-        document.querySelectorAll(".wf-local-count").forEach(badge => {
+        document.querySelectorAll(".wf-local-count, .wf-local-mention").forEach(badge => {
             badge.remove();
         });
         document.querySelectorAll(".wf-reading-count").forEach(row => {
             row.classList.remove("wf-reading-count");
+            row.removeAttribute("data-wf-reading-kind");
+            row.removeAttribute("data-wf-mention-kind");
         });
         document.querySelectorAll(".wf-mark-read-row-btn").forEach(button => {
             button.remove();
@@ -581,8 +623,17 @@ function injectStyles(ctx: PluginContext): void {
 .wf-mark-read-ready:focus-within [data-testid="icon-unread-count"],
 .wf-local-read [data-testid="icon-unread-count"] { visibility: hidden; }
 .wf-reading-count [data-testid="icon-unread-count"] { visibility: hidden; }
-.wf-local-count { position:absolute; box-sizing:border-box; display:inline-flex; align-items:center; justify-content:center; border-radius:999px; font-family:inherit; font-size:12px; font-weight:600; line-height:1; color:#092416; background:var(--unread-marker-background,#25d366); pointer-events:none; }
-.wf-local-count[data-kind="held"] { background:#f4c34e; color:#302400; }
+.wf-reading-count[data-wf-reading-kind="held"] [data-testid="cell-frame-primary-detail"],
+.wf-reading-count[data-wf-reading-kind="held"] [data-testid="chat-list-timestamp"],
+.wf-reading-count[data-wf-reading-kind="held"] [data-testid="chat-list-timestamp"] * { color:var(--wf-local-held,#f4c34e) !important; }
+.wf-reading-count[data-wf-reading-kind="unseen"] [data-testid="cell-frame-primary-detail"],
+.wf-reading-count[data-wf-reading-kind="unseen"] [data-testid="chat-list-timestamp"],
+.wf-reading-count[data-wf-reading-kind="unseen"] [data-testid="chat-list-timestamp"] * { color:var(--wf-local-unseen,#25d366) !important; }
+.wf-reading-count[data-wf-mention-kind="held"] [data-testid="icon-mentions"] { color:var(--wf-local-held,#f4c34e) !important; }
+.wf-local-count { position:absolute; box-sizing:border-box; display:inline-flex; align-items:center; justify-content:center; border-radius:999px; font-family:inherit; font-size:12px; font-weight:600; line-height:1; color:var(--wf-local-unseen-fg,#092416); background:var(--wf-local-unseen,#25d366); pointer-events:none; }
+.wf-local-count[data-kind="held"] { background:var(--wf-local-held,#f4c34e); color:var(--wf-local-held-fg,#302400); }
+.wf-local-mention { display:inline-flex; align-items:center; justify-content:center; width:20px; height:20px; margin-inline-end:4px; font:600 20px/1 system-ui,sans-serif; color:var(--unread-marker-background,#25d366); }
+.wf-local-mention[data-kind="held"] { color:var(--wf-local-held,#f4c34e); }
 .wf-mark-read-ready:focus-within .wf-local-count { visibility:hidden; }
 .wf-mark-read-row-btn svg { display:block; flex:none; width:18px; height:18px; pointer-events:none; }
 .wf-mark-read-row-btn:focus-visible { outline:2px solid var(--primary,#25d366); outline-offset:2px; }

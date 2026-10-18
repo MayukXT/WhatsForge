@@ -2,6 +2,7 @@ import { definePlugin, type PluginContext } from "@whatsforge/core";
 import { closeDialog, openDialog } from "../shared/dialog";
 import { inspectData } from "../shared/inspect-data";
 import { messageMenuAction } from "../shared/message-menu";
+import { findMessage } from "../shared/message-model";
 import { copyText } from "../shared/safety";
 
 /**
@@ -120,11 +121,7 @@ function extractMessagePayload(
     messageId: string,
     bubble: HTMLElement
 ): Record<string, unknown> {
-    const msgsModule = ctx.alias("messages");
-    const msgCollection = (msgsModule as Record<string, unknown> | undefined)?.MsgCollection;
-    const model = (msgCollection as { get?: (id: string) => Record<string, unknown> } | undefined)?.get?.(
-        messageId
-    );
+    const model = findMessage(ctx, messageId);
 
     if (model)
         return {

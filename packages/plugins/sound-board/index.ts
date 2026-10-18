@@ -742,11 +742,7 @@ function injectStyles(ctx: PluginContext): void {
 .wf-sound-options input { accent-color: var(--primary, #00a884); }
 .wf-sound-hint { margin: 10px 0 0; font-size: 12px; color: var(--text-muted, #667781); }
 
-/* The picker's own modal.
- *
- * These used to be the wf-wp-* classes, which only custom-wallpapers defines — so
- * with that plugin switched off this dialog rendered as unstyled markup dumped over
- * the chat. A plugin's UI has to stand up on its own. */
+/* The picker owns its styles so it works independently of other plugins. */
 .wf-sb-backdrop {
     position: fixed;
     inset: 0;
