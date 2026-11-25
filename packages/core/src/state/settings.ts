@@ -4,6 +4,12 @@
  * Persistent, reactive configuration engine for plugins, themes, and general mod settings.
  */
 import { log } from "../log";
+import {
+    flushHostStateSync,
+    hydrateFromHostState,
+    installHostStateUpdateListener,
+    notifyHostStateChanged
+} from "./host-bridge";
 import { type PreferenceBackup, preferenceBackup, preferenceWrites, writePreferences } from "./preferences";
 import { RETIRED_PLUGIN_IDS, removeRetiredData } from "./retired";
 
@@ -52,6 +58,7 @@ export interface WhatsForgeConfig {
 
 const STORAGE_KEY = "whatsforge.settings";
 const BACKUP_STORAGE_KEY = "whatsforge.settings.last-good";
+const PLUGIN_ID_MIGRATIONS: Record<string, string> = { "bypass-apc": "bypass-acp" };
 
 /**
  * A fresh tree every call.
@@ -111,7 +118,7 @@ function mergeStoredSettings(data: Partial<WhatsForgeConfig>): WhatsForgeConfig 
         if (typeof themes[key] === "string") mergedThemes[key] = themes[key];
     }
     if (typeof themes.bubbleRadius === "number" && Number.isFinite(themes.bubbleRadius)) {
-        mergedThemes.bubbleRadius = Math.min(32, Math.max(0, themes.bubbleRadius));
+        mergedThemes.bubbleRadius = Math.min(24, Math.max(0, themes.bubbleRadius));
     }
     const mergedGeneral = { ...base.general };
     for (const key of Object.keys(base.general) as Array<keyof GeneralSettings>) {
@@ -120,24 +127,21 @@ function mergeStoredSettings(data: Partial<WhatsForgeConfig>): WhatsForgeConfig 
     const mergedPlugins: PluginSettings = {};
     for (const [id, entry] of Object.entries(plugins)) {
         if (RETIRED_PLUGIN_IDS.has(id)) continue;
-        if (!/^[a-z0-9][a-z0-9-]*$/.test(id) || !entry || typeof entry !== "object" || Array.isArray(entry))
+        const targetId = PLUGIN_ID_MIGRATIONS[id] ?? id;
+        if (targetId !== id && Object.hasOwn(plugins, targetId)) continue;
+        if (
+            !/^[a-z0-9][a-z0-9-]*$/.test(targetId) ||
+            !entry ||
+            typeof entry !== "object" ||
+            Array.isArray(entry)
+        )
             continue;
         const config: PluginConfig = {};
         if (typeof entry.enabled === "boolean") config.enabled = entry.enabled;
         if (entry.options && typeof entry.options === "object" && !Array.isArray(entry.options)) {
             config.options = clone(entry.options);
         }
-        mergedPlugins[id] = config;
-    }
-
-    // 0.1.3's panel uses the true WhatsApp green as its default signal.
-    // Migrate the previous default so existing installs do not retain the
-    // blue-green wash after the visual system changes.
-    if (
-        typeof mergedThemes.accentColor === "string" &&
-        mergedThemes.accentColor.toLowerCase() === "#00a884"
-    ) {
-        mergedThemes.accentColor = base.themes.accentColor;
+        mergedPlugins[targetId] = config;
     }
 
     return {
@@ -169,7 +173,26 @@ class SettingsStore {
     private isPanelOpen: boolean = false;
 
     constructor() {
+        const hydration = hydrateFromHostState();
         this.state = this.load();
+        if (hydration.needsInitialUpload) {
+            queueMicrotask(() => {
+                flushHostStateSync(this.state);
+            });
+        }
+        installHostStateUpdateListener(() => {
+            this.state = this.load();
+            this.notify();
+        });
+    }
+
+    public reloadFromStorage(): void {
+        const hydration = hydrateFromHostState();
+        this.state = this.load();
+        if (hydration.needsInitialUpload) {
+            flushHostStateSync(this.state);
+        }
+        this.notify();
     }
 
     private load(): WhatsForgeConfig {
@@ -223,6 +246,7 @@ class SettingsStore {
         } catch (err) {
             log.error("settings", "failed to save settings to localStorage", err);
         }
+        notifyHostStateChanged(false, this.state);
         this.notify();
     }
 
@@ -326,6 +350,7 @@ class SettingsStore {
             this.state = next;
             if (typeof window !== "undefined" && typeof window.dispatchEvent === "function")
                 window.dispatchEvent(new Event("whatsforge:preferences-changed"));
+            notifyHostStateChanged(true, this.state);
             this.notify();
             return true;
         } catch (err) {
@@ -348,6 +373,7 @@ class SettingsStore {
         this.state = next;
         if (typeof window !== "undefined" && typeof window.dispatchEvent === "function")
             window.dispatchEvent(new Event("whatsforge:preferences-changed"));
+        notifyHostStateChanged(true, this.state);
         this.notify();
         return true;
     }

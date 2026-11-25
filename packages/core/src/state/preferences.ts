@@ -1,27 +1,31 @@
 /** Portable preferences. Captured history, audio bytes and local reading stay device-local. */
 import { RETIRED_PREFERENCE_KEYS } from "./retired";
 
-const KEYS = ["whatsforge.custom_sounds", "whatsforge.ignored_users"] as const;
+const KEYS = ["whatsforge.custom_sounds", "whatsforge.ignored_users", "whatsforge.focus_schedules"] as const;
+export const PORTABLE_PREFERENCE_KEYS = KEYS;
 type Key = (typeof KEYS)[number];
 export type PreferenceBackup = { version: 1; values: Partial<Record<Key, unknown>>; warnings?: string[] };
 const jid = /^[A-Za-z0-9._:-]+@[A-Za-z0-9._:-]+$/;
 
 function valid(key: Key, value: unknown): boolean {
+    if (key === "whatsforge.focus_schedules") {
+        return Array.isArray(value) && value.length <= 200;
+    }
     if (key === "whatsforge.ignored_users")
         return (
             Array.isArray(value) &&
-            value.length <= 500 &&
+            value.length <= 5000 &&
             value.every(id => typeof id === "string" && jid.test(id))
         );
     if (!value || typeof value !== "object" || Array.isArray(value)) return false;
     const entries = Object.entries(value);
     return (
-        entries.length <= 500 &&
+        entries.length <= 5000 &&
         entries.every(
             ([id, setting]) =>
                 jid.test(id) &&
                 typeof setting === "string" &&
-                /^(whatsapp-default|marimba|pop|bell|pulse|harp|asset:[a-z0-9-]+)$/.test(setting)
+                /^(whatsapp-default|marimba|pop|bell|pulse|harp|asset:[A-Za-z0-9:_-]{1,58})$/.test(setting)
         )
     );
 }
