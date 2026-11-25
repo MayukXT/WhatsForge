@@ -8,7 +8,7 @@ use std::process::Command;
 
 use anyhow::{bail, Context, Result};
 
-use crate::{log, paths, policy, reg, win};
+use crate::{log, paths, policy, reg, startup, win};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -55,17 +55,28 @@ pub fn place_files(dir: &Path) -> Result<()> {
     write(paths::core_js_in(dir), CORE_JS).context("could not write the core bundle")?;
     write(paths::core_id_in(dir), CORE_BUILD_ID).context("could not write the core build id")?;
     write(paths::icon_in(dir), ICON).context("could not write the icon")?;
+    if let Err(err) = crate::plugins::ensure_default_seeded() {
+        log::warn("install", format!("could not seed plugins folder: {err:#}"));
+    }
     Ok(())
 }
 
-pub fn set_autostart(dir: &Path, enabled: bool) -> Result<()> {
+pub fn set_autostart_with_boot(dir: &Path, enabled: bool, boot_whatsapp: bool) -> Result<()> {
     let key = reg::Key::create(paths::RUN_KEY).context("could not open the startup list")?;
     if !enabled {
         return key.delete_value(paths::RUN_VALUE);
     }
     // Quoted because the path contains spaces on plenty of machines.
-    let command = format!("\"{}\" --loader", paths::exe_in(dir).display());
+    let command = if boot_whatsapp {
+        format!("\"{}\" --loader --boot", paths::exe_in(dir).display())
+    } else {
+        format!("\"{}\" --loader", paths::exe_in(dir).display())
+    };
     key.set_string(paths::RUN_VALUE, &command)
+}
+
+pub fn set_autostart(dir: &Path, enabled: bool) -> Result<()> {
+    set_autostart_with_boot(dir, enabled, false)
 }
 
 pub fn autostart_enabled() -> bool {
@@ -113,6 +124,7 @@ fn estimated_kb(dir: &Path) -> u32 {
 pub struct Options {
     pub dir: PathBuf,
     pub autostart: bool,
+    pub manage_whatsapp_startup: bool,
     pub shortcut: bool,
 }
 
@@ -120,7 +132,17 @@ pub struct Options {
 /// elevation. The policy write is the caller's job: it has to be able to report
 /// a declined UAC prompt in its own words.
 pub fn finish(options: &Options) -> Result<()> {
-    set_autostart(&options.dir, options.autostart)?;
+    if options.manage_whatsapp_startup {
+        startup::set_managed_startup(&options.dir, true)?;
+    } else {
+        if let Err(err) = startup::set_managed_startup(&options.dir, false) {
+            log::warn(
+                "install",
+                format!("could not clear managed WhatsApp startup: {err:#}"),
+            );
+        }
+        set_autostart(&options.dir, options.autostart)?;
+    }
 
     if options.shortcut {
         let lnk = paths::start_menu_shortcut();
@@ -146,7 +168,8 @@ pub fn finish(options: &Options) -> Result<()> {
         installed_at: win::timestamp(),
         dir: options.dir.display().to_string(),
         core_build_id: CORE_BUILD_ID.to_string(),
-        autostart: options.autostart,
+        autostart: options.autostart || options.manage_whatsapp_startup,
+        manage_whatsapp_startup: options.manage_whatsapp_startup,
     };
     write(
         paths::record_in(&options.dir),
@@ -165,6 +188,16 @@ pub fn start_loader(dir: &Path) -> Result<()> {
         .creation_flags(CREATE_NO_WINDOW | 0x0000_0008 /* DETACHED_PROCESS */)
         .spawn()
         .context("could not start the WhatsForge loader")?;
+    Ok(())
+}
+
+/// Starts the resident loader in boot-coordination mode, detached.
+pub fn start_loader_boot(dir: &Path) -> Result<()> {
+    Command::new(paths::exe_in(dir))
+        .args(["--loader", "--boot"])
+        .creation_flags(CREATE_NO_WINDOW | 0x0000_0008 /* DETACHED_PROCESS */)
+        .spawn()
+        .context("could not start the WhatsForge boot loader")?;
     Ok(())
 }
 
@@ -193,6 +226,7 @@ pub fn uninstall(dir: &Path, remove_hook: bool) -> Result<()> {
         policy::remove().context("could not remove the WebView2 debugging switches")?;
     }
 
+    startup::cleanup_on_uninstall();
     let _ = set_autostart(dir, false);
     let _ = std::fs::remove_file(paths::start_menu_shortcut());
     let _ = reg::delete_tree(paths::UNINSTALL_KEY);

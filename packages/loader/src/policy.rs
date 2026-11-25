@@ -63,9 +63,9 @@ pub fn status() -> Status {
 
 /// Adds our switches, preserving anything already in the value.
 ///
-/// Another tool may legitimately own this value — the predecessor project wrote
-/// it too. Clobbering it would break whatever that tool does, so ours are
-/// appended and, on removal, only ours are taken back out.
+/// Another tool may legitimately own this value. Clobbering it would break
+/// whatever that tool does, so ours are appended and, on removal, only ours
+/// are taken back out.
 pub fn apply() -> Result<()> {
     let key = reg::Key::create(KEY).context(
         "could not write the WebView2 policy key — this step needs administrator rights",

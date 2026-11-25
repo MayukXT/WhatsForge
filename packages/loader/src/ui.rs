@@ -22,7 +22,7 @@ use wry::WebViewBuilder;
 
 use crate::install::{self, Options};
 use crate::win::Elevation;
-use crate::{log, paths, policy, whatsapp, win};
+use crate::{log, paths, policy, startup, whatsapp, win};
 
 const INDEX: &str = include_str!("ui/index.html");
 const LOGO: &str = include_str!(concat!(env!("OUT_DIR"), "/logo.b64"));
@@ -94,6 +94,7 @@ enum Restart {
 struct App {
     dir: PathBuf,
     autostart: bool,
+    managed_startup: bool,
     page: Page,
     steps: Vec<Step>,
     error: Option<String>,
@@ -113,13 +114,12 @@ impl App {
     fn new(start: &Start) -> App {
         let wa = whatsapp::state();
         let installed = paths::installed_dir();
-        let page = if !wa.installed {
+        let page = if matches!(start, Start::Uninstall) && installed.is_some() {
+            Page::Remove
+        } else if !wa.installed {
             Page::Blocked
         } else if installed.is_some() {
-            match start {
-                Start::Uninstall => Page::Remove,
-                Start::Auto => Page::Installed,
-            }
+            Page::Installed
         } else {
             Page::Ready
         };
@@ -127,6 +127,11 @@ impl App {
         App {
             dir: installed.clone().unwrap_or_else(paths::default_install_dir),
             autostart: installed.is_none() || install::autostart_enabled(),
+            managed_startup: if installed.is_some() {
+                startup::managed_startup_enabled()
+            } else {
+                true
+            },
             page,
             steps: Vec::new(),
             error: None,
@@ -228,21 +233,31 @@ impl App {
                     "facts": self.facts(),
                     "dir": self.dir.display().to_string(),
                     "autostart": self.autostart,
+                    "managedStartup": self.managed_startup,
+                    "error": self.error,
                     "go": button("Install", "install")
                 }),
             ),
-            Page::Installed => (
-                "installed",
-                json!({
-                    "dir": self.dir.display().to_string(),
-                    "facts": self.installed_facts(),
-                    "autostart": install::autostart_enabled(),
-                    "error": self.error,
-                    "left": danger("Uninstall", "uninstall"),
-                    "alt": button("Repair", "repair"),
-                    "go": button("Close", "close")
-                }),
-            ),
+            Page::Installed => {
+                let record = self.installed.as_deref().and_then(paths::read_record);
+                let is_upgrade = record.as_ref().is_some_and(|r| {
+                    crate::ota::is_newer_version(env!("CARGO_PKG_VERSION"), &r.version)
+                });
+                let alt_label = if is_upgrade { "Update" } else { "Repair" };
+                (
+                    "installed",
+                    json!({
+                        "dir": self.dir.display().to_string(),
+                        "facts": self.installed_facts(),
+                        "autostart": install::autostart_enabled(),
+                        "managedStartup": startup::managed_startup_enabled(),
+                        "error": self.error,
+                        "left": danger("Uninstall", "uninstall"),
+                        "alt": button(alt_label, "repair"),
+                        "go": button("Close", "close")
+                    }),
+                )
+            }
             Page::Remove => (
                 "remove",
                 json!({
@@ -425,12 +440,51 @@ fn show(start: Start) -> anyhow::Result<()> {
                     }
                     "autostart" => {
                         app.autostart = value.as_bool().unwrap_or(true);
+                        if !app.autostart {
+                            app.managed_startup = false;
+                        }
                         // Once installed the checkbox is a live setting, not a plan.
-                        if let Some(dir) = app.installed.clone() {
-                            if let Err(err) = install::set_autostart(&dir, app.autostart) {
+                        if let Some(dir) = &app.installed {
+                            app.error = None;
+                            let outcome = if !app.autostart {
+                                startup::set_managed_startup(dir, false)
+                                    .and_then(|()| install::set_autostart(dir, false))
+                            } else {
+                                install::set_autostart_with_boot(dir, true, app.managed_startup)
+                            };
+                            if let Err(err) = outcome {
                                 log::warn("ui", format!("could not change the startup entry: {err:#}"));
+                                app.autostart = install::autostart_enabled();
+                                app.managed_startup = startup::managed_startup_enabled();
+                                app.error = Some("Windows could not save the WhatsForge sign-in setting.".into());
+                            }
+                            push(&app);
+                        } else {
+                            push(&app);
+                        }
+                    }
+                    "managed-startup" => {
+                        app.managed_startup = value.as_bool().unwrap_or(false);
+                        if app.managed_startup {
+                            app.autostart = true;
+                        }
+                        if let Some(dir) = &app.installed {
+                            app.error = None;
+                            if let Err(err) = startup::set_managed_startup(dir, app.managed_startup) {
+                                log::warn("ui", format!("could not change managed WhatsApp startup: {err:#}"));
+                                app.managed_startup = startup::managed_startup_enabled();
+                                app.autostart = install::autostart_enabled();
+                                app.error = Some("Windows could not save the managed WhatsApp startup setting.".into());
                             }
                         }
+                        push(&app);
+                    }
+                    "startup-settings" => {
+                        app.error = win::shell_open("ms-settings:startupapps").err().map(|err| {
+                            log::warn("ui", format!("could not open Windows startup settings: {err:#}"));
+                            "Open Windows Settings → Apps → Startup to manage WhatsApp.".into()
+                        });
+                        push(&app);
                     }
                     "change-folder" => {
                         // Not opened here: a modal dialog inside the IPC callback
@@ -447,7 +501,7 @@ fn show(start: Start) -> anyhow::Result<()> {
                             .map(|(id, name)| Step { id, name, mark: "pending", detail: String::new() })
                             .collect();
                         push(&app);
-                        spawn_install(proxy.clone(), app.dir.clone(), app.autostart);
+                        spawn_install(proxy.clone(), app.dir.clone(), app.autostart, app.managed_startup);
                     }
                     "uninstall" => {
                         app.page = Page::Remove;
@@ -639,7 +693,12 @@ fn centre(window: &tao::window::Window) {
     ));
 }
 
-fn spawn_install(proxy: EventLoopProxy<Wake>, dir: PathBuf, autostart: bool) {
+fn spawn_install(
+    proxy: EventLoopProxy<Wake>,
+    dir: PathBuf,
+    autostart: bool,
+    manage_whatsapp_startup: bool,
+) {
     std::thread::spawn(move || {
         win::com_init();
         let step = |id: &'static str, mark: &'static str, detail: &str| {
@@ -681,11 +740,26 @@ fn spawn_install(proxy: EventLoopProxy<Wake>, dir: PathBuf, autostart: bool) {
         }
 
         step("startup", "busy", "");
-        let options = Options { dir: dir.clone(), autostart, shortcut: true };
+        let options = Options {
+            dir: dir.clone(),
+            autostart,
+            manage_whatsapp_startup,
+            shortcut: true,
+        };
         if let Err(err) = install::finish(&options) {
             fail!("startup", format!("{err:#}"));
         }
-        step("startup", "ok", if autostart { "on" } else { "off" });
+        step(
+            "startup",
+            "ok",
+            if manage_whatsapp_startup {
+                "manages WhatsApp"
+            } else if autostart {
+                "on"
+            } else {
+                "off"
+            },
+        );
 
         step("start", "busy", "");
         match install::start_loader(&dir) {

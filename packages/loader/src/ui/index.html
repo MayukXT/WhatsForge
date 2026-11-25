@@ -199,7 +199,10 @@ button:active:not(:disabled) { transform: scale(0.97); }
 #close { width: 34px; height: 28px; padding: 0; color: var(--muted-foreground); font-size: 14px; }
 #close:hover { background: var(--muted); color: var(--foreground); }
 
-.check { display: flex; gap: 10px; align-items: center; margin: 16px 0 0; cursor: pointer; }
+.startup-controls { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: 8px; margin-top: 16px; }
+.startup-managed { margin-top: 10px; }
+.startup-hint { margin: 4px 0 0 26px; font-size: 12px; color: var(--muted-foreground); }
+.check { display: flex; gap: 10px; align-items: center; cursor: pointer; }
 .check input {
     appearance: none;
     flex: 0 0 auto;
@@ -338,10 +341,6 @@ section[hidden], button[hidden], div[hidden] { display: none; }
             </div>
         </div>
 
-        <label class="check">
-            <input type="checkbox" id="autostart" checked>
-            <span>Start when I sign in</span>
-        </label>
     </section>
 
     <!-- 2. Working -->
@@ -384,11 +383,6 @@ section[hidden], button[hidden], div[hidden] { display: none; }
             <span class="label">Installed in</span>
             <div class="path" id="installed-dir"></div>
         </div>
-        <label class="check">
-            <input type="checkbox" id="autostart2">
-            <span>Start when I sign in</span>
-        </label>
-        <div class="alert" id="installed-error" hidden></div>
     </section>
 
     <!-- 6. Uninstall confirmation -->
@@ -407,6 +401,23 @@ section[hidden], button[hidden], div[hidden] { display: none; }
         <h2>WhatsApp Desktop is not installed</h2>
         <p class="lede">Install it from the Microsoft Store, sign in once, then run this again.</p>
     </section>
+    <div id="startup-options" hidden>
+        <div class="startup-controls">
+            <label class="check">
+                <input type="checkbox" id="autostart">
+                <span>Start WhatsForge when I sign in</span>
+            </label>
+            <button type="button" class="outline sm" data-action="startup-settings">Windows startup apps</button>
+        </div>
+        <div class="startup-managed">
+            <label class="check">
+                <input type="checkbox" id="managed-startup">
+                <span>Start WhatsApp through WhatsForge at sign-in <strong>(Please keep this enabled)</strong></span>
+            </label>
+            <p class="startup-hint" id="managed-startup-hint">Vital for automatic sign-in startup: disables WhatsApp's own auto-start and background push wakeups so WhatsForge starts first and opens WhatsApp afterward.</p>
+        </div>
+        <div class="alert" id="setup-error" role="alert" hidden></div>
+    </div>
     </div>
 </main>
 
@@ -510,10 +521,17 @@ function render(model) {
     setup(alt, model.alt);
     setup(go, model.go);
 
+    const showStartup = model.page === "ready" || model.page === "installed";
+    $("startup-options").hidden = !showStartup;
+    if (showStartup) {
+        $("autostart").checked = model.autostart;
+        $("managed-startup").checked = !!model.managedStartup;
+        $("setup-error").textContent = model.error ?? "";
+        $("setup-error").hidden = !model.error;
+    }
     if (model.page === "ready") {
         rows($("facts"), model.facts, fresh);
         $("dir").textContent = model.dir;
-        $("autostart").checked = model.autostart;
     }
 
     if (model.page === "work") {
@@ -532,9 +550,6 @@ function render(model) {
     if (model.page === "installed") {
         rows($("installed-facts"), model.facts, fresh);
         $("installed-dir").textContent = model.dir;
-        $("autostart2").checked = model.autostart;
-        $("installed-error").textContent = model.error ?? "";
-        $("installed-error").hidden = !model.error;
     }
 }
 
@@ -546,7 +561,7 @@ document.addEventListener("click", event => {
 $("close").addEventListener("click", () => send("close"));
 $("change").addEventListener("click", () => send("change-folder"));
 $("autostart").addEventListener("change", e => send("autostart", e.target.checked));
-$("autostart2").addEventListener("change", e => send("autostart", e.target.checked));
+$("managed-startup").addEventListener("change", e => send("managed-startup", e.target.checked));
 
 // A frameless window still has to behave like a window: the header drags it,
 // Escape closes it. The brand block drags too — it is dead space otherwise.

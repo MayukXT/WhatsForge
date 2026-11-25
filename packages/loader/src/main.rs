@@ -1,37 +1,49 @@
-// WhatsForge — one binary, four jobs:
+// WhatsForge — one self-contained executable for setup, resident injection,
+// service diagnostics, and updates:
 //
-//   whatsforge.exe                 the installer window (what people double-click)
-//   whatsforge.exe --loader        the resident tray process that keeps the core injected
-//   whatsforge.exe --apply-hook    the elevated one-liner that writes the WebView2 policy
-//   whatsforge.exe --remove-hook   and the one that takes it back out
-//   whatsforge.exe --doctor        what is installed, what is running, what is wrong
+//   whatsforge.exe                      installer / repair / uninstall GUI
+//   whatsforge.exe --loader [--boot]    resident tray process keeping core injected
+//   whatsforge.exe --managed-startup=.. toggle managed WhatsApp sign-in startup order
+//   whatsforge.exe --apply-hook / --remove-hook
+//                                       elevated helper writing/removing WebView2 flags
+//   whatsforge.exe --apply-ota ...      background update swap after installer exit
+//   whatsforge.exe --doctor             print install, startup, and injection diagnostics
 //
-// Shipping one executable instead of two means the installed copy is byte for
-// byte the file that was downloaded, and there is no second binary to embed,
-// version-skew or forget to update.
+// Shipping one executable means the installed binary is byte for byte the
+// downloaded setup program, avoiding extra embedded binaries or version skew.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod attach;
 mod cdp;
+mod discord_rpc;
 mod install;
 mod log;
+mod ota;
 mod paths;
+mod plugins;
 mod policy;
 mod reg;
+mod rewind_vault;
+mod sha256;
+mod startup;
+mod state;
 mod tray;
 mod ui;
 mod whatsapp;
 mod win;
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 const USAGE: &str = "\
 WhatsForge — plugins for WhatsApp Desktop
 
-  whatsforge                 open the installer
-  whatsforge --loader        run the loader in the tray (started for you at sign-in)
-  whatsforge --uninstall     open the installer on the uninstall page
-  whatsforge --doctor        print what is installed and what is running
+  whatsforge                      open the installer
+  whatsforge --loader [--boot]    run the loader in the tray (--boot starts WhatsApp after attach arms)
+  whatsforge --managed-startup=on|off
+                                  toggle managed WhatsApp sign-in startup order
+  whatsforge --uninstall          open the installer on the uninstall page
+  whatsforge --doctor             print what is installed and what is running
   whatsforge --version
 
   --apply-hook / --remove-hook
@@ -46,9 +58,45 @@ fn main() -> ExitCode {
     match flag {
         "" => ui::run(ui::Start::Auto),
         "--uninstall" => ui::run(ui::Start::Uninstall),
-        "--loader" => console_free(tray::run()),
+        "--loader" => {
+            let boot_mode = args.iter().skip(1).any(|arg| arg == "--boot");
+            console_free(tray::run(boot_mode))
+        }
+        "--boot-kickoff" => {
+            let dir = paths::installed_dir()
+                .or_else(|| std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())))
+                .unwrap_or_else(paths::default_install_dir);
+            let _ = install::start_loader_boot(&dir);
+            ExitCode::SUCCESS
+        }
+        "--managed-startup=on" | "--managed-startup=off" => {
+            win::attach_console();
+            log::to_file(paths::log_path());
+            let enabled = flag.ends_with("=on");
+            let dir = paths::installed_dir().unwrap_or_else(paths::default_install_dir);
+            match startup::set_managed_startup(&dir, enabled) {
+                Ok(()) => {
+                    println!(
+                        "Managed WhatsApp startup {}.",
+                        if enabled { "enabled" } else { "disabled" }
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("could not update managed startup: {err:#}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         "--apply-hook" => hook(true),
         "--remove-hook" => hook(false),
+        "--apply-ota" => {
+            log::to_file(paths::log_path());
+            let dir = args.get(1).map(PathBuf::from).unwrap_or_else(paths::default_install_dir);
+            let staged = args.get(2).map(PathBuf::from).unwrap_or_default();
+            let old_pid: u32 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(0);
+            console_free(ota::apply_ota(&dir, &staged, old_pid))
+        }
         "--doctor" => {
             win::attach_console();
             doctor();
@@ -124,6 +172,17 @@ fn doctor() {
         println!("  installed core       {}", record.core_build_id);
     }
     println!("  starts at sign-in    {}", yes_no(install::autostart_enabled()));
+    println!(
+        "  manages WhatsApp boot {}",
+        yes_no(startup::managed_startup_enabled())
+    );
+    let fast_label = match (startup::boot_task_installed(), startup::run_once_armed()) {
+        (true, true) => "task + RunOnce",
+        (true, false) => "task",
+        (false, true) => "RunOnce",
+        (false, false) => "Run only",
+    };
+    println!("  fast logon trigger   {}", fast_label);
     println!("  loader running       {}", yes_no(win::is_claimed(paths::LOADER_MUTEX)));
     println!("  log                  {}", paths::log_path().display());
 
@@ -132,6 +191,29 @@ fn doctor() {
     println!("  installed            {}", yes_no(wa.installed));
     println!("  version              {}", wa.version.unwrap_or_else(|| "unknown".into()));
     println!("  running              {}", yes_no(wa.running));
+    println!(
+        "  own Windows startup  {}",
+        match (
+            startup::whatsapp_autostart_state(),
+            startup::managed_startup_enabled()
+        ) {
+            (startup::WhatsAppStartupState::Disabled, true) => "disabled (managed by WhatsForge)",
+            (startup::WhatsAppStartupState::Disabled, false) => "disabled",
+            (startup::WhatsAppStartupState::Enabled, _) => "enabled",
+            (startup::WhatsAppStartupState::Unknown, _) => "unknown",
+        }
+    );
+    println!(
+        "  background sync/push {}",
+        match (
+            startup::whatsapp_background_state(),
+            startup::managed_startup_enabled()
+        ) {
+            (startup::WhatsAppBackgroundState::Disabled, true) => "disabled (managed by WhatsForge)",
+            (startup::WhatsAppBackgroundState::Disabled, false) => "disabled",
+            (startup::WhatsAppBackgroundState::Enabled, _) => "enabled",
+        }
+    );
     println!(
         "  debugging switches   {}",
         match policy::status() {
