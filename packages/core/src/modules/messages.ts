@@ -1,11 +1,9 @@
 /**
  * Message events, without WA-JS.
  *
- * Three plugins were listening on `window.WPP` — WA-JS's global. WhatsForge never
- * loads WA-JS and never will (it rewrites WhatsApp's webpack registry and broke
- * outgoing sends in the predecessor), so `WPP` is always undefined and all three
- * silently captured nothing. This is the same capability off WhatsApp's own
- * collection instead.
+ * WhatsForge never loads WA-JS (it rewrites WhatsApp's webpack registry and
+ * can interfere with outgoing sends). Instead, it attaches directly to WhatsApp's
+ * own collection events.
  *
  * `MsgCollection` is a Backbone-style collection, so it emits `add` and
  * `change:<attribute>`. The attribute names below were read off a live model on
@@ -40,9 +38,9 @@ const SIGNALS: Record<MessageEvent, readonly string[]> = {
     revoked: ["change:revokeTimestamp", "change:revokeSender", "change:type"]
 };
 
-function collection(): Emitter | undefined {
-    const found = resolve({ alias: "messages" });
-    const store = found.exports?.MsgCollection ?? found.exports?.default ?? found.exports;
+function collection(moduleExports?: Record<string, unknown>): Emitter | undefined {
+    const exports = moduleExports ?? resolve({ alias: "messages" }).exports;
+    const store = exports?.MsgCollection ?? exports?.default ?? exports;
     const candidate = store as Emitter | undefined;
     if (!candidate || typeof candidate.on !== "function") return undefined;
     return candidate;
@@ -111,9 +109,10 @@ function keyString(id: object): string | undefined {
  */
 export function onMessage(
     event: MessageEvent,
-    handler: (msg: MessageLike) => void
+    handler: (msg: MessageLike) => void,
+    moduleExports?: Record<string, unknown>
 ): (() => void) | undefined {
-    const store = collection();
+    const store = collection(moduleExports);
     if (!store) {
         log.debug("messages", `no message collection — "${event}" listeners will not fire`);
         return undefined;

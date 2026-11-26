@@ -23,6 +23,8 @@ export type Wrapper = (original: (...args: unknown[]) => unknown, ...args: unkno
 export interface HookHandle {
     readonly owner: string;
     readonly label: string;
+    /** False for refused or removed hooks. */
+    readonly active: boolean;
     /** Idempotent. Removes only this hook, leaving any others on the same function. */
     unhook(): void;
 }
@@ -54,12 +56,12 @@ const dispatchSamples = new Array<number>(TIMING_LIMIT);
 let dispatchSampleCount = 0;
 let dispatchSampleCursor = 0;
 let lastDispatchSample = 0;
+let sampleTick = 0;
 
-function clock(): number {
-    return typeof performance !== "undefined" && typeof performance.now === "function"
-        ? performance.now()
-        : Date.now();
-}
+const clock: () => number =
+    typeof performance !== "undefined" && typeof performance.now === "function"
+        ? () => performance.now()
+        : () => Date.now();
 
 function recordDispatchSample(milliseconds: number): void {
     if (!Number.isFinite(milliseconds)) return;
@@ -85,7 +87,8 @@ function invoke(hook: Hook, inner: AnyFn, thisArg: unknown, args: unknown[]): un
     let result: unknown;
     let hostThrew = false;
     let hostError: unknown;
-    const started = clock();
+    const sampled = dispatchSampleCount < 64 || (++sampleTick & 7) === 0;
+    const started = sampled ? clock() : 0;
 
     const original = function (this: unknown, ...passed: unknown[]) {
         reached = true;
@@ -103,18 +106,32 @@ function invoke(hook: Hook, inner: AnyFn, thisArg: unknown, args: unknown[]): un
     };
 
     try {
-        return (hook.wrapper as AnyFn).apply(thisArg, [original, ...args]);
+        const wrapper = hook.wrapper as AnyFn;
+        switch (args.length) {
+            case 0:
+                return wrapper.call(thisArg, original);
+            case 1:
+                return wrapper.call(thisArg, original, args[0]);
+            case 2:
+                return wrapper.call(thisArg, original, args[0], args[1]);
+            case 3:
+                return wrapper.call(thisArg, original, args[0], args[1], args[2]);
+            default:
+                return wrapper.apply(thisArg, [original, ...args]);
+        }
     } catch (err) {
         if (hostThrew) throw hostError;
         log.error("hooks", `${hook.owner} wrapping ${hook.label}`, err);
         if (DEV) throw err;
         return reached ? result : inner.apply(thisArg, args);
     } finally {
-        // This is deliberately named dispatch latency rather than WhatsApp
-        // slowdown: the sample includes the host function when a plugin calls
-        // through. It is a useful health signal, not a claim about total app
-        // performance.
-        recordDispatchSample(clock() - started);
+        if (sampled) {
+            // This is deliberately named dispatch latency rather than WhatsApp
+            // slowdown: the sample includes the host function when a plugin calls
+            // through. It is a useful health signal, not a claim about total app
+            // performance.
+            recordDispatchSample(clock() - started);
+        }
     }
 }
 
@@ -221,7 +238,7 @@ export function wrap(
     const site = siteFor(target, key);
     // Refusals are logged, not thrown: one unhookable function should not stop a
     // plugin from installing the rest of its hooks.
-    if (!site) return { owner, label, unhook: () => undefined };
+    if (!site) return { owner, label, active: false, unhook: () => undefined };
 
     const hook: Hook = { owner, label, wrapper };
     site.hooks.push(hook);
@@ -232,6 +249,9 @@ export function wrap(
     return {
         owner,
         label,
+        get active() {
+            return site.hooks.includes(hook);
+        },
         unhook() {
             if (!live) return;
             live = false;

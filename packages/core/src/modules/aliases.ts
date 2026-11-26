@@ -33,12 +33,26 @@ export const ALIASES: Readonly<Record<string, string>> = {
     messages: "WAWebMsgCollection",
     msgGetters: "WAWebMsgGetters",
     msgKey: "WAWebMsgKey",
+    msgBridgeApi: "WAWebMsgBridgeApi",
+    lidMigration: "WAWebLidMigrationUtils",
+    renderableMsgProcess: "WAWebMessageProcessRenderable",
+    filterAndReplaceMessages: "WAWebApiFilterAndReplaceMessages",
+    msgProcessorCache: "WAWebMessageProcessorCache",
+    storeMsgs: "WAWebStoreMsgs",
+    dbProcessRevokeMsgs: "WAWebDBProcessRevokeMsgs",
+    dbProcessEditMsgs: "WAWebDBProcessEditProtocolMsgs",
+    dbMsgUtils: "WAWebDBMsgUtils",
+    offlineDelivery: "WAWebEventsWaitForOfflineDeliveryEnd",
     // Holds addAndSendMsgToChat — the outgoing send path. Wrapping anything in
     // here is a ban-risk surface and needs the messages:send permission.
     sendMessage: "WAWebSendMsgChatAction",
     revokeMessage: "WAWebRevokeMsgAction",
     downloads: "WAWebDownloadManager",
     downloadData: "WAWebFileSaverDownloadData",
+    mediaBlobCache: "WAWebMediaInMemoryBlobCache",
+    mediaStore: "WAWebMediaStore",
+    mediaStorage: "WAWebMediaStorage",
+    mmsMediaTypes: "WAWebMmsMediaTypes",
     windowsMediaFiles: "WAWebWindowsMediaFilesHelpers",
     messageAssociations: "WAWebMessageAssociationUIUtils",
     preferredMedia: "WAWebDualUploadsPreferredMsg",
@@ -57,8 +71,8 @@ export const ALIASES: Readonly<Record<string, string>> = {
     unreadActions: "WAWebUpdateUnreadChatAction",
 
     // UI. WhatsApp's own React and the design-system components core renders
-    // with; see packages/core/src/ui/. These modules export the component as the
-    // whole module rather than a named export.
+    // with; see packages/core/src/ui/. These may export the component directly
+    // or under default; the public component() resolver supports both.
     react: "react",
     reactDom: "ReactDOM",
     menuBarItem: "WDSMenuBarItem.react",

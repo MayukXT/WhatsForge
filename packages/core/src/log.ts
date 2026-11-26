@@ -9,14 +9,24 @@ const STYLE = "background:#1b1e20;color:#25d366;border-radius:999px;font-weight:
 export type LogLevel = "info" | "warn" | "error" | "debug";
 
 export interface LogEntry {
+    readonly id: number;
     readonly time: number;
     readonly level: LogLevel;
     readonly scope: string;
     readonly message: string;
 }
 
-const HISTORY_LIMIT = 80;
+export const LOG_HISTORY_LIMIT = 80;
 const history: LogEntry[] = [];
+let nextId = 0;
+const listeners = new Set<() => void>();
+
+export function subscribeLogs(listener: () => void): () => void {
+    listeners.add(listener);
+    return () => {
+        listeners.delete(listener);
+    };
+}
 
 const con = {
     log: console.log.bind(console),
@@ -37,20 +47,26 @@ function printable(value: unknown): string {
     }
 }
 
-function emit(method: "log" | "warn" | "error", scope: string, args: unknown[]) {
-    const level: LogLevel = method === "log" ? "info" : method;
+function emit(level: LogLevel, scope: string, args: unknown[]) {
     history.push({
+        id: ++nextId,
         time: Date.now(),
         level,
         scope,
         message: args.map(printable).join(" ").slice(0, 320)
     });
-    if (history.length > HISTORY_LIMIT) history.splice(0, history.length - HISTORY_LIMIT);
+    if (history.length > LOG_HISTORY_LIMIT) history.splice(0, history.length - LOG_HISTORY_LIMIT);
+    for (const listener of listeners) listener();
 
     // Console access goes through a saved reference: plugins and WhatsApp both
     // touch console, and a broken console must not take core down with it.
     try {
-        con[method](`${PREFIX}%c${scope}`, STYLE, "color:#8696a0", ...args);
+        con[level === "info" || level === "debug" ? "log" : level](
+            `${PREFIX}%c${scope}`,
+            STYLE,
+            "color:#8696a0",
+            ...args
+        );
     } catch {
         // Nothing sensible left to do if console itself is gone.
     }
@@ -62,11 +78,11 @@ export function recentLogs(limit = 40): readonly LogEntry[] {
 }
 
 export const log = {
-    info: (scope: string, ...args: unknown[]) => emit("log", scope, args),
+    info: (scope: string, ...args: unknown[]) => emit("info", scope, args),
     warn: (scope: string, ...args: unknown[]) => emit("warn", scope, args),
     error: (scope: string, ...args: unknown[]) => emit("error", scope, args),
     /** Noisy detail that only helps while developing. */
     debug: (scope: string, ...args: unknown[]) => {
-        if (DEV) emit("log", scope, args);
+        if (DEV) emit("debug", scope, args);
     }
 };

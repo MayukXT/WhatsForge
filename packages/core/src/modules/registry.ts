@@ -27,10 +27,26 @@ export type FactoryTransform = (record: ModuleRecord, factory: Factory) => Facto
 const records = new Map<string, ModuleRecord>();
 const transforms: Array<{ owner: string; transform: FactoryTransform }> = [];
 const defineListeners = new Set<(record: ModuleRecord) => void>();
+type ModuleListener = (exports: Record<string, unknown>) => void;
+const moduleListeners = new Map<string, Set<ModuleListener>>();
+
+function notifyModule(name: string, value: unknown): void {
+    if (!value || (typeof value !== "object" && typeof value !== "function")) return;
+    for (const listener of [...(moduleListeners.get(name) ?? [])]) {
+        try {
+            listener(value as Record<string, unknown>);
+        } catch (error) {
+            // These callbacks run inside Haste's factory invocation. Even in a
+            // development build, a plugin error must stay out of ErrorGuard.
+            log.error("registry.moduleListener", name, error);
+        }
+    }
+}
 
 let realDefine: DefineFn | undefined;
 let installed = false;
 let seen = 0;
+let defining = 0;
 
 function makeRecord(name: string, deps: unknown, factory: Factory, priority?: number): ModuleRecord {
     let source: string | undefined;
@@ -116,11 +132,29 @@ function interceptDefine(
         }
     }
 
+    if (moduleListeners.has(name) && typeof effective === "function") {
+        const inner = effective;
+        effective = matchArity(function (this: unknown, ...args: unknown[]) {
+            const result = inner.apply(this, args);
+            // Haste supplies module and exports at positions 5 and 6. A factory
+            // can replace module.exports, so prefer it over the initial object.
+            const module = args[5] as { exports?: unknown } | undefined;
+            notifyModule(name, module && Object.hasOwn(module, "exports") ? module.exports : args[6]);
+            return result;
+        }, factory);
+        // Source finders must see the host factory, not our notification wrapper.
+    }
+
     records.set(name, record);
     seen++;
-    const result = realDefine?.call(this, name, deps, effective, priority);
-    notify(record);
-    return result;
+    defining++;
+    try {
+        const result = realDefine?.call(this, name, deps, effective, priority);
+        notify(record);
+        return result;
+    } finally {
+        defining--;
+    }
 }
 
 /**
@@ -167,7 +201,7 @@ export function install(): void {
             prop: PropertyKey,
             descriptor: PropertyDescriptor & ThisType<unknown>
         ): T => {
-            if (target === window && prop === "__d") {
+            if (typeof window !== "undefined" && target === window && prop === "__d") {
                 if (typeof descriptor.value === "function" && descriptor.value !== forwarder) {
                     realDefine = descriptor.value as DefineFn;
                 } else if (typeof descriptor.get === "function") {
@@ -220,6 +254,77 @@ export function isInstalled(): boolean {
 export function onDefine(listener: (record: ModuleRecord) => void): () => void {
     defineListeners.add(listener);
     return () => defineListeners.delete(listener);
+}
+
+/** Observes only requested factories; it adds no work to unrelated executions. */
+export function onModule(name: string, listener: ModuleListener): () => void {
+    const listeners = moduleListeners.get(name) ?? new Set<ModuleListener>();
+    let previous: unknown;
+    let live = true;
+    let removeRetry: (() => void) | undefined;
+    const oncePerExports: ModuleListener = value => {
+        if (!live || previous === value) return;
+        previous = value;
+        removeRetry?.();
+        removeRetry = undefined;
+        listener(value);
+    };
+    listeners.add(oncePerExports);
+    moduleListeners.set(name, listeners);
+    // A plugin enabled after startup uses the same known-name resolution as
+    // ctx.module. Unknown names never reach require or Meta's error telemetry.
+    if (records.has(name)) {
+        // A subscription can be created from onDefine while the containing
+        // script is still registering dependencies. Never require from that
+        // stack or while a declared dependency is absent: Haste reports those
+        // failures upstream even if our own require catches them.
+        const ready = (moduleName: string, visited = new Set<string>()): boolean => {
+            if (visited.has(moduleName)) return true;
+            visited.add(moduleName);
+            const record = records.get(moduleName);
+            return !!record && (record.deps ?? []).every(dep => ready(dep, visited));
+        };
+        const attempt = () => {
+            if (!live || previous !== undefined) return;
+            const lazy = (
+                window as unknown as {
+                    requireLazy?: (names: string[], callback: (exports: unknown) => void) => unknown;
+                }
+            ).requireLazy;
+            if (typeof lazy === "function") {
+                // Haste also defines bootstrap values and cr: aliases outside __d.
+                // Its own loader knows when those dependencies are ready; our
+                // factory-only map cannot decide that by recursively walking deps.
+                removeRetry?.();
+                removeRetry = undefined;
+                try {
+                    lazy([name], value => {
+                        if (live) notifyModule(name, value);
+                    });
+                } catch (error) {
+                    log.debug("registry.lazy", name, error);
+                }
+            } else if (ready(name)) notifyModule(name, requireModule(name));
+        };
+        let queued = false;
+        const schedule = () => {
+            if (queued) return;
+            queued = true;
+            queueMicrotask(() => {
+                queued = false;
+                attempt();
+            });
+        };
+        removeRetry = onDefine(schedule);
+        if (defining) schedule();
+        else attempt();
+    }
+    return () => {
+        live = false;
+        removeRetry?.();
+        listeners.delete(oncePerExports);
+        if (!listeners.size) moduleListeners.delete(name);
+    };
 }
 
 export function addTransform(owner: string, transform: FactoryTransform): () => void {
