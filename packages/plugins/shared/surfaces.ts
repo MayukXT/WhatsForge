@@ -3,6 +3,7 @@
  * surfaces. These are deliberately optional: if a release removes the
  * anchor, the plugin leaves the native UI alone instead of guessing.
  */
+import { reactFiber as sharedReactFiber } from "./react-props";
 import { jidOf, safeJid } from "./safety";
 
 type UnknownRecord = Record<string, unknown>;
@@ -75,7 +76,7 @@ export function findInfoSurface(): HTMLElement | undefined {
             continue;
         }
         for (const candidate of candidates) {
-            if (isVisibleElement(candidate) && infoLike(candidate)) return candidate;
+            if (infoLike(candidate) && isVisibleElement(candidate)) return candidate;
         }
     }
     return undefined;
@@ -117,13 +118,7 @@ function jidFromValue(value: unknown, depth = 0, seen = new Set<object>()): stri
 }
 
 function reactFiber(element: Element): UnknownRecord | undefined {
-    try {
-        const key = Object.getOwnPropertyNames(element).find(name => name.startsWith("__reactFiber"));
-        const fiber = key ? (element as unknown as UnknownRecord)[key] : undefined;
-        return record(fiber);
-    } catch {
-        return undefined;
-    }
+    return sharedReactFiber(element) as UnknownRecord | undefined;
 }
 
 function reactProps(fiber: UnknownRecord): UnknownRecord | undefined {
@@ -239,26 +234,26 @@ export function infoActionRail(surface: HTMLElement): HTMLElement | undefined {
         }
         return false;
     };
-    const candidates = [...surface.querySelectorAll<HTMLElement>("div, section")].filter(element => {
-        if (
-            !isVisibleElement(element) ||
-            element.closest("header, [role='tablist'], [role='list'], [role='listitem']")
-        )
-            return false;
-        const children = [...element.children].filter(
-            child => !child.matches(".wf-rail-ignore-btn, .wf-rail-ignore-slot")
-        );
-        if (children.length < 2 || children.length > 6) return false;
-        const buttons = children.flatMap(child => {
-            if (child.matches("button, [role='button']")) return [child];
-            const nested = child.querySelectorAll("button, [role='button']");
-            return nested.length === 1 ? [nested[0]!] : [];
-        });
-        if (buttons.length !== children.length || buttons.filter(action).length < 2) return false;
-        const first = buttons[0]!.getBoundingClientRect();
-        return buttons.every(button => Math.abs(button.getBoundingClientRect().top - first.top) <= 18);
-    });
-    return candidates.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top)[0];
+    const candidates = [...surface.querySelectorAll<HTMLElement>("div, section")]
+        .filter(element => {
+            if (element.closest("header, [role='tablist'], [role='list'], [role='listitem']")) return false;
+            const children = [...element.children].filter(
+                child => !child.matches(".wf-rail-ignore-btn, .wf-rail-ignore-slot")
+            );
+            if (children.length < 2 || children.length > 6) return false;
+            const buttons = children.flatMap(child => {
+                if (child.matches("button, [role='button']")) return [child];
+                const nested = child.querySelectorAll("button, [role='button']");
+                return nested.length === 1 ? [nested[0]!] : [];
+            });
+            if (buttons.length !== children.length || buttons.filter(action).length < 2) return false;
+            if (!isVisibleElement(element)) return false;
+            const firstTop = buttons[0]!.getBoundingClientRect().top;
+            return buttons.every(button => Math.abs(button.getBoundingClientRect().top - firstTop) <= 18);
+        })
+        .map(element => ({ element, top: element.getBoundingClientRect().top }));
+    candidates.sort((a, b) => a.top - b.top);
+    return candidates[0]?.element;
 }
 
 /** Only positive host markers identify Status. Media or a dialog alone never does. */
@@ -280,19 +275,35 @@ export const CHAT_ROW_SELECTOR = "[role='listitem'], [role='row']";
 
 /** Archive/search lists may live outside pane-side. Require an actual unread chat identity there. */
 export function receiptChatRows(): HTMLElement[] {
-    return [...document.querySelectorAll<HTMLElement>(CHAT_ROW_SELECTOR)].filter(row => {
+    const rows = new Set<HTMLElement>();
+    for (const row of document.querySelectorAll<HTMLElement>(
+        `#pane-side [role='listitem'], #pane-side [role='row']`
+    )) {
         if (
+            !row.closest(
+                "#main, [role='dialog'], [data-testid='contact-info-drawer'], [data-testid='chat-info-drawer']"
+            )
+        ) {
+            rows.add(row);
+        }
+    }
+    for (const marker of document.querySelectorAll<HTMLElement>(
+        "[data-testid='icon-unread-count'], .wf-mark-read-row-btn"
+    )) {
+        if (marker.closest("#pane-side")) continue;
+        const row = marker.closest<HTMLElement>(CHAT_ROW_SELECTOR);
+        if (
+            !row ||
+            rows.has(row) ||
             row.closest(
                 "#main, [role='dialog'], [data-testid='contact-info-drawer'], [data-testid='chat-info-drawer']"
             )
-        )
-            return false;
-        if (row.closest("#pane-side")) return true;
-        return Boolean(
-            row.querySelector("[data-testid='icon-unread-count'], .wf-mark-read-row-btn") &&
-                chatJidFromRow(row)
-        );
-    });
+        ) {
+            continue;
+        }
+        if (chatJidFromRow(row)) rows.add(row);
+    }
+    return [...rows];
 }
 
 function fiberProps(element: Element): UnknownRecord[] {
@@ -313,9 +324,8 @@ function modelLooksLikeChat(value: unknown): value is UnknownRecord {
     return Boolean(object && (jidOf(object.id) || jidOf(object)));
 }
 
-/** Returns WhatsApp's actual chat model from the current virtualized row when available. */
-export function chatModelFromRow(row: HTMLElement): UnknownRecord | undefined {
-    for (const props of fiberProps(row)) {
+function chatModelFromProps(propsList: UnknownRecord[]): UnknownRecord | undefined {
+    for (const props of propsList) {
         const data = record(props.data);
         const candidates = [data?.data, data?.chat, props.chat, props.item, props.data];
         for (const candidate of candidates) {
@@ -325,59 +335,68 @@ export function chatModelFromRow(row: HTMLElement): UnknownRecord | undefined {
     return undefined;
 }
 
+/** Returns WhatsApp's actual chat model from the current virtualized row when available. */
+export function chatModelFromRow(row: HTMLElement): UnknownRecord | undefined {
+    return chatModelFromProps(fiberProps(row));
+}
+
 function jidInString(value: unknown): string {
     if (typeof value !== "string") return "";
     const match = value.match(/[A-Za-z0-9._:-]+@[A-Za-z0-9._:-]+/);
     return safeJid(match?.[0] || "") || "";
 }
 
-/** Resolves a current chat row even on builds that omit data-id from the DOM. */
-export function chatJidFromRow(row: HTMLElement): string {
+/** Resolves both the chat JID and model from one React fiber walk. */
+export function chatRowIdentity(row: HTMLElement): { jid: string; model: UnknownRecord | undefined } {
+    const propsList = fiberProps(row);
+    const model = chatModelFromProps(propsList);
     const direct = attributeJid(row);
-    if (direct) return direct;
+    if (direct) return { jid: direct, model };
 
-    const model = chatModelFromRow(row);
     const modelJid = jidOf(model?.id) || jidOf(model);
-    if (modelJid) return modelJid;
+    if (modelJid) return { jid: modelJid, model };
 
     const descendantIds = new Set(
         [...row.querySelectorAll("[data-jid], [data-contact-jid], [data-contact-id]")]
             .map(attributeJid)
             .filter(Boolean)
     );
-    if (descendantIds.size === 1) return [...descendantIds][0] ?? "";
-    if (descendantIds.size > 1) return "";
+    if (descendantIds.size === 1) return { jid: [...descendantIds][0] ?? "", model };
+    if (descendantIds.size > 1) return { jid: "", model };
 
-    for (const props of fiberProps(row)) {
+    for (const props of propsList) {
         const data = record(props.data);
         const found = jidInString(data?.itemKey) || jidInString(props.itemKey);
-        if (found) return found;
+        if (found) return { jid: found, model };
     }
-    return "";
+    return { jid: "", model };
+}
+
+/** Resolves a current chat row even on builds that omit data-id from the DOM. */
+export function chatJidFromRow(row: HTMLElement): string {
+    const direct = attributeJid(row);
+    if (direct) return direct;
+    return chatRowIdentity(row).jid;
 }
 
 /** Chooses the smallest sensible non-button wrapper for an avatar overlay. */
 export function avatarOverlayHost(image: HTMLImageElement, surface: HTMLElement): HTMLElement | undefined {
     const nativeButton = image.closest("button");
     const imageRect = image.getBoundingClientRect();
-    const candidates = [
-        nativeButton?.parentElement,
-        image.parentElement,
-        image.parentElement?.parentElement
-    ].filter((candidate): candidate is HTMLElement => {
-        if (!candidate || candidate === surface || !surface.contains(candidate)) return false;
-        if (candidate === nativeButton || candidate.tagName === "BUTTON") return false;
-        const rect = candidate.getBoundingClientRect();
-        return rect.width >= imageRect.width && rect.height >= imageRect.height;
-    });
+    const candidates = [nativeButton?.parentElement, image.parentElement, image.parentElement?.parentElement]
+        .filter((candidate): candidate is HTMLElement => {
+            if (!candidate || candidate === surface || !surface.contains(candidate)) return false;
+            if (candidate === nativeButton || candidate.tagName === "BUTTON") return false;
+            return true;
+        })
+        .map(candidate => ({ candidate, rect: candidate.getBoundingClientRect() }))
+        .filter(({ rect }) => rect.width >= imageRect.width && rect.height >= imageRect.height);
 
-    candidates.sort((left, right) => {
-        const a = left.getBoundingClientRect();
-        const b = right.getBoundingClientRect();
-        return a.width * a.height - b.width * b.height;
-    });
+    candidates.sort(
+        (left, right) => left.rect.width * left.rect.height - right.rect.width * right.rect.height
+    );
     return (
-        candidates[0] ||
+        candidates[0]?.candidate ||
         (image.parentElement?.tagName === "BUTTON" ? undefined : image.parentElement || undefined)
     );
 }
@@ -389,49 +408,55 @@ export function avatarImageIn(surface: HTMLElement): HTMLImageElement | undefine
         "header, [data-testid='contact-info-header'], [data-testid='chat-info-header']"
     );
     if (header) {
-        const headerImages = [...header.querySelectorAll<HTMLImageElement>("img")].filter(
-            image => isVisibleElement(image) && image.naturalWidth > 8
-        );
-        if (headerImages.length > 0) {
-            headerImages.sort((a, b) => {
-                const ra = a.getBoundingClientRect();
-                const rb = b.getBoundingClientRect();
-                return rb.width * rb.height - ra.width * ra.height;
+        const headerImages = [...header.querySelectorAll<HTMLImageElement>("img")]
+            .filter(image => isVisibleElement(image) && image.naturalWidth > 8)
+            .map(image => {
+                const r = image.getBoundingClientRect();
+                return { image, area: r.width * r.height };
             });
-            return headerImages[0];
+        if (headerImages.length > 0) {
+            headerImages.sort((a, b) => b.area - a.area);
+            return headerImages[0]?.image;
         }
     }
 
     // 2. Filter images: strictly exclude any image inside common groups, participant lists, or list items
-    const images = [...surface.querySelectorAll<HTMLImageElement>("img")].filter(image => {
-        if (!isVisibleElement(image) || image.naturalWidth <= 8) return false;
+    const images: Array<{ image: HTMLImageElement; area: number }> = [];
+    for (const image of surface.querySelectorAll<HTMLImageElement>("img")) {
+        if (!isVisibleElement(image) || image.naturalWidth <= 8) continue;
         if (
             image.closest(
                 "[data-testid*='group'], [data-testid*='common'], [data-testid*='participant'], [data-testid*='member'], [role='list'], [role='listitem'], [data-testid='cell-frame-container']"
             )
         ) {
-            return false;
+            continue;
         }
-        // Avatar images in contact info hero are substantial (at least 60x60px)
+        // Avatar images in contact info hero are substantial (at least 50x50px)
         const rect = image.getBoundingClientRect();
-        return rect.width >= 50 && rect.height >= 50;
-    });
+        if (rect.width >= 50 && rect.height >= 50) {
+            images.push({ image, area: rect.width * rect.height });
+        }
+    }
 
-    images.sort((left, right) => {
-        const a = left.getBoundingClientRect();
-        const b = right.getBoundingClientRect();
-        return b.width * b.height - a.width * a.height;
-    });
-    return images[0];
+    images.sort((left, right) => right.area - left.area);
+    return images[0]?.image;
 }
 
 export function messageScroller(main: Element): HTMLElement | undefined {
-    return [...main.querySelectorAll<HTMLElement>("div")].find(
-        element =>
-            element.querySelector(".message-in, .message-out, [data-testid*='msg-meta']") &&
+    // The native message viewport remains the clipping boundary even when a
+    // short conversation fits without overflow. #main also includes its header.
+    const viewport = main.querySelector<HTMLElement>("[data-testid='conversation-panel-messages']");
+    if (viewport) return viewport;
+    for (const element of main.querySelectorAll<HTMLElement>("div")) {
+        if (
             element.scrollHeight > element.clientHeight &&
+            element.querySelector(".message-in, .message-out, [data-testid*='msg-meta']") &&
             /auto|scroll/.test(getComputedStyle(element).overflowY)
-    );
+        ) {
+            return element;
+        }
+    }
+    return undefined;
 }
 
 /** Convert rendered coordinates to the positioned parent's CSS units, including zoom. */

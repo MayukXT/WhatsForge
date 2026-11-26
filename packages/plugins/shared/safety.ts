@@ -97,7 +97,7 @@ export function isMessageBubble(element: Element | null): element is HTMLElement
     );
 }
 
-export async function copyText(text: string): Promise<boolean> {
+export async function copyText(text: string, container?: HTMLElement): Promise<boolean> {
     if (!text) return false;
     try {
         if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
@@ -109,20 +109,30 @@ export async function copyText(text: string): Promise<boolean> {
     }
 
     if (typeof document === "undefined" || !document.body) return false;
+    const parent =
+        container ?? document.activeElement?.closest<HTMLElement>("[role='dialog']") ?? document.body;
+    if (!parent.isConnected) return false;
+    const previous = document.activeElement;
     const textarea = document.createElement("textarea");
     textarea.value = text;
     textarea.setAttribute("readonly", "true");
     textarea.style.position = "fixed";
     textarea.style.opacity = "0";
-    document.body.append(textarea);
-    textarea.select();
+    textarea.style.width = "1px";
+    textarea.style.height = "1px";
+    textarea.tabIndex = -1;
+    parent.append(textarea);
     let copied = false;
     try {
+        textarea.focus({ preventScroll: true });
+        textarea.select();
         copied = document.execCommand("copy");
     } catch {
         copied = false;
+    } finally {
+        textarea.remove();
+        if (previous instanceof HTMLElement && previous.isConnected) previous.focus({ preventScroll: true });
     }
-    textarea.remove();
     return copied;
 }
 

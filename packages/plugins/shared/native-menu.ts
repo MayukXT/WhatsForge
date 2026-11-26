@@ -89,9 +89,17 @@ export function appendNativeMenuItem(menu: NativeActionMenu, item: HTMLElement):
         )
             return;
         const target = event.target instanceof Element ? event.target : undefined;
-        if (!target || target.closest("[role='menu'], [data-testid='context-menu']") !== menu.root) return;
-        const items = [...menu.list.querySelectorAll<HTMLElement>("[role^='menuitem'], button")].filter(
+        if (
+            !target ||
+            target.closest("[role='menu'], [role='listbox'], [data-testid='context-menu']") !== menu.root
+        )
+            return;
+        const candidates = [
+            ...menu.list.querySelectorAll<HTMLElement>("[role^='menuitem'], [role='option'], button")
+        ];
+        const items = candidates.filter(
             row =>
+                !candidates.some(parent => parent !== row && parent.contains(row)) &&
                 row.getAttribute("aria-disabled") !== "true" &&
                 !row.matches(":disabled") &&
                 isVisibleElement(row)
