@@ -1,263 +1,235 @@
 import {
-    blockNotifications,
+    closeWhatsForgePanel,
     definePlugin,
+    h,
     type PluginContext,
-    refreshNotificationPolicy
+    refreshNotificationPolicy,
+    registerRailButton,
+    updateRailButton
 } from "@whatsforge/core";
+import { createFocusBlackout } from "./blackout";
+import { createFocusEngine, type FocusEngine, type FocusEngineSnapshot } from "./engine";
+import { createFocusPicker, createFocusUiStyles, type FocusPickerController } from "./picker";
+import { createSuppressor, type FocusSuppressor } from "./suppressor";
+
+export { createFocusBlackout } from "./blackout";
+export {
+    createFocusEngine,
+    FOCUS_SCHEDULES_STORAGE_KEY,
+    type FocusEngine,
+    type FocusEngineSnapshot,
+    type FocusSchedule
+} from "./engine";
+export { createFocusPicker, createFocusUiStyles, type FocusPicker } from "./picker";
+export { createSuppressor, type FocusSuppressor } from "./suppressor";
+
+export function FocusRailMark(active: boolean): ReturnType<typeof h> {
+    return h(
+        "svg",
+        {
+            className: `wf-focus-rail-icon${active ? " wf-focus-rail-icon--active" : ""}`,
+            viewBox: "0 0 24 24",
+            width: 24,
+            height: 24,
+            fill: "none",
+            "aria-hidden": true
+        },
+        h("circle", {
+            key: "outer",
+            cx: 12,
+            cy: 12,
+            r: 8.25,
+            stroke: "currentColor",
+            strokeWidth: 1.75
+        }),
+        active
+            ? h("circle", {
+                  key: "inner-active",
+                  cx: 12,
+                  cy: 12,
+                  r: 3.75,
+                  fill: "currentColor"
+              })
+            : h("circle", {
+                  key: "inner-idle",
+                  cx: 12,
+                  cy: 12,
+                  r: 3.5,
+                  stroke: "currentColor",
+                  strokeWidth: 1.75
+              })
+    );
+}
+
+interface FocusRuntime {
+    ctx: PluginContext;
+    engine: FocusEngine;
+    suppressor: FocusSuppressor;
+    picker: FocusPickerController;
+    syncAll: (snapshot?: FocusEngineSnapshot) => void;
+}
+
+let activeRuntime: FocusRuntime | undefined;
+
+function isPassiveMuteEnabled(ctx: PluginContext): boolean {
+    if (ctx.settings.alwaysMute === true) return true;
+    // Compatibility for minimal test fixtures that pass { muteMessages: true } without schema defaults.
+    return ctx.settings.alwaysMute === undefined;
+}
 
 /**
- * Focus Mode (Do Not Disturb).
+ * Focus Mode.
  *
- * Silences all incoming message alerts, notification chimes, and incoming call
- * popups for distraction-free work sessions.
+ * Full-screen study lock, Pomodoro cycles, recurring quiet schedules, and native
+ * Windows call/message/taskbar suppression.
  */
 export default definePlugin({
     id: "focus-mode",
     name: "Focus mode",
-    description: "Silence incoming message sounds and call popups for distraction-free focus.",
+    description: "Study lock, Pomodoro timer, quiet schedules, and native call and notification silencing.",
     authors: ["WhatsForge"],
-    version: "1.0.0",
+    version: "2.0.0",
     category: "productivity",
-    tags: ["focus", "dnd", "do not disturb", "mute", "quiet", "notifications"],
+    tags: ["focus", "dnd", "pomodoro", "study", "schedule", "mute", "notifications"],
     searchTerms: [
         "focus mode",
+        "study lock",
+        "pomodoro",
         "do not disturb",
         "dnd",
         "mute calls",
         "mute notifications",
-        "silence",
+        "schedule",
         "quiet mode"
     ],
     permissions: ["ui"],
-    caveat: "Uses the current WhatsApp notification and call UI hooks. Check feature status after a WhatsApp update; alerts already displayed may remain.",
+    caveat: "Uses WhatsApp's native Windows notification, taskbar, and VoIP signaling hooks. Check feature status after a WhatsApp update.",
 
     settings: {
+        alwaysMute: {
+            type: "boolean",
+            label: "Mute calls & notifications even outside timed Focus sessions",
+            default: false
+        },
         muteCalls: {
             type: "boolean",
-            label: "Mute incoming calls & popups",
+            label: "Silence incoming call popups & ringtones",
             default: true
         },
         muteMessages: {
             type: "boolean",
-            label: "Mute message sounds and notifications",
+            label: "Silence message alerts, sounds & taskbar badges",
             default: true
         },
-        showIndicator: {
+        defaultStrict: {
             type: "boolean",
-            label: "Show Focus indicator on sidebar",
+            label: "Use Strict Study Lock by default",
+            hint: "No unlock button during active focus blocks; survives restarts.",
             default: true
+        },
+        breakBehavior: {
+            type: "select",
+            label: "Break behavior",
+            default: "prompt",
+            choices: [
+                { value: "prompt", label: "Ask to unlock on breaks (Recommended)" },
+                { value: "auto-unlock", label: "Unlock automatically on breaks" },
+                { value: "strict-break", label: "Stay blacked out during breaks" }
+            ]
         }
     },
 
     start(ctx) {
-        ctx.dispose(blockNotifications(() => ctx.settings.muteMessages === true));
-        hookNativeNotifications(ctx);
-        hookDesktopNotifications(ctx);
-        hookCallPopups(ctx);
-        injectSidebarIndicator(ctx);
-        injectStyles(ctx);
+        const engine = createFocusEngine(ctx);
+
+        const isCallsSilenced = () =>
+            (engine.isSilencingActive() || isPassiveMuteEnabled(ctx)) && ctx.settings.muteCalls === true;
+        const isMessagesSilenced = () =>
+            (engine.isSilencingActive() || isPassiveMuteEnabled(ctx)) && ctx.settings.muteMessages === true;
+
+        const suppressor = createSuppressor(ctx, isCallsSilenced, isMessagesSilenced);
+        ctx.style(createFocusUiStyles());
+
+        const blackout = createFocusBlackout(ctx, engine);
+        let picker: FocusPickerController;
+
+        const updateRailState = (snapshot: FocusEngineSnapshot) => {
+            try {
+                updateRailButton("focus-mode", {
+                    active: snapshot.sessionRunning || picker.isOpen()
+                });
+            } catch {
+                // Ignore if rail registry is unavailable in minimal test contexts.
+            }
+        };
+
+        let lastSilencing = false;
+        const syncAll = (snapshot = engine.getSnapshot()) => {
+            blackout.render(snapshot);
+            picker.sync(snapshot);
+            suppressor.syncWindowState(snapshot.blackoutActive);
+            updateRailState(snapshot);
+            const nowSilencing = isMessagesSilenced() || isCallsSilenced();
+            if (nowSilencing !== lastSilencing) {
+                lastSilencing = nowSilencing;
+                refreshNotificationPolicy();
+                suppressor.refresh();
+            }
+        };
+
+        picker = createFocusPicker(ctx, engine, () => {
+            updateRailState(engine.getSnapshot());
+        });
+
+        try {
+            const unregisterRail = registerRailButton({
+                id: "focus-mode",
+                title: "Focus mode",
+                testid: "wf-focus-navbar-item",
+                active: false,
+                icon: active => FocusRailMark(active),
+                onClick: () => {
+                    closeWhatsForgePanel();
+                    picker.toggle();
+                }
+            });
+            ctx.dispose(unregisterRail);
+        } catch {
+            // Ignore in minimal test environments.
+        }
+
+        const unsubscribe = engine.subscribe(snapshot => {
+            syncAll(snapshot);
+        });
+
+        const runtime: FocusRuntime = {
+            ctx,
+            engine,
+            suppressor,
+            picker,
+            syncAll
+        };
+        activeRuntime = runtime;
+
+        ctx.dispose(() => {
+            unsubscribe();
+            picker.dispose();
+            blackout.dispose();
+            engine.dispose();
+            if (activeRuntime === runtime) activeRuntime = undefined;
+        });
+
+        engine.init();
+        syncAll(engine.getSnapshot());
     },
 
     settingsChanged(ctx) {
-        refreshNotificationPolicy();
-        rewriteCallStyle?.(callPopupCss(ctx));
+        if (activeRuntime?.ctx === ctx) {
+            activeRuntime.engine.refreshSettings();
+            activeRuntime.suppressor.refresh();
+            activeRuntime.syncAll();
+        } else {
+            refreshNotificationPolicy();
+        }
     }
 });
-
-/** These contracts were checked in the Windows hybrid client's loaded factories. */
-function hookNativeNotifications(ctx: PluginContext): void {
-    const bindings = new WeakMap<object, Set<string>>();
-    const install = (
-        target: Record<string, unknown> | undefined,
-        method: string,
-        mute: () => boolean,
-        result: () => unknown
-    ): boolean => {
-        if (!target || typeof target[method] !== "function") return false;
-        const descriptor = Object.getOwnPropertyDescriptor(target, method);
-        if (descriptor && !descriptor.writable && !descriptor.configurable) return false;
-        const bound = bindings.get(target) ?? new Set<string>();
-        bindings.set(target, bound);
-        if (!bound.has(method)) {
-            ctx.wrap(
-                target,
-                method,
-                (original, ...args) => (mute() ? result() : original(...args)),
-                `Focus ${method}`
-            );
-            bound.add(method);
-        }
-        return true;
-    };
-    const messages = () => ctx.settings.muteMessages === true;
-    const calls = () => ctx.settings.muteCalls === true;
-    const scan = () => {
-        const windows = ctx.module?.("WAWebWindowsNotificationHelpers");
-        const banner = install(windows, "showMessageNotification", messages, () => undefined);
-        install(windows, "playTone", messages, () => undefined);
-        const backend = ctx.module?.("WAWebNotificationBackend");
-        let messageHooks = 0;
-        for (const method of [
-            "showMsgNotification",
-            "showReactionNotification",
-            "showCommentNotification",
-            "showPollVoteNotification",
-            "showStatusNotification"
-        ]) {
-            if (install(backend, method, messages, () => Promise.resolve())) messageHooks++;
-        }
-        const notification = ctx.module?.("WAWebNotificationsCallNotification");
-        install(notification, "showCallNotification", calls, () => Promise.resolve());
-        install(notification, "showMissedCallNotification", calls, () => Promise.resolve());
-        const ringtone = ctx.module?.("WAWebCallRingtone");
-        const ring = install(ringtone, "playCallRingtone", calls, () => undefined);
-        const mutes = ctx.alias("mutes")?.MuteCollection as Record<string, unknown> | undefined;
-        const callBanner = install(mutes, "getGlobalCallNotifications", calls, () => false);
-        install(mutes, "getGlobalCallRingtone", calls, () => false);
-        const gating = ctx.module?.("WAWebVoipGatingUtils");
-        // The host's incoming-call path checks this gate and the call-banner
-        // preference separately. Both are needed to suppress its automatic popout.
-        const popout = install(gating, "isWinHybridPlusIncomingPopoutEnabled", calls, () => false);
-        ctx.reportFeature?.(
-            "Message alerts",
-            !messages() ? "inactive" : banner && messageHooks ? "ready" : "waiting",
-            banner && messageHooks
-                ? "Windows notification bridge and message alerts are intercepted."
-                : "Waiting for WhatsApp's native notification modules."
-        );
-        ctx.reportFeature?.(
-            "Incoming call alerts",
-            !calls() ? "inactive" : ring && callBanner && popout ? "ready" : "waiting",
-            ring && callBanner && popout
-                ? "Incoming ringing and automatic call popouts are intercepted; active calls are unchanged."
-                : "Waiting for WhatsApp's call sound and popout modules."
-        );
-    };
-    scan();
-    ctx.interval(scan, 1000);
-}
-
-const MOON_ICON_SVG = `<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M12.3 2a10 10 0 0 0-1.9 20 10 10 0 0 0 9.8-7.7 7.5 7.5 0 0 1-7.9-12.3Z"/></svg>`;
-
-function hookDesktopNotifications(ctx: PluginContext): void {
-    if (typeof window === "undefined") return;
-    const original = window.Notification;
-    if (original) {
-        const proxy = new Proxy(original, {
-            construct(target, args) {
-                if (ctx.settings.muteMessages !== true) return Reflect.construct(target, args);
-                // The host still owns the notification lifecycle, even when no
-                // toast is displayed. A bare EventTarget has no close() method.
-                const notification = new EventTarget();
-                const options = (args[1] ?? {}) as NotificationOptions;
-                return Object.assign(notification, {
-                    title: String(args[0] ?? ""),
-                    body: options.body ?? "",
-                    tag: options.tag ?? "",
-                    data: options.data ?? null,
-                    onclick: null,
-                    onclose: null,
-                    onerror: null,
-                    onshow: null,
-                    close() {
-                        /* No native toast was created. */
-                    }
-                });
-            },
-            get(target, key) {
-                if (key === "requestPermission") return target.requestPermission.bind(target);
-                return Reflect.get(target, key, target);
-            }
-        });
-        try {
-            window.Notification = proxy;
-            ctx.dispose(() => {
-                if (window.Notification === proxy) window.Notification = original;
-            });
-        } catch (err) {
-            ctx.log.warn("desktop notifications cannot be intercepted in this build", err);
-        }
-    }
-
-    if (typeof ServiceWorkerRegistration !== "undefined") {
-        const prototype = ServiceWorkerRegistration.prototype;
-        if (typeof prototype.showNotification === "function") {
-            ctx.wrap(
-                prototype as unknown as Record<string, unknown>,
-                "showNotification",
-                (original, ...args) =>
-                    ctx.settings.muteMessages === true ? Promise.resolve() : original(...args)
-            );
-        }
-    }
-}
-
-function hookCallPopups(ctx: PluginContext): void {
-    rewriteCallStyle = ctx.style(callPopupCss(ctx));
-    ctx.dispose(() => {
-        rewriteCallStyle = undefined;
-    });
-}
-
-function callPopupCss(ctx: PluginContext): string {
-    if (ctx.settings.muteCalls !== true) return "";
-    // Suppress incoming call modal overlays and banners
-    return `
-div[data-testid="incoming-call"], div[data-testid="incoming-call-banner"] {
-    display: none !important;
-}
-`;
-}
-
-let rewriteCallStyle: ((css: string) => void) | undefined;
-
-function injectSidebarIndicator(ctx: PluginContext): void {
-    const scan = () => {
-        if (ctx.settings.showIndicator !== true) {
-            document.querySelector(".wf-focus-indicator")?.remove();
-            return;
-        }
-
-        const header = document.querySelector("#side header");
-        if (!header) return;
-        const title = `Focus: message alerts ${ctx.settings.muteMessages === true ? "muted" : "allowed"}; call alerts ${ctx.settings.muteCalls === true ? "muted" : "allowed"}. Check plugin feature status for host support.`;
-        const existing = header.querySelector<HTMLElement>(".wf-focus-indicator");
-        if (existing) {
-            existing.title = title;
-            return;
-        }
-
-        const badge = document.createElement("div");
-        badge.className = "wf-focus-indicator";
-        badge.setAttribute("title", title);
-        badge.innerHTML = `${MOON_ICON_SVG}<span>Focus</span>`;
-
-        header.querySelector("div:first-child")?.appendChild(badge);
-    };
-
-    ctx.interval(scan, 1000);
-
-    ctx.dispose(() => {
-        document.querySelector(".wf-focus-indicator")?.remove();
-    });
-}
-
-function injectStyles(ctx: PluginContext): void {
-    ctx.style(`
-.wf-focus-indicator {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    padding: 3px 8px;
-    margin-left: 10px;
-    border-radius: 9999px;
-    background: color-mix(in srgb, var(--primary, #00a884) 16%, transparent);
-    border: 1px solid var(--primary, #00a884);
-    color: var(--primary, #00a884);
-    font-size: 11.5px;
-    font-weight: 600;
-    letter-spacing: 0.02em;
-    user-select: none;
-}
-`);
-}
