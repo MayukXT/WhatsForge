@@ -1,12 +1,13 @@
 //! Finding, reading and restarting the official WhatsApp Desktop client.
 
 use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
 use serde::Serialize;
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 use windows::Win32::UI::Shell::{
     ApplicationActivationManager, IApplicationActivationManager, AO_NONE,
@@ -41,9 +42,8 @@ pub fn state() -> State {
     }
 }
 
-/// Version out of the package full name, e.g.
-/// `5319275A.WhatsAppDesktop_2.2631.102.0_x64__cv1g1gvanyjgm` -> `2.2631.102.0`.
-pub fn package_version() -> Option<String> {
+/// Package full name, e.g. `5319275A.WhatsAppDesktop_2.2645.101.0_x64__cv1g1gvanyjgm`.
+pub fn package_full_name() -> Option<String> {
     let family = wide(paths::PACKAGE_FAMILY);
     unsafe {
         let mut count = 0u32;
@@ -60,23 +60,56 @@ pub fn package_version() -> Option<String> {
             return None;
         }
 
-        let mut names = vec![windows::core::PWSTR::null(); count as usize];
+        let mut names = vec![PWSTR::null(); count as usize];
         let mut buffer = vec![0u16; chars as usize];
         let code = windows::Win32::Storage::Packaging::Appx::GetPackagesByPackageFamily(
             PCWSTR(family.as_ptr()),
             &mut count,
             Some(names.as_mut_ptr()),
             &mut chars,
-            Some(windows::core::PWSTR(buffer.as_mut_ptr())),
+            Some(PWSTR(buffer.as_mut_ptr())),
         );
         if code != windows::Win32::Foundation::ERROR_SUCCESS {
             return None;
         }
 
-        names
-            .first()
-            .and_then(|name| name.to_string().ok())
-            .and_then(|full| full.split('_').nth(1).map(str::to_string))
+        names.first().and_then(|name| name.to_string().ok())
+    }
+}
+
+/// Version out of the package full name, e.g.
+/// `5319275A.WhatsAppDesktop_2.2631.102.0_x64__cv1g1gvanyjgm` -> `2.2631.102.0`.
+pub fn package_version() -> Option<String> {
+    package_full_name()?
+        .split('_')
+        .nth(1)
+        .map(str::to_string)
+}
+
+/// Location of the installed MSIX package (`AppxManifest.xml` lives here).
+pub fn package_install_dir() -> Option<PathBuf> {
+    let full = wide(&package_full_name()?);
+    unsafe {
+        let mut chars = 0u32;
+        let _ = windows::Win32::Storage::Packaging::Appx::GetPackagePathByFullName(
+            PCWSTR(full.as_ptr()),
+            &mut chars,
+            None,
+        );
+        if chars == 0 {
+            return None;
+        }
+        let mut buffer = vec![0u16; chars as usize];
+        let code = windows::Win32::Storage::Packaging::Appx::GetPackagePathByFullName(
+            PCWSTR(full.as_ptr()),
+            &mut chars,
+            Some(PWSTR(buffer.as_mut_ptr())),
+        );
+        if code != windows::Win32::Foundation::ERROR_SUCCESS {
+            return None;
+        }
+        let end = buffer.iter().position(|c| *c == 0).unwrap_or(buffer.len());
+        Some(PathBuf::from(String::from_utf16_lossy(&buffer[..end])))
     }
 }
 
@@ -137,15 +170,65 @@ pub fn launch() -> Result<()> {
     Ok(())
 }
 
+pub fn clear_stale_debug_port() {
+    if !running() {
+        let _ = std::fs::remove_file(paths::devtools_port_file());
+    }
+}
+
 /// Launches and waits for the debugging port, so a caller can show "accepting
 /// plugins" the moment it is true rather than a stale "closed".
 pub fn start() -> Result<()> {
     if running() {
         return Ok(());
     }
+    clear_stale_debug_port();
     launch()?;
     wait_for_debug();
     Ok(())
+}
+
+/// Boot-time handoff once the loader's attach loop is already armed: if
+/// WhatsApp raced ahead (or was woken in the background) before WhatsForge
+/// started, restart it; otherwise launch it cleanly with cold-logon retries.
+pub fn launch_or_restart_for_boot() -> Result<()> {
+    if running() {
+        log::info(
+            "whatsapp",
+            "WhatsApp was already running at boot (including background push task); restarting under WhatsForge",
+        );
+        return restart();
+    }
+    clear_stale_debug_port();
+    log::info(
+        "whatsapp",
+        "launching WhatsApp after WhatsForge initialization",
+    );
+    let backoffs = [1u64, 2, 2, 3, 3, 4];
+    let mut last_err = None;
+    for (attempt, delay) in backoffs.iter().enumerate() {
+        match launch() {
+            Ok(()) => {
+                wait_for_debug();
+                return Ok(());
+            }
+            Err(err) => {
+                log::warn(
+                    "whatsapp",
+                    format!(
+                        "cold logon activation attempt {} did not start WhatsApp yet: {err:#}",
+                        attempt + 1
+                    ),
+                );
+                last_err = Some(err);
+                std::thread::sleep(Duration::from_secs(*delay));
+            }
+        }
+    }
+    match last_err {
+        Some(err) => Err(err),
+        None => launch().map(|()| wait_for_debug()),
+    }
 }
 
 pub fn restart() -> Result<()> {
@@ -154,6 +237,7 @@ pub fn restart() -> Result<()> {
     // Give the package a moment to release its WebView2 profile, or the new
     // instance can come up without a debugging port.
     std::thread::sleep(Duration::from_millis(900));
+    clear_stale_debug_port();
     launch()?;
     wait_for_debug();
     Ok(())
@@ -163,6 +247,6 @@ pub fn restart() -> Result<()> {
 fn wait_for_debug() {
     let deadline = Instant::now() + Duration::from_secs(20);
     while debug_port().is_none() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(250));
+        std::thread::sleep(Duration::from_millis(150));
     }
 }

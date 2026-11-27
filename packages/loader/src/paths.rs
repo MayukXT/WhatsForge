@@ -16,9 +16,25 @@ pub const WA_PROCESS: &str = "WhatsApp.Root.exe";
 
 pub const OUR_KEY: &str = r"Software\WhatsForge";
 pub const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+pub const RUN_ONCE_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\RunOnce";
+pub const STARTUP_APPROVED_RUN_KEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 pub const UNINSTALL_KEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Uninstall\WhatsForge";
 pub const RUN_VALUE: &str = "WhatsForge";
+pub const BOOT_TASK_NAME: &str = "WhatsForge Boot";
+pub const MANAGE_WA_STARTUP_VALUE: &str = "ManageWhatsAppStartup";
+pub const PREV_WA_STARTUP_STATE_VALUE: &str = "PrevWhatsAppStartupState";
+pub const PREV_WA_BG_DISABLED_VALUE: &str = "PrevWaBgDisabled";
+pub const PREV_WA_BG_DISABLED_BY_USER_VALUE: &str = "PrevWaBgDisabledByUser";
+pub const PREV_WA_BG_IGNORE_BATTERY_VALUE: &str = "PrevWaBgIgnoreBatterySaver";
+
+/// Per-user MSIX StartupTask & background permission stores for WhatsApp Desktop. No admin rights required.
+pub const WA_SYSTEM_APP_DATA_KEY: &str =
+    r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData\5319275A.WhatsAppDesktop_cv1g1gvanyjgm";
+pub const WA_DEFAULT_STARTUP_TASK_ID: &str = "2defd21c-0b9e-4e4e-873a-2a68c47d7da5";
+pub const WA_BG_ACCESS_KEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications\5319275A.WhatsAppDesktop_cv1g1gvanyjgm";
 
 /// One loader at a time, and a way to ask it to stop.
 pub const LOADER_MUTEX: &str = r"Local\WhatsForge.Loader";
@@ -57,6 +73,50 @@ pub fn config_preview_path() -> PathBuf {
 /// the loader never scans arbitrary locations or reads paths supplied by the page.
 pub fn themes_dir() -> PathBuf {
     data_dir().join("themes")
+}
+
+/// User-manageable plugins folder. Preloaded plugins are seeded here on first run
+/// and updated cleanly; custom plugin folders can be added or removed directly.
+pub fn plugins_dir() -> PathBuf {
+    data_dir().join("plugins")
+}
+
+/// Durable user state vault (settings, plugin choices, preferences, Focus Lock,
+/// and custom sound assets), stored outside WhatsApp's WebView2 profile so
+/// account logouts and updates never wipe it.
+pub fn state_dir() -> PathBuf {
+    data_dir().join("state")
+}
+
+#[allow(dead_code)]
+pub fn seeded_plugins_path() -> PathBuf {
+    state_dir().join("seeded-plugins.json")
+}
+
+#[allow(dead_code)]
+pub fn profile_state_path() -> PathBuf {
+    state_dir().join("profile.json")
+}
+
+#[allow(dead_code)]
+pub fn profile_backup_path() -> PathBuf {
+    state_dir().join("profile.bak.json")
+}
+
+pub fn sounds_state_dir() -> PathBuf {
+    state_dir().join("sounds")
+}
+
+pub fn rewind_dir() -> PathBuf {
+    data_dir().join("rewind")
+}
+
+pub fn ota_dir() -> PathBuf {
+    data_dir().join("ota")
+}
+
+pub fn ota_error_path() -> PathBuf {
+    state_dir().join("ota-error.json")
 }
 
 /// WebView2's own scratch space for the installer window. Left to itself it
@@ -115,6 +175,8 @@ pub struct Record {
     pub dir: String,
     pub core_build_id: String,
     pub autostart: bool,
+    #[serde(default)]
+    pub manage_whatsapp_startup: bool,
 }
 
 /// Where an existing install lives, according to the registry. A freshly

@@ -25,9 +25,11 @@ use windows::Win32::System::Threading::{
     CreateEventW, CreateMutexW, GetCurrentProcess, GetExitCodeProcess, OpenEventW,
     OpenProcessToken, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
 };
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, IFileDialog, IShellItem, IShellLinkW, SHCreateItemFromParsingName, ShellLink,
-    ShellExecuteExW, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SEE_MASK_NOASYNC,
+    FileOpenDialog, FileSaveDialog, IFileDialog, IShellItem, IShellLinkW,
+    SHCreateItemFromParsingName, ShellExecuteExW, ShellLink, FOS_FORCEFILESYSTEM,
+    FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SEE_MASK_NOASYNC,
     SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -126,8 +128,7 @@ impl Drop for Instance {
     }
 }
 
-/// Two loaders attached to the same page would double every listener, which is
-/// exactly how the predecessor ended up logging each message twice.
+/// Ensures only one resident loader attaches to the page, preventing duplicate listeners.
 pub fn claim(name: &str) -> Option<Instance> {
     let name_w = wide(name);
     unsafe {
@@ -248,6 +249,66 @@ pub fn pick_folder(owner: HWND, title: &str, start: &Path) -> Option<PathBuf> {
 
         if dialog.Show(Some(owner)).is_err() {
             return None; // dismissed
+        }
+        let item = dialog.GetResult().ok()?;
+        let raw: PWSTR = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let picked = raw.to_string().ok()?;
+        windows::Win32::System::Com::CoTaskMemFree(Some(raw.as_ptr().cast()));
+        Some(PathBuf::from(picked))
+    }
+}
+
+pub fn pick_save_file(
+    title: &str,
+    default_name: &str,
+    filter_name: &str,
+    filter_spec: &str,
+    default_ext: &str,
+) -> Option<PathBuf> {
+    com_init();
+    let title_w = wide(title);
+    let name_w = wide(default_name);
+    let fname_w = wide(filter_name);
+    let fspec_w = wide(filter_spec);
+    let ext_w = wide(default_ext);
+    unsafe {
+        let dialog: IFileDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let _ = dialog.SetOptions(FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_OVERWRITEPROMPT);
+        let _ = dialog.SetTitle(PCWSTR(title_w.as_ptr()));
+        let _ = dialog.SetFileName(PCWSTR(name_w.as_ptr()));
+        let _ = dialog.SetDefaultExtension(PCWSTR(ext_w.as_ptr()));
+        let filters = [COMDLG_FILTERSPEC {
+            pszName: PCWSTR(fname_w.as_ptr()),
+            pszSpec: PCWSTR(fspec_w.as_ptr()),
+        }];
+        let _ = dialog.SetFileTypes(&filters);
+        if dialog.Show(None).is_err() {
+            return None;
+        }
+        let item = dialog.GetResult().ok()?;
+        let raw: PWSTR = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let picked = raw.to_string().ok()?;
+        windows::Win32::System::Com::CoTaskMemFree(Some(raw.as_ptr().cast()));
+        Some(PathBuf::from(picked))
+    }
+}
+
+pub fn pick_open_file(title: &str, filter_name: &str, filter_spec: &str) -> Option<PathBuf> {
+    com_init();
+    let title_w = wide(title);
+    let fname_w = wide(filter_name);
+    let fspec_w = wide(filter_spec);
+    unsafe {
+        let dialog: IFileDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let _ = dialog.SetOptions(FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+        let _ = dialog.SetTitle(PCWSTR(title_w.as_ptr()));
+        let filters = [COMDLG_FILTERSPEC {
+            pszName: PCWSTR(fname_w.as_ptr()),
+            pszSpec: PCWSTR(fspec_w.as_ptr()),
+        }];
+        let _ = dialog.SetFileTypes(&filters);
+        if dialog.Show(None).is_err() {
+            return None;
         }
         let item = dialog.GetResult().ok()?;
         let raw: PWSTR = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
