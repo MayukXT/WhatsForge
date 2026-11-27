@@ -1,0 +1,190 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+const originalDefineProperty = Object.defineProperty;
+
+afterEach(() => {
+    Object.defineProperty = originalDefineProperty;
+    vi.unstubAllGlobals();
+    vi.resetModules();
+    delete (globalThis as Record<PropertyKey, unknown>)[Symbol.for("whatsforge.disk_plugins")];
+    delete (globalThis as Record<PropertyKey, unknown>)[Symbol.for("whatsforge.disk_plugins_factories")];
+    delete (globalThis as Record<PropertyKey, unknown>)[Symbol.for("whatsforge.disk_plugins_managed")];
+    delete (globalThis as Record<PropertyKey, unknown>)[Symbol.for("whatsforge.disk_plugins.sync")];
+    delete (globalThis as Record<PropertyKey, unknown>)[Symbol.for("whatsforge.host_state")];
+    delete (globalThis as Record<PropertyKey, unknown>)[Symbol.for("whatsforge.host_state.updated")];
+});
+
+describe("disk-backed plugin loader", () => {
+    it("loads builtin and custom plugins, hot-reloads hashes, removes deleted folders, and isolates errors", async () => {
+        const storage = new Map<string, string>();
+        vi.stubGlobal("localStorage", {
+            getItem: (k: string) => storage.get(k) ?? null,
+            setItem: (k: string, v: string) => storage.set(k, v),
+            removeItem: (k: string) => storage.delete(k)
+        });
+        vi.stubGlobal("window", {
+            localStorage: globalThis.localStorage,
+            __d: () => undefined
+        });
+
+        const { all, get, getDiskPluginErrors, initDiskPlugins, resetDiskPluginState, syncDiskPlugins } =
+            await import("../src/plugins");
+
+        resetDiskPluginState();
+        const synced = vi.fn();
+        initDiskPlugins(synced);
+
+        const validBuiltin = `
+            const { definePlugin } = require("@whatsforge/core");
+            module.exports = definePlugin({
+                id: "builtin-sample",
+                name: "Builtin Sample",
+                description: "Built-in plugin loaded from disk",
+                authors: ["WhatsForge"],
+                version: "1.0.0",
+                category: "utility",
+                permissions: ["ui"]
+            });
+        `;
+        const validCustom = `
+            const { definePlugin } = require("@whatsforge/core");
+            module.exports = {
+                default: definePlugin({
+                    id: "custom-sample",
+                    name: "Custom Sample",
+                    description: "Custom user plugin",
+                    authors: ["User"],
+                    version: "1.0.0",
+                    category: "productivity",
+                    permissions: ["ui"]
+                })
+            };
+        `;
+        const syntaxErrorCustom = `this is not valid javascript {{{`;
+
+        syncDiskPlugins([
+            {
+                folder: "builtin-sample",
+                origin: "builtin",
+                hash: "h1",
+                entry: "index.js",
+                code: validBuiltin
+            },
+            { folder: "custom-sample", origin: "custom", hash: "c1", entry: "index.js", code: validCustom },
+            {
+                folder: "broken-custom",
+                origin: "custom",
+                hash: "b1",
+                entry: "index.js",
+                code: syntaxErrorCustom
+            }
+        ]);
+
+        expect(synced).toHaveBeenCalledTimes(1);
+        expect(get("builtin-sample")?.origin).toBe("builtin");
+        expect(get("builtin-sample")?.folder).toBe("builtin-sample");
+        expect(get("custom-sample")?.origin).toBe("custom");
+        expect(get("custom-sample")?.folder).toBe("custom-sample");
+        expect(getDiskPluginErrors()).toEqual([
+            expect.objectContaining({
+                folder: "broken-custom",
+                origin: "custom"
+            })
+        ]);
+
+        // Hot-reload custom plugin when hash changes & delete builtin-sample (user deleted its folder)
+        const updatedCustom = `
+            const { definePlugin } = require("@whatsforge/core");
+            module.exports = definePlugin({
+                id: "custom-sample",
+                name: "Custom Sample v2",
+                description: "Updated custom user plugin",
+                authors: ["User"],
+                version: "2.0.0",
+                category: "productivity",
+                permissions: ["ui"]
+            });
+        `;
+        syncDiskPlugins([
+            { folder: "custom-sample", origin: "custom", hash: "c2", entry: "index.js", code: updatedCustom }
+        ]);
+
+        expect(get("builtin-sample")).toBeUndefined();
+        expect(get("custom-sample")?.def.name).toBe("Custom Sample v2");
+        expect(get("custom-sample")?.def.version).toBe("2.0.0");
+        expect(all().map(e => e.def.id)).toEqual(["custom-sample"]);
+        expect(getDiskPluginErrors()).toEqual([]);
+
+        resetDiskPluginState();
+    });
+
+    it("loads CSP-safe registered factories without new Function and rejects invalid custom IDs", async () => {
+        const storage = new Map<string, string>();
+        vi.stubGlobal("localStorage", {
+            getItem: (k: string) => storage.get(k) ?? null,
+            setItem: (k: string, v: string) => storage.set(k, v),
+            removeItem: (k: string) => storage.delete(k)
+        });
+        vi.stubGlobal("window", {
+            localStorage: globalThis.localStorage,
+            __d: () => undefined
+        });
+
+        const { get, getDiskPluginErrors, initDiskPlugins, resetDiskPluginState, syncDiskPlugins } =
+            await import("../src/plugins");
+
+        resetDiskPluginState();
+        initDiskPlugins(() => undefined);
+
+        const factories: Record<string, unknown> = Object.create(null);
+        factories["csp-plugin"] = (_WhatsForge: unknown, definePlugin: (d: unknown) => unknown) => {
+            return (_require: unknown, module: { exports: unknown }) => {
+                module.exports = definePlugin({
+                    id: "csp-plugin",
+                    name: "CSP Safe Plugin",
+                    description: "Runs without eval",
+                    authors: ["WhatsForge"],
+                    version: "1.0.0",
+                    category: "utility",
+                    permissions: ["ui"]
+                });
+            };
+        };
+        factories["bad-id-plugin"] = (_WhatsForge: unknown, definePlugin: (d: unknown) => unknown) => {
+            return (_require: unknown, module: { exports: unknown }) => {
+                module.exports = definePlugin({
+                    id: "Bad_Plugin_ID",
+                    name: "Bad ID",
+                    description: "Should fail ID validation",
+                    authors: ["User"],
+                    version: "1.0.0",
+                    category: "utility",
+                    permissions: ["ui"]
+                });
+            };
+        };
+        (globalThis as Record<PropertyKey, unknown>)[Symbol.for("whatsforge.disk_plugins_factories")] =
+            factories;
+
+        syncDiskPlugins([
+            { folder: "csp-plugin", origin: "builtin", hash: "f1", entry: "index.js" },
+            { folder: "bad-id-plugin", origin: "custom", hash: "f2", entry: "index.js" },
+            { folder: "syntax-broken", origin: "custom", hash: "f3", entry: "index.js" }
+        ]);
+
+        expect(get("csp-plugin")?.def.name).toBe("CSP Safe Plugin");
+        expect(get("Bad_Plugin_ID")).toBeUndefined();
+        expect(getDiskPluginErrors()).toEqual([
+            expect.objectContaining({ folder: "bad-id-plugin" }),
+            expect.objectContaining({ folder: "syntax-broken" })
+        ]);
+
+        const { getAlerts } = await import("../src/notifications");
+        expect(getAlerts().some(alert => alert.id === "custom-plugin-errors")).toBe(true);
+
+        syncDiskPlugins([{ folder: "csp-plugin", origin: "builtin", hash: "f1", entry: "index.js" }]);
+        expect(getAlerts().some(alert => alert.id === "custom-plugin-errors")).toBe(false);
+
+        resetDiskPluginState();
+    });
+});

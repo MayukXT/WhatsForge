@@ -14,6 +14,7 @@ import { unhookAll, wrap } from "../hooks/engine";
 import { log } from "../log";
 import { resolve } from "../modules/find";
 import { messageId, onMessage } from "../modules/messages";
+import { onModule } from "../modules/registry";
 import { settingsStore } from "../state/settings";
 import { inScope } from "./scope";
 import type { FeatureStatus, PluginContext, PluginDef, SettingsSchema, SettingsValues } from "./types";
@@ -149,12 +150,14 @@ export function createContext(def: PluginDef): Live {
         },
 
         wrap(target, key, wrapper, label) {
+            if (torn) return false;
             // The handle is not returned: hooks come off with the plugin, and a
             // plugin holding its own handles is a plugin that can lose one.
-            wrap(def.id, target, key, wrapper, label ?? key);
+            return wrap(def.id, target, key, wrapper, label ?? key).active;
         },
 
         module(name) {
+            if (torn) return undefined;
             const found = resolve({ byName: name });
             if (!found.exports) missingModules.add(name);
             else missingModules.delete(name);
@@ -164,6 +167,7 @@ export function createContext(def: PluginDef): Live {
         },
 
         alias(name) {
+            if (torn) return undefined;
             const found = resolve({ alias: name });
             if (!found.exports) missingModules.add(name);
             else missingModules.delete(name);
@@ -172,23 +176,50 @@ export function createContext(def: PluginDef): Live {
             return found.exports;
         },
 
+        onModule(name, handler) {
+            if (torn) return;
+            const off = onModule(name, exports => {
+                if (torn) return;
+                missingModules.delete(name);
+                handler(exports);
+            });
+            undo.push(off);
+        },
+
         onMessage(event, handler) {
+            if (torn) return;
             // The badge is derived from `permissions`, so the permission has to
             // actually gate something or the derivation is a decoration.
             if (!def.permissions.includes("messages:read")) {
                 ctx.log.error(`onMessage("${event}") needs the messages:read permission — ignored`);
                 return;
             }
-            const off = onMessage(event, msg => {
+            const deliver = (msg: Record<string, unknown>) => {
                 if (!torn) handler(msg);
+            };
+            const off = onMessage(event, deliver);
+            if (off) {
+                undo.push(off);
+                return;
+            }
+            // Plugins that start at document_start before WAWebMsgCollection runs
+            // subscribe as soon as the collection factory executes.
+            let detach: (() => void) | undefined;
+            const stopWaiting = onModule("WAWebMsgCollection", exports => {
+                if (torn || detach) return;
+                detach = onMessage(event, deliver, exports);
             });
-            if (off) undo.push(off);
+            undo.push(() => {
+                stopWaiting();
+                detach?.();
+                detach = undefined;
+            });
         },
 
         messageId,
 
         style(css) {
-            if (typeof document === "undefined") return () => undefined;
+            if (torn || typeof document === "undefined") return () => undefined;
 
             let current = css;
             let el: HTMLStyleElement | undefined;
@@ -252,7 +283,7 @@ export function createContext(def: PluginDef): Live {
         },
 
         bodyClass(name) {
-            if (typeof document === "undefined") return;
+            if (torn || typeof document === "undefined") return;
 
             let applied = false;
             let appliedBody: HTMLElement | undefined;
@@ -299,6 +330,7 @@ export function createContext(def: PluginDef): Live {
         },
 
         listen(target, type, handler, options) {
+            if (torn) return;
             if (!target || typeof target.addEventListener !== "function") {
                 ctx.log.warn(`could not listen for ${String(type)} — target is unavailable`);
                 return;
@@ -321,6 +353,7 @@ export function createContext(def: PluginDef): Live {
         },
 
         observe(target, init, callback) {
+            if (torn) return;
             if (typeof MutationObserver === "undefined") {
                 ctx.log.warn("MutationObserver is unavailable — observation is disabled");
                 return;
@@ -370,11 +403,18 @@ export function createContext(def: PluginDef): Live {
         },
 
         interval(fn, ms) {
+            if (torn) return;
             const feature = `Background check ${++intervalCount}`;
             let failures = 0;
             let retryAfter = 0;
             const tick = () => {
-                if (torn || Date.now() < retryAfter) return;
+                if (
+                    torn ||
+                    (typeof document !== "undefined" && document.visibilityState === "hidden") ||
+                    Date.now() < retryAfter
+                ) {
+                    return;
+                }
                 try {
                     fn();
                     if (failures) {

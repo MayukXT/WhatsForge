@@ -2,12 +2,13 @@
  * Registers the compiled-in plugins and honours the master switch.
  *
  * The plugin list is generated at build time from the folders under
- * `packages/plugins/` (ADR 0003) — there is no hand-maintained array to forget
+ * `packages/plugins/` — there is no hand-maintained array to forget
  * to update.
  */
 import discovered from "virtual:whatsforge-plugins";
 import { log } from "../log";
 import { settingsStore } from "../state/settings";
+import { initDiskPlugins, isDiskPluginsManaged } from "./disk";
 import { all, isEnabled, optionsChanged, register, start, stop, stopAll } from "./manager";
 
 let subscribed = false;
@@ -53,7 +54,10 @@ function reconcile(): void {
 export function initPlugins(): void {
     if (subscribed) return;
     subscribed = true;
-    for (const def of discovered) register(def);
+    initDiskPlugins(reconcile);
+    if (!isDiskPluginsManaged()) {
+        for (const def of discovered) register(def, { origin: "builtin" });
+    }
     log.info("plugin", `${all().length} plugins registered`);
 
     reconcile();
@@ -65,6 +69,15 @@ export function startWithoutSaving(id: string): void {
     if (!isEnabled(id)) start(id);
 }
 
+export {
+    getDiskPluginErrors,
+    getOpenPluginsBridge,
+    getRefreshPluginsBridge,
+    initDiskPlugins,
+    isDiskPluginsManaged,
+    resetDiskPluginState,
+    syncDiskPlugins
+} from "./disk";
 export * from "./manager";
 export * from "./permissions";
 export * from "./types";

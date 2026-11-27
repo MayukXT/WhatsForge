@@ -7,7 +7,7 @@ export function notificationsBlocked(): boolean {
         try {
             if (blocked()) return true;
         } catch {
-            return true;
+            // Isolate faulty blockers so one bad check doesn't silence every plugin notification.
         }
     }
     return false;
@@ -48,7 +48,7 @@ export function isRecentIncoming(
     const time = Number(message.t ?? message.timestamp);
     if (Number.isFinite(time) && time > 0) {
         const timestamp = time < 1e12 ? time * 1000 : time;
-        return timestamp >= enabledAt - 5000 && timestamp >= now - 60_000 && timestamp <= now + 60_000;
+        return timestamp >= enabledAt - 5000 && timestamp >= now - 300_000 && timestamp <= now + 300_000;
     }
     return message.isNewMsg === true;
 }

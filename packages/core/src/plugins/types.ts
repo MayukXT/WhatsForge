@@ -143,18 +143,25 @@ export interface PluginContext {
     /** Availability of a specific feature, distinct from successful plugin startup. */
     reportFeature(name: string, state: FeatureState, detail: string): void;
 
-    /** Wraps `target[key]`. Unhooked automatically on stop. */
+    /** Wraps `target[key]`. Returns false if refused. Unhooked automatically on stop. */
     wrap(
         target: Record<string, unknown>,
         key: string,
         wrapper: (original: (...args: unknown[]) => unknown, ...args: unknown[]) => unknown,
         label?: string
-    ): void;
+    ): boolean;
 
     /** Resolves a module by its registered name, or `undefined`. */
     module(name: string): Record<string, unknown> | undefined;
     /** Resolves one of core's curated aliases, or `undefined`. */
     alias(name: string): Record<string, unknown> | undefined;
+
+    /**
+     * Bind to a named module after its factory runs, before its importer resumes.
+     * Existing modules resolve once declared dependencies exist. Detached on stop;
+     * future factories retain their arity and are never executed at define time.
+     */
+    onModule(name: string, handler: (exports: Record<string, unknown>) => void): void;
 
     /**
      * Messages arriving, being edited, and being deleted, off WhatsApp's own

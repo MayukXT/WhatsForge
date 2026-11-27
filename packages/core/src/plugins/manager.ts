@@ -13,9 +13,13 @@ import { createContext, type Live } from "./context";
 import { problemsWith, riskOf } from "./permissions";
 import type { PluginDef, PluginRisk } from "./types";
 
+export type PluginOrigin = "builtin" | "custom";
+
 export interface Entry {
     readonly def: PluginDef;
     readonly risk: PluginRisk;
+    readonly origin: PluginOrigin;
+    readonly folder?: string | undefined;
     /** Present only while running. */
     live?: Live | undefined;
     /** Set when start() threw, so the panel can say why instead of lying. */
@@ -24,26 +28,32 @@ export interface Entry {
 
 const entries = new Map<string, Entry>();
 const waitingForModules = new Set<string>();
-let retryTimer: ReturnType<typeof setTimeout> | undefined;
+let retryQueued = false;
 
 onDefine(() => {
-    if (!waitingForModules.size || retryTimer !== undefined) return;
+    if (!waitingForModules.size || retryQueued) return;
     // Haste may register a whole bundle synchronously. Let it finish before a
-    // capability probe requires anything, and retry once for the whole batch.
-    retryTimer = setTimeout(() => {
-        retryTimer = undefined;
+    // capability probe requires anything, and retry in a microtask so plugins
+    // arm before the next macrotask turn.
+    retryQueued = true;
+    queueMicrotask(() => {
+        retryQueued = false;
+        if (!waitingForModules.size) return;
         for (const id of [...waitingForModules]) {
             if (isEnabled(id) && settingsStore.getGeneral().enabled) start(id);
             else waitingForModules.delete(id);
         }
         settingsStore.refresh();
-    }, 0);
+    });
 });
 
-export function register(def: PluginDef): void {
+export function register(
+    def: PluginDef,
+    meta?: { origin?: PluginOrigin | undefined; folder?: string | undefined }
+): boolean {
     if (entries.has(def.id)) {
         log.warn("plugin", `${def.id} is already registered — ignoring the second one`);
-        return;
+        return false;
     }
 
     const problems = problemsWith(def.permissions);
@@ -51,7 +61,7 @@ export function register(def: PluginDef): void {
         // Refusing to register is the point: a permission core does not
         // understand is a capability nobody reviewed.
         log.error("plugin", `${def.id} refused: ${problems.join("; ")}`);
-        return;
+        return false;
     }
 
     const permissionRisk = riskOf(def.permissions);
@@ -61,7 +71,19 @@ export function register(def: PluginDef): void {
             : def.accountRisk === "low" && permissionRisk === "safe"
               ? "caution"
               : permissionRisk;
-    entries.set(def.id, { def, risk });
+    entries.set(def.id, {
+        def,
+        risk,
+        origin: meta?.origin ?? "builtin",
+        ...(meta?.folder ? { folder: meta.folder } : {})
+    });
+    return true;
+}
+
+export function unregister(id: string): void {
+    stop(id);
+    waitingForModules.delete(id);
+    entries.delete(id);
 }
 
 export function get(id: string): Entry | undefined {
@@ -232,8 +254,7 @@ export function optionsChanged(id: string, changed: readonly string[]): void {
 /** Everything off, in one call — the master switch and teardown both use it. */
 export function stopAll(): void {
     waitingForModules.clear();
-    if (retryTimer !== undefined) clearTimeout(retryTimer);
-    retryTimer = undefined;
+    retryQueued = false;
     for (const entry of entries.values()) {
         if (entry.live) stop(entry.def.id);
     }
