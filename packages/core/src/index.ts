@@ -9,20 +9,22 @@ import { BUILD_ID, DEV, log } from "./log";
 import { ALIASES } from "./modules/aliases";
 import { describe, type Find, lazy, resolve } from "./modules/find";
 import { allRecords, install, isInstalled, moduleCount, onDefine } from "./modules/registry";
+import { initAlertBridge } from "./notifications";
 import { all, get, initPlugins, isRunning, riskOf, toggle } from "./plugins";
+import { flushHostStateSync, hydrateFromHostState } from "./state/host-bridge";
 import { settingsStore } from "./state/settings";
 import { react, reactDom } from "./ui/host";
 import { mount, mounted, syncPanelMount, unmount } from "./ui/rail";
 import { applyTheme, initTheme } from "./ui/theme";
-import { refreshUpdateInfo } from "./updater";
+import { mountToastHost } from "./ui/toast-host";
+import { initUpdaterUi, refreshUpdateInfo } from "./updater";
 
 /**
  * Re-injection guard.
  *
  * The loader re-sends the bundle on every navigation, and a stale reconnect can
  * deliver it twice to the same document. Installing twice would double every
- * listener, which is exactly how the predecessor project ended up logging each
- * message two or three times. A registered symbol is used instead of a named
+ * listener and fire each handler multiple times. A registered symbol is used instead of a named
  * property so we do not show up in `Object.keys(window)`.
  */
 const INSTALLED = Symbol.for("whatsforge.core");
@@ -41,6 +43,16 @@ function boot(): void {
         log.info("core", `${BUILD_ID}${DEV ? " (dev)" : ""} attached`);
     } catch (err) {
         log.error("core.install", err);
+    }
+
+    // Hydrate from the native host vault before plugins or themes boot so
+    // post-logout restores and strict Focus Lock engage prior to first paint.
+    try {
+        const res = hydrateFromHostState();
+        if (res.hydrated) settingsStore.reloadFromStorage();
+        else if (res.needsInitialUpload) flushHostStateSync(settingsStore.get());
+    } catch (err) {
+        log.error("core.hostHydrate", err);
     }
 
     // Before mount(): the panel reads the registry to build its plugin list, and a
@@ -71,7 +83,10 @@ function boot(): void {
     // never asks GitHub itself — the page's connect-src refuses it, and the
     // refusal is reported into WhatsApp's own error channel. See updater.ts.
     try {
+        initAlertBridge();
+        initUpdaterUi();
         refreshUpdateInfo();
+        mountToastHost();
     } catch (err) {
         log.error("core.refreshUpdateInfo", err);
     }

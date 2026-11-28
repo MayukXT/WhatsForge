@@ -10,6 +10,19 @@
 
 export type { MessageEvent, MessageLike } from "./modules/messages";
 export {
+    type AlertAction,
+    type AlertInput,
+    type AlertSeverity,
+    clearAlert,
+    dismissToast,
+    getActiveAlertCount,
+    getAlerts,
+    getWarningAlertCount,
+    pushAlert,
+    subscribeAlerts,
+    type WhatsForgeAlert
+} from "./notifications";
+export {
     blockNotifications,
     isRecentIncoming,
     notificationsBlocked,
@@ -34,3 +47,42 @@ export type {
     StringOption
 } from "./plugins/types";
 export { definePlugin } from "./plugins/types";
+export {
+    arrayBufferToBase64,
+    base64ToArrayBuffer,
+    deleteHostSoundAsset,
+    FOCUS_SESSION_STORAGE_KEY,
+    type FocusSessionRecord,
+    type HostSoundRecord,
+    isHostVaultConnected,
+    mirrorHostSoundAsset,
+    notifyHostStateChanged,
+    readHostBinding,
+    readHostFocusSession,
+    readHostSoundAssets,
+    requestHostSoundAssets,
+    saveHostFocusSession
+} from "./state/host-bridge";
+export {
+    exportRewindHistory,
+    formatStorageBytes,
+    getCachedRewindStats,
+    getRewindStats,
+    importRewindHistory,
+    isRewindVaultAvailable,
+    type RewindConfigPatch,
+    type RewindMediaMode,
+    type RewindVaultStats,
+    readRewindRecord,
+    reportRewindVaultStats,
+    saveRewindRecord,
+    subscribeRewindStats,
+    updateRewindConfig
+} from "./state/rewind-bridge";
+export { component, fragment, type HostReact, h, react } from "./ui/host";
+export {
+    closeWhatsForgePanel,
+    type RailButtonDef,
+    registerRailButton,
+    updateRailButton
+} from "./ui/rail-buttons";
