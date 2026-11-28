@@ -38,6 +38,9 @@ fn emit(level: &str, scope: &str, message: &str) {
 
     let sink = SINK.lock().unwrap();
     if let Some(path) = sink.as_ref() {
+        if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) > MAX_BYTES {
+            let _ = File::create(path);
+        }
         if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
             let _ = file.write_all(line.as_bytes());
         }

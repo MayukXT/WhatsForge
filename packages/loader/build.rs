@@ -1,10 +1,7 @@
 // Build glue, three jobs:
 //
-// 1. Embed the built core bundle and verify it against its stamped build id.
-//    The predecessor project compiled its JS in with include_str! and then
-//    edited the JS without rebuilding, so a stale script kept re-injecting and
-//    broke outgoing sends. Hashing here means that class of mistake fails the
-//    build instead of shipping.
+// 1. Embed the built core bundle and verify it against its stamped build id so
+//    stale JavaScript can never silently ship into an installer build.
 // 2. Base64 the logo once, at build time, for the installer's HTML.
 // 3. Embed the icon and the manifest (per-monitor DPI, or the WebView2 window is
 //    blurry on a scaled display) plus VERSIONINFO, which is what the UAC prompt
@@ -23,7 +20,8 @@ fn main() {
 
     let core = repo.join("packages/core/dist/whatsforge.js");
     let stamp = repo.join("packages/core/dist/build-id.txt");
-    verify_core(&core, &stamp);
+    let stamped_build_id = verify_core(&core, &stamp);
+    generate_preloaded_plugins(&repo, &out, &stamped_build_id);
 
     let logo = repo.join("assets/icons/whatsforge-128.png");
     let icon = repo.join("assets/icons/whatsforge.ico");
@@ -47,7 +45,7 @@ fn main() {
     }
 }
 
-fn verify_core(core: &Path, stamp: &Path) {
+fn verify_core(core: &Path, stamp: &Path) -> String {
     println!("cargo:rerun-if-changed={}", core.display());
     println!("cargo:rerun-if-changed={}", stamp.display());
 
@@ -80,6 +78,80 @@ fn verify_core(core: &Path, stamp: &Path) {
 
     println!("cargo:rustc-env=WF_CORE_PATH={}", core.display());
     println!("cargo:rustc-env=WF_CORE_BUILD_ID={stamped}");
+    stamped
+}
+
+fn generate_preloaded_plugins(repo: &Path, out: &Path, expected_build_id: &str) {
+    let plugins_dir = repo.join("packages/core/dist/plugins");
+    println!("cargo:rerun-if-changed={}", plugins_dir.display());
+    let dest = out.join("preloaded_plugins.rs");
+    let is_release = env::var("PROFILE").as_deref() == Ok("release");
+
+    if !plugins_dir.is_dir() {
+        if is_release {
+            panic!(
+                "no built plugins at {} — run `pnpm build` before building release installer",
+                plugins_dir.display()
+            );
+        }
+        println!(
+            "cargo:warning=no built plugins at {} yet; embedding empty list for debug/test build",
+            plugins_dir.display()
+        );
+        fs::write(
+            &dest,
+            "#[derive(Debug, Clone, Copy)]\npub struct PreloadedPlugin {\n    pub folder: &'static str,\n    pub manifest_json: &'static str,\n    pub code_js: &'static str,\n}\npub const PRELOADED_PLUGINS: &[PreloadedPlugin] = &[];\n",
+        )
+        .unwrap();
+        return;
+    }
+
+    let mut folders: Vec<(String, String, String)> = Vec::new();
+    for entry in fs::read_dir(&plugins_dir).unwrap().flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let folder = entry.file_name().to_string_lossy().into_owned();
+        let manifest_path = dir.join("plugin.json");
+        let code_path = dir.join("index.js");
+        if !manifest_path.is_file() || !code_path.is_file() {
+            continue;
+        }
+        println!("cargo:rerun-if-changed={}", manifest_path.display());
+        println!("cargo:rerun-if-changed={}", code_path.display());
+        let manifest_json = fs::read_to_string(&manifest_path).unwrap();
+        if !manifest_json.contains(expected_build_id) {
+            if is_release {
+                panic!(
+                    "plugin manifest {} does not carry core build id {expected_build_id} — run `pnpm build`",
+                    manifest_path.display()
+                );
+            }
+            println!(
+                "cargo:warning=plugin manifest {} is from an earlier core build; continuing debug/test build",
+                manifest_path.display()
+            );
+        }
+        let code_js = fs::read_to_string(&code_path).unwrap();
+        folders.push((folder, manifest_json, code_js));
+    }
+    folders.sort_by(|a, b| a.0.cmp(&b.0));
+
+    if folders.is_empty() && is_release {
+        panic!("no preloaded plugins found in {}", plugins_dir.display());
+    }
+
+    let mut generated = String::from(
+        "#[derive(Debug, Clone, Copy)]\npub struct PreloadedPlugin {\n    pub folder: &'static str,\n    pub manifest_json: &'static str,\n    pub code_js: &'static str,\n}\npub const PRELOADED_PLUGINS: &[PreloadedPlugin] = &[\n",
+    );
+    for (folder, manifest, code) in folders {
+        generated.push_str(&format!(
+            "    PreloadedPlugin {{\n        folder: {folder:?},\n        manifest_json: {manifest:?},\n        code_js: {code:?},\n    }},\n"
+        ));
+    }
+    generated.push_str("];\n");
+    fs::write(&dest, generated).unwrap();
 }
 
 fn write_resource_script(out: &Path, manifest_dir: &Path, icon: &Path) -> PathBuf {
