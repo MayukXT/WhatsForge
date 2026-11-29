@@ -1,41 +1,19 @@
-import { definePlugin, type PluginContext } from "@whatsforge/core";
-import { canonicalMessageId, findMessage } from "../shared/message-model";
-import { copyText, isMessageBubble, isSerializedMessageId, jidOf, serializeKey } from "../shared/safety";
+import { definePlugin, getRewindStats, isRewindVaultAvailable } from "@whatsforge/core";
+import { alternateId, captureMessages, hookEarlyIngestion, hookRevokes } from "./ingestion";
+import { mediaCapture } from "./media";
+import { createRamStore, historyPolicies, initDb, pruneExpiredHistory, retentionDays } from "./store";
+import { closeCard, closeDrawer, hookBubbleDecorations, injectStyles, showRevokeToast } from "./ui";
 
 /**
  * Anti-Revoke & Message Edit History.
  *
- * Captures message events in real-time, persists previous revisions in local
- * storage (IndexedDB), and injects an in-chat rewind badge on edited or deleted
- * message bubbles.
- *
- * Clicking the badge displays an origin-aware, diff-first popover and drawer,
- * styled to WhatsApp's native design system with Emil Kowalski design engineering
- * physics (no jarring pop-ins, scale(0.97) active states, spring micro-interactions).
+ * Captures message metadata, text, and media synchronously in RAM at arrival
+ * before persistence or native mutations, survives "Delete for Everyone"
+ * mid-download, persists in IndexedDB (`whatsforge_anti_revoke_v1`), and
+ * renders an in-chat Rewind button with live-updating attachment cards.
  */
-
-interface StoredMessageRevision {
-    text: string;
-    timestamp: number;
-    formattedTime?: string;
-    isDeleted?: boolean;
-}
-
-interface StoredMessageHistory {
-    id: string;
-    chatId: string;
-    sender: string;
-    originalText: string;
-    currentText: string;
-    isDeleted: boolean;
-    isEdited: boolean;
-    createdAt: number;
-    updatedAt: number;
-    revisions: StoredMessageRevision[];
-}
-
-const DB_NAME = "whatsforge_anti_revoke_v1";
-const STORE_NAME = "messages";
+let refreshHistoryPolicy: ((immediate?: boolean) => void) | undefined;
+let refreshBubbleDecorations: (() => void) | undefined;
 
 export default definePlugin({
     id: "anti-revoke",
@@ -47,11 +25,23 @@ export default definePlugin({
     tags: ["deleted", "edited", "rewind", "history", "anti-revoke", "recovery"],
     searchTerms: ["deleted messages", "unsent", "edit history", "anti-revoke", "recover", "revoked"],
     permissions: ["ui", "messages:read", "messages:store"],
-    caveat: "Only text WhatsApp exposes while this plugin is active can be captured. It cannot recover media, content never delivered to this device, or history from before activation.",
-    compatibility: ctx =>
-        ctx.alias("messages")?.MsgCollection ? true : "WhatsApp's message collection is unavailable",
+    caveat: "Keeps recent messages, edits, stickers, and media up to 64 MB per file inside Rewind Storage (8 GB by default, adjustable up to Unlimited). Messages deleted before turning this on cannot be recovered.",
+
+    compatibility: ctx => {
+        const mod = ctx.alias("messages");
+        // Allow startup at document_start before WAWebMsgCollection executes so
+        // lower-level DB/offline pipeline hooks bind ahead of offline resume.
+        if (mod && !mod.MsgCollection) return "WhatsApp's message collection is unavailable";
+        return true;
+    },
 
     settings: {
+        retainMedia: {
+            type: "boolean",
+            label: "Save photos, stickers, and files for Rewind",
+            hint: "Keeps a copy of incoming photos, stickers, and files up to 64 MB each so you can still view them if deleted.",
+            default: true
+        },
         showDeletedInChat: {
             type: "boolean",
             label: "Show Rewind on deleted messages",
@@ -67,7 +57,7 @@ export default definePlugin({
         autoRevealDeleted: {
             type: "boolean",
             label: "Auto-reveal deleted message text",
-            hint: "Displays the original recovered text directly inside the bubble with a deleted marker.",
+            hint: "Shows the last saved text before deletion directly inside deleted bubbles.",
             default: false
         },
         notifyOnRevoke: {
@@ -79,7 +69,7 @@ export default definePlugin({
         retentionDays: {
             type: "slider",
             label: "Keep history for",
-            hint: "Expired and oldest history is pruned to keep local storage within approximately 32 MB.",
+            hint: "Removes older saved browser history after this many days. Windows Rewind storage uses its own limits under Rewind Storage below.",
             default: 30,
             min: 1,
             max: 365,
@@ -89,30 +79,59 @@ export default definePlugin({
     },
 
     start(ctx) {
-        // Capture attaches *before* the database is open, and buffers.
-        //
-        // It used to live inside `initDb(...).then(...)`, so nothing was listening
-        // for the first few hundred milliseconds of a launch — which is precisely
-        // when WhatsApp replays everything that happened while the app was closed.
-        // A message deleted in that window was the one message this plugin exists
-        // to keep, and it was the one message it always missed.
-        const pending: Array<(db: IDBDatabase) => void> = [];
         let store: IDBDatabase | null = null;
         let stopped = false;
+        let dbResolved = false;
+        let resolveDbReady!: (opened: IDBDatabase | null) => void;
+        const dbReady = new Promise<IDBDatabase | null>(resolve => {
+            resolveDbReady = opened => {
+                if (dbResolved) return;
+                dbResolved = true;
+                resolve(opened);
+            };
+        });
 
-        const withDb = (job: (db: IDBDatabase) => void) => {
-            if (stopped) return;
-            if (store) job(store);
-            else if (pending.length < PENDING_LIMIT) pending.push(job);
-        };
+        const recentHistoryIds = new Set<string>();
+        const ram = createRamStore(
+            ctx,
+            () => stopped,
+            dbReady,
+            id => alternateId(ctx, id)
+        );
+        const media = mediaCapture(ctx, (id, attachment) => {
+            ram.upsert(
+                id,
+                existing =>
+                    existing
+                        ? {
+                              ...existing,
+                              updatedAt: Math.max(existing.updatedAt, Date.now()),
+                              attachment
+                          }
+                        : undefined,
+                "live"
+            );
+            ram.schedulePrune(false);
+        });
 
-        const capture = captureMessages(ctx, withDb);
-        hookRevokes(ctx, capture);
-        injectStyles(ctx);
+        const triggerRefresh = () => refreshBubbleDecorations?.();
+        const capture = captureMessages(ctx, ram, media, recentHistoryIds, triggerRefresh, showRevokeToast);
+        hookEarlyIngestion(ctx, capture, ram, media, recentHistoryIds, triggerRefresh);
+        hookRevokes(ctx, capture, ram, media);
+
+        if (typeof document !== "undefined") {
+            injectStyles(ctx);
+            const refresh = hookBubbleDecorations(ctx, () => store, ram, media);
+            refreshBubbleDecorations = refresh;
+            ctx.dispose(() => {
+                if (refreshBubbleDecorations === refresh) refreshBubbleDecorations = undefined;
+            });
+        }
 
         ctx.dispose(() => {
             stopped = true;
-            pending.length = 0;
+            resolveDbReady(null);
+            ram.dispose();
             store?.close();
             store = null;
             closeCard();
@@ -123,33 +142,60 @@ export default definePlugin({
             .then(opened => {
                 if (stopped) {
                     opened?.close();
+                    resolveDbReady(null);
                     return;
                 }
                 if (!opened) {
-                    ctx.log.warn(`history is not being saved; ${pending.length} captured messages dropped`);
-                    pending.length = 0;
+                    ctx.log.warn("history database unavailable; keeping RAM-only capture active");
+                    resolveDbReady(null);
                     return;
                 }
                 store = opened;
                 historyPolicies.set(opened, ctx);
-                const prune = () => pruneExpiredHistory(opened, retentionDays(ctx));
-                refreshHistoryPolicy = prune;
-                ctx.interval(prune, 5 * 60_000);
-                ctx.dispose(() => {
-                    historyPolicies.delete(opened);
-                    if (refreshHistoryPolicy === prune) refreshHistoryPolicy = undefined;
-                });
-                const replayed = pending.length;
-                for (const job of pending.splice(0)) job(opened);
-                if (replayed > 0)
-                    ctx.log.debug(`flushed ${replayed} messages captured before the store opened`);
 
-                hookBubbleDecorations(ctx, opened);
-                pruneExpiredHistory(opened, retentionDays(ctx));
+                let appliedDays = retentionDays(ctx);
+                let pruneTimer: ReturnType<typeof setTimeout> | undefined;
+                const runPrune = () => {
+                    appliedDays = retentionDays(ctx);
+                    pruneExpiredHistory(opened, appliedDays);
+                };
+                const schedulePolicyCheck = (immediate = false) => {
+                    const nextDays = retentionDays(ctx);
+                    if (immediate || nextDays >= appliedDays) {
+                        clearTimeout(pruneTimer);
+                        pruneTimer = undefined;
+                        runPrune();
+                        return;
+                    }
+                    // Debounce shrinking retention so dragging the slider doesn't wipe history mid-adjustment.
+                    clearTimeout(pruneTimer);
+                    pruneTimer = setTimeout(() => {
+                        pruneTimer = undefined;
+                        if (!stopped) runPrune();
+                    }, 1500);
+                };
+                refreshHistoryPolicy = schedulePolicyCheck;
+                ctx.interval(() => schedulePolicyCheck(true), 5 * 60_000);
+                ctx.dispose(() => {
+                    clearTimeout(pruneTimer);
+                    pruneTimer = undefined;
+                    historyPolicies.delete(opened);
+                    if (refreshHistoryPolicy === schedulePolicyCheck) refreshHistoryPolicy = undefined;
+                });
+
+                ram.attachDb(opened);
+                runPrune();
+                if (isRewindVaultAvailable()) {
+                    void getRewindStats();
+                }
+                resolveDbReady(opened);
+                refreshBubbleDecorations?.();
             })
             .catch(err => {
-                if (!stopped)
-                    ctx.log.warn("history storage initialization failed; capture remains inactive", err);
+                if (!stopped) {
+                    ctx.log.warn("history storage initialization failed; keeping RAM store active", err);
+                }
+                resolveDbReady(null);
             });
     },
 
@@ -160,9 +206,9 @@ export default definePlugin({
         document.querySelectorAll(".wf-revealed-text").forEach(element => {
             element.remove();
         });
+
         const showDeleted = ctx.settings.showDeletedInChat === true;
         const showEdited = ctx.settings.showEditedInChat === true;
-
         for (const badge of document.querySelectorAll<HTMLElement>(".wf-rewind-badge")) {
             const deleted = badge.classList.contains("wf-rewind-badge--deleted");
             if ((deleted && showDeleted) || (!deleted && showEdited)) continue;
@@ -171,919 +217,8 @@ export default definePlugin({
             (badge.closest(".wf-rewind-action") ?? badge).remove();
         }
 
-        if (ctx.settings.autoRevealDeleted !== true) {
-            document.querySelectorAll(".wf-revealed-text").forEach(element => {
-                element.remove();
-            });
-        } else {
+        if (ctx.settings.autoRevealDeleted === true) {
             refreshBubbleDecorations?.();
         }
     }
 });
-
-/**
- * How many messages to hold while IndexedDB opens.
- *
- * Opening takes a few hundred milliseconds at worst, so this is generous. It is
- * bounded at all because the alternative — if the database never opens — is a
- * buffer that grows for as long as WhatsApp is running.
- */
-const PENDING_LIMIT = 2000;
-const MAX_CAPTURED_TEXT = 250_000;
-const MAX_REVISIONS = 100;
-const historyPolicies = new WeakMap<IDBDatabase, PluginContext>();
-let refreshHistoryPolicy: (() => void) | undefined;
-const HISTORY_BYTES = 32 * 1024 * 1024;
-
-function retentionDays(ctx: PluginContext | undefined): number {
-    const value = Number(ctx?.settings.retentionDays);
-    return Number.isFinite(value) ? Math.min(365, Math.max(7, value)) : 30;
-}
-
-function storageFailed(db: IDBDatabase): void {
-    historyPolicies
-        .get(db)
-        ?.reportFeature?.(
-            "History storage",
-            "degraded",
-            "A local history write failed, possibly because storage is full. Message delivery is unaffected."
-        );
-}
-
-/* =========================================================================
-   Storage Layer (IndexedDB)
-   ========================================================================= */
-
-function initDb(ctx: PluginContext): Promise<IDBDatabase | null> {
-    if (typeof indexedDB === "undefined") {
-        ctx.log.warn("IndexedDB not available in current environment");
-        return Promise.resolve(null);
-    }
-
-    return new Promise(resolve => {
-        let req: IDBOpenDBRequest;
-        try {
-            req = indexedDB.open(DB_NAME, 1);
-        } catch (err) {
-            ctx.log.warn("IndexedDB could not be opened in this environment", err);
-            resolve(null);
-            return;
-        }
-        req.onupgradeneeded = () => {
-            const db = req.result;
-            if (!db.objectStoreNames.contains(STORE_NAME)) {
-                const store = db.createObjectStore(STORE_NAME, { keyPath: "id" });
-                store.createIndex("chatId", "chatId", { unique: false });
-                store.createIndex("updatedAt", "updatedAt", { unique: false });
-            }
-        };
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => {
-            ctx.log.error("Failed to open Anti-Revoke IndexedDB", req.error);
-            resolve(null);
-        };
-    });
-}
-
-function mutateRecord(
-    db: IDBDatabase,
-    id: string,
-    update: (existing: StoredMessageHistory | null) => StoredMessageHistory | undefined
-): void {
-    try {
-        // IndexedDB serializes read/write transactions on this store. Separate
-        // reads and writes lose rapid edits and can overwrite a deletion flag.
-        const tx = db.transaction(STORE_NAME, "readwrite");
-        tx.onabort = () => storageFailed(db);
-        tx.onerror = () => storageFailed(db);
-        const store = tx.objectStore(STORE_NAME);
-        const request = store.get(id);
-        request.onsuccess = () => {
-            try {
-                const next = update(request.result ?? null);
-                if (next) {
-                    // Bound unusually large revision chains while retaining the original.
-                    let characters = next.revisions.reduce((sum, revision) => sum + revision.text.length, 0);
-                    while (next.revisions.length > 2 && characters > 500_000) {
-                        characters -= next.revisions.splice(1, 1)[0]!.text.length;
-                    }
-                    store.put(next);
-                }
-            } catch {
-                tx.abort();
-            }
-        };
-    } catch {
-        // Closing the plugin can race an already queued collection event.
-    }
-}
-
-function getRecord(db: IDBDatabase, id: string): Promise<StoredMessageHistory | null> {
-    return new Promise(resolve => {
-        try {
-            const tx = db.transaction(STORE_NAME, "readonly");
-            const store = tx.objectStore(STORE_NAME);
-            const req = store.get(id);
-            req.onsuccess = () => {
-                const record = req.result as StoredMessageHistory | undefined;
-                const days = retentionDays(historyPolicies.get(db));
-                resolve(record && record.updatedAt >= Date.now() - days * 86400_000 ? record : null);
-            };
-            req.onerror = () => resolve(null);
-        } catch {
-            resolve(null);
-        }
-    });
-}
-
-function pruneExpiredHistory(db: IDBDatabase, retentionDays: number): void {
-    const cutoff = Date.now() - retentionDays * 24 * 60 * 60 * 1000;
-    try {
-        const tx = db.transaction(STORE_NAME, "readwrite");
-        const store = tx.objectStore(STORE_NAME);
-        const index = store.index("updatedAt");
-        let bytes = 0;
-        const req = index.openCursor(null, "prev");
-        tx.onabort = () => storageFailed(db);
-        tx.onerror = () => storageFailed(db);
-        req.onsuccess = () => {
-            const cursor = req.result;
-            if (cursor) {
-                const record = cursor.value as StoredMessageHistory;
-                bytes += JSON.stringify(record).length * 2;
-                if (record.updatedAt < cutoff || bytes > HISTORY_BYTES) cursor.delete();
-                cursor.continue();
-            }
-        };
-    } catch {
-        storageFailed(db);
-    }
-}
-
-function trimRevisions(revisions: StoredMessageRevision[]): void {
-    if (revisions.length <= MAX_REVISIONS) return;
-    // Keep the original plus the newest revisions, so the UI never presents a
-    // moving list of histories with no stable starting point.
-    revisions.splice(1, revisions.length - MAX_REVISIONS);
-}
-
-/* =========================================================================
-   Event Hooks & ID Serialization
-   ========================================================================= */
-
-function historyMessageId(ctx: PluginContext, msg: Record<string, unknown>): string {
-    const current = ctx.messageId(msg) || serializeKey(msg.id);
-    const original = msg.type === "revoked" ? serializeKey(msg.protocolMessageKey) : "";
-    // Revoke replaces the MID; protocolMessageKey retains the original MsgKey.
-    // Keep this history identity separate from the live key used by other plugins.
-    if (
-        isSerializedMessageId(original) &&
-        isSerializedMessageId(current) &&
-        original.split("_").slice(0, 2).join("_") === current.split("_").slice(0, 2).join("_")
-    )
-        return original;
-    return current;
-}
-
-function historyBubbleId(ctx: PluginContext, id: string): string {
-    const model = findMessage(ctx, id);
-    return (model && historyMessageId(ctx, model)) || canonicalMessageId(ctx, id);
-}
-
-/** Capture from WhatsApp's own message collection; no WA-JS runtime is involved. */
-function captureMessages(
-    ctx: PluginContext,
-    withDb: (job: (db: IDBDatabase) => void) => void
-): (msg: Record<string, unknown>) => void {
-    const capture = (msg: Record<string, unknown>, edited = false) => {
-        if (msg.type === "revoked") return;
-        const id = historyMessageId(ctx, msg);
-        // Media bytes are not archived, but a caption is useful even with an empty body.
-        const text = (
-            (typeof msg.body === "string" && msg.body) ||
-            (typeof msg.caption === "string" && msg.caption) ||
-            ""
-        ).slice(0, MAX_CAPTURED_TEXT);
-        if (!isSerializedMessageId(id) || !text) return;
-
-        // Snapshot before awaiting storage: native revoke clears and rekeys this model.
-        const now = Date.now();
-        const snapshot: StoredMessageHistory = {
-            id,
-            chatId: id.split("_")[1]!,
-            sender: jidOf(msg.author) || jidOf(msg.from) || jidOf(id.split("_")[3]),
-            originalText: text,
-            currentText: text,
-            isDeleted: false,
-            isEdited: edited || Boolean(msg.latestEditMsgKey),
-            createdAt: typeof msg.t === "number" ? msg.t * 1000 : now,
-            updatedAt: now,
-            revisions: [{ text, timestamp: now }]
-        };
-        withDb(db => {
-            mutateRecord(db, id, existing => {
-                if (!existing) return snapshot;
-                // Re-adds must not reset history. Duplicate edit signals and late
-                // hydration after a revoke must not produce spurious revisions.
-                if (!edited || existing.isDeleted || existing.currentText === text) return;
-                existing.isEdited = true;
-                existing.currentText = text;
-                existing.updatedAt = now;
-                existing.revisions.push({ text, timestamp: now });
-                trimRevisions(existing.revisions);
-                return existing;
-            });
-        });
-    };
-
-    ctx.onMessage("added", msg => capture(msg));
-    ctx.onMessage("edited", msg => capture(msg, true));
-    ctx.onMessage("revoked", msg => {
-        const id = historyMessageId(ctx, msg);
-        if (!isSerializedMessageId(id)) return;
-        const notify = ctx.settings.notifyOnRevoke === true;
-
-        withDb(db => {
-            mutateRecord(db, id, existing => {
-                const now = Date.now();
-                if (!existing) {
-                    if (notify) showRevokeToast("A message was deleted, before WhatsForge saw it");
-                    return;
-                }
-                if (existing.isDeleted) return;
-
-                existing.isDeleted = true;
-                existing.updatedAt = now;
-                existing.revisions.push({ text: existing.currentText, timestamp: now, isDeleted: true });
-                trimRevisions(existing.revisions);
-                if (notify) showRevokeToast("Message was deleted in this chat");
-                return existing;
-            });
-        });
-    });
-
-    // Activation can follow initial hydration; those models will not emit another
-    // add event. Capture loaded text without fetching any chat history.
-    const collection = ctx.alias("messages")?.MsgCollection as
-        | { getModelsArray?: () => Record<string, unknown>[]; models?: Record<string, unknown>[] }
-        | undefined;
-    const loaded = collection?.getModelsArray?.() ?? collection?.models;
-    if (Array.isArray(loaded)) for (const msg of loaded) capture(msg);
-    return capture;
-}
-
-/**
- * Capture the intact model before native deletion. sendRevoke accepts a record
- * envelope, while revoke accepts the model itself. The later collection event
- * marks deletion; a failed send must not mark an otherwise intact message deleted.
- */
-function hookRevokes(ctx: PluginContext, capture: (msg: Record<string, unknown>) => void): void {
-    const revokeAction = ctx.alias("revokeMessage");
-    if (!revokeAction) {
-        ctx.log.debug("revokeMessage did not resolve; relying on collection events alone");
-        return;
-    }
-
-    for (const method of ["sendRevoke", "revoke"]) {
-        if (typeof revokeAction[method] !== "function") continue;
-        ctx.wrap(
-            revokeAction,
-            method,
-            (original, ...args) => {
-                try {
-                    const input = args[0] as Record<string, unknown> | undefined;
-                    const msg = input?.type === "message" ? input.data : input;
-                    if (msg && typeof msg === "object") capture(msg as Record<string, unknown>);
-                } catch {
-                    ctx.log.warn("pre-delete capture failed; native deletion is unaffected");
-                }
-                return original(...args);
-            },
-            `revokeMessage.${method}`
-        );
-    }
-}
-
-/* =========================================================================
-   UI Decoration & In-Chat Popover
-   ========================================================================= */
-
-const HISTORY_ICON_SVG = `<svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M13 3a9 9 0 0 0-9 9H1l3.89 3.89.07.14L9 12H6a7 7 0 1 1 2.05 4.95l-1.42 1.42A9 9 0 1 0 13 3Zm-1 5v5l4.25 2.52.75-1.23-3.5-2.08V8H12Z"/></svg>`;
-const COPY_ICON_SVG = `<svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M16 1H6a2 2 0 0 0-2 2v12h2V3h10V1Zm3 4H10a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2Zm0 16h-9V7h9v14Z"/></svg>`;
-const CHECK_ICON_SVG = `<svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M9 16.17 4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41L9 16.17Z"/></svg>`;
-const CLOSE_ICON_SVG = `<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12 19 6.41Z"/></svg>`;
-
-let activeCard: { element: HTMLElement; badge: HTMLElement } | null = null;
-let activeDrawer: HTMLElement | null = null;
-let refreshBubbleDecorations: (() => void) | undefined;
-
-function closeCard(): void {
-    if (!activeCard) return;
-    activeCard.element.remove();
-    activeCard.badge.classList.remove("wf-badge-active");
-    activeCard.badge.setAttribute("aria-expanded", "false");
-    activeCard = null;
-}
-
-function closeDrawer(): void {
-    if (!activeDrawer) return;
-    activeDrawer.remove();
-    activeDrawer = null;
-}
-
-function rewindActionHost(bubble: HTMLElement): HTMLElement | undefined {
-    const container = bubble.querySelector<HTMLElement>("[data-testid='msg-container']");
-    const meta = (container ?? bubble).querySelector<HTMLElement>(
-        "[data-testid*='msg-meta'], [data-testid*='message-meta']"
-    );
-    if (!container) return meta?.parentElement ?? bubble;
-    if (!meta) return;
-    // The metadata is often nested in a float. Follow its branch to the painted
-    // message body, keeping the footer out of the avatar and timestamp slots.
-    let body = meta;
-    while (body.parentElement && body.parentElement !== container) body = body.parentElement;
-    return body === meta ? container : body;
-}
-
-function hookBubbleDecorations(ctx: PluginContext, db: IDBDatabase): void {
-    let stopped = false;
-    const generations = new WeakMap<HTMLElement, number>();
-    const revealDeletedText = (bubble: HTMLElement, messageId: string) => {
-        const token = `${messageId}:${generations.get(bubble) ?? 0}`;
-        if (bubble.dataset.wfRevealPending === token || bubble.querySelector(".wf-revealed-text")) return;
-        bubble.dataset.wfRevealPending = token;
-        getRecord(db, messageId).then(rec => {
-            if (stopped || bubble.dataset.wfRevealPending !== token) return;
-            delete bubble.dataset.wfRevealPending;
-            if (
-                historyBubbleId(ctx, bubble.dataset.id || "") !== messageId ||
-                ctx.settings.autoRevealDeleted !== true ||
-                !rec?.originalText ||
-                !bubble.isConnected ||
-                !isMessageBubble(bubble) ||
-                bubble.querySelector(".wf-revealed-text")
-            )
-                return;
-            const target = bubble.querySelector("span.selectable-text, div[role='row'] > div");
-            if (!target) return;
-            const revEl = document.createElement("div");
-            revEl.className = "wf-revealed-text";
-            revEl.textContent = rec.originalText;
-            revEl.dataset.wfExpires = String(rec.updatedAt + retentionDays(ctx) * 86400_000);
-            target.parentElement?.appendChild(revEl);
-        });
-    };
-
-    const scan = () => {
-        const main = document.querySelector("#main");
-        if (!main) return;
-
-        const bubbles = main.querySelectorAll<HTMLElement>("div[data-id]");
-        for (const revealed of main.querySelectorAll<HTMLElement>(".wf-revealed-text")) {
-            if (Number(revealed.dataset.wfExpires) <= Date.now()) revealed.remove();
-        }
-        for (const bubble of bubbles) {
-            if (!isMessageBubble(bubble)) continue;
-            const messageId = historyBubbleId(ctx, bubble.dataset.id || "");
-            if (!messageId) continue;
-
-            const model = findMessage(ctx, bubble.dataset.id || "");
-            const isDeleted =
-                model?.type === "revoked" || bubble.querySelector("[data-icon='recalled-msg']") !== null;
-            const isEdited =
-                !isDeleted &&
-                bubble.querySelector("[data-icon='pencil'], [data-testid='msg-edited']") !== null;
-
-            const decorationKey = `${messageId}:${isDeleted ? "deleted" : isEdited ? "edited" : "original"}`;
-            if (
-                bubble.dataset.wfRewindDecorated &&
-                (bubble.dataset.wfRewindDecorated !== decorationKey ||
-                    !bubble.querySelector(".wf-rewind-badge"))
-            ) {
-                if (activeCard && bubble.contains(activeCard.badge)) closeCard();
-                for (const stale of bubble.querySelectorAll(
-                    ".wf-rewind-action, .wf-rewind-badge, .wf-revealed-text"
-                ))
-                    stale.remove();
-                delete bubble.dataset.wfRewindDecorated;
-                delete bubble.dataset.wfRevealPending;
-                generations.set(bubble, (generations.get(bubble) ?? 0) + 1);
-            }
-            if (bubble.dataset.wfRewindDecorated === decorationKey) {
-                if (isDeleted && ctx.settings.autoRevealDeleted === true) {
-                    revealDeletedText(bubble, messageId);
-                }
-                continue;
-            }
-
-            if (!isDeleted && !isEdited) {
-                // Record incoming text from DOM if not stored
-                const selectable = bubble.querySelector("span.selectable-text")?.textContent;
-                if (selectable) {
-                    mutateRecord(db, messageId, rec => {
-                        if (!rec) {
-                            return {
-                                id: messageId,
-                                chatId: "",
-                                sender: "",
-                                originalText: selectable,
-                                currentText: selectable,
-                                isDeleted: false,
-                                isEdited: false,
-                                createdAt: Date.now(),
-                                updatedAt: Date.now(),
-                                revisions: [{ text: selectable, timestamp: Date.now() }]
-                            };
-                        }
-                    });
-                }
-                continue;
-            }
-
-            if (isDeleted && ctx.settings.showDeletedInChat !== true) continue;
-            if (isEdited && ctx.settings.showEditedInChat !== true) continue;
-
-            const host = rewindActionHost(bubble);
-            if (!host) continue;
-            bubble.dataset.wfRewindDecorated = decorationKey;
-            const action = document.createElement("div");
-            action.className = "wf-rewind-action";
-            const badge = document.createElement("button");
-            badge.type = "button";
-            badge.className = `wf-rewind-badge${isDeleted ? " wf-rewind-badge--deleted" : ""}`;
-            badge.setAttribute("aria-label", isDeleted ? "Rewind deleted message" : "Rewind edit history");
-            badge.setAttribute("aria-haspopup", "dialog");
-            badge.setAttribute("aria-expanded", "false");
-            badge.innerHTML = `${HISTORY_ICON_SVG}<span>Rewind</span>`;
-
-            badge.addEventListener("click", async event => {
-                event.preventDefault();
-                event.stopPropagation();
-                if (
-                    !bubble.isConnected ||
-                    historyBubbleId(ctx, bubble.dataset.id || "") !== messageId ||
-                    bubble.dataset.wfRewindDecorated !== decorationKey
-                )
-                    return;
-                if (activeCard?.badge === badge) {
-                    closeCard();
-                    return;
-                }
-                closeCard();
-                openPopover(ctx, badge, messageId, isDeleted, db);
-            });
-
-            action.append(badge);
-            host.append(action);
-
-            // Auto-reveal text if enabled
-            if (isDeleted && ctx.settings.autoRevealDeleted === true) {
-                revealDeletedText(bubble, messageId);
-            }
-        }
-    };
-
-    refreshBubbleDecorations = scan;
-    ctx.interval(scan, 800);
-
-    ctx.listen(document, "click", event => {
-        if (activeCard && !activeCard.element.contains(event.target as Node)) {
-            closeCard();
-        }
-    });
-
-    ctx.listen(document, "keydown", event => {
-        if ((event as KeyboardEvent).key === "Escape") {
-            if (activeDrawer) closeDrawer();
-            else if (activeCard) closeCard();
-        }
-    });
-
-    ctx.dispose(() => {
-        stopped = true;
-        closeCard();
-        closeDrawer();
-        for (const el of document.querySelectorAll(
-            ".wf-rewind-action, .wf-rewind-badge, .wf-revealed-text"
-        )) {
-            const bubble = el.closest<HTMLElement>("div[data-id]");
-            if (bubble) delete bubble.dataset.wfRewindDecorated;
-            el.remove();
-        }
-        if (refreshBubbleDecorations === scan) refreshBubbleDecorations = undefined;
-    });
-}
-
-function openPopover(
-    ctx: PluginContext,
-    badge: HTMLElement,
-    messageId: string,
-    isDeleted: boolean,
-    db: IDBDatabase
-): void {
-    const bubble = badge.closest<HTMLElement>("div[data-id]");
-    if (!bubble || historyBubbleId(ctx, bubble.dataset.id || "") !== messageId) return;
-    const pop = document.createElement("div");
-    pop.className = "wf-rewind-popover";
-    pop.setAttribute("role", "dialog");
-    pop.setAttribute("aria-label", isDeleted ? "Deleted message history" : "Edit history");
-
-    pop.innerHTML = `<div class="wf-rewind-loading">Loading message record…</div>`;
-    document.body.appendChild(pop);
-    badge.classList.add("wf-badge-active");
-    badge.setAttribute("aria-expanded", "true");
-    activeCard = { element: pop, badge };
-
-    positionPopover(badge, pop);
-
-    getRecord(db, messageId).then(record => {
-        if (!activeCard || activeCard.element !== pop) return;
-        if (!badge.isConnected || historyBubbleId(ctx, bubble.dataset.id || "") !== messageId) {
-            closeCard();
-            return;
-        }
-
-        if (!record || (!record.originalText && record.revisions.length === 0)) {
-            pop.innerHTML = `
-                <div class="wf-rewind-header">
-                    <strong>${isDeleted ? "Deleted Message" : "Edit History"}</strong>
-                </div>
-                <div class="wf-rewind-body">
-                    <p class="wf-rewind-empty">No local capture found before this message was modified.</p>
-                </div>
-            `;
-            positionPopover(badge, pop);
-            return;
-        }
-
-        const primaryText = isDeleted
-            ? record.originalText || record.currentText
-            : record.revisions[0]?.text || record.originalText;
-        const versionCount = record.revisions.length;
-
-        pop.innerHTML = `
-            <div class="wf-rewind-header">
-                <span class="wf-rewind-title">${isDeleted ? "Recovered Message" : "Previous Version"}</span>
-                <span class="wf-rewind-count">${versionCount} revision${versionCount === 1 ? "" : "s"}</span>
-            </div>
-            <div class="wf-rewind-body">
-                <div class="wf-rewind-text-box">
-                    <span class="wf-rewind-text"></span>
-                    <button type="button" class="wf-rewind-copy-btn" aria-label="Copy text" title="Copy text">
-                        ${COPY_ICON_SVG}
-                    </button>
-                </div>
-            </div>
-            ${
-                versionCount > 1
-                    ? `
-                <div class="wf-rewind-footer">
-                    <button type="button" class="wf-rewind-full-btn">
-                        <span>View all ${versionCount} versions</span>
-                        <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M8.59 16.59 13.17 12 8.59 7.41 10 6l6 6-6 6-1.41-1.41Z"/></svg>
-                    </button>
-                </div>
-            `
-                    : ""
-            }
-        `;
-
-        pop.querySelector(".wf-rewind-text")!.textContent = primaryText || "(empty)";
-
-        const copyBtn = pop.querySelector<HTMLButtonElement>(".wf-rewind-copy-btn");
-        copyBtn?.addEventListener("click", () => {
-            void copyText(primaryText).then(ok => {
-                copyBtn.innerHTML = ok ? CHECK_ICON_SVG : COPY_ICON_SVG;
-                copyBtn.classList.toggle("copied", ok);
-                setTimeout(() => {
-                    copyBtn.innerHTML = COPY_ICON_SVG;
-                    copyBtn.classList.remove("copied");
-                }, 1500);
-            });
-        });
-
-        const fullBtn = pop.querySelector(".wf-rewind-full-btn");
-        fullBtn?.addEventListener("click", () => {
-            closeCard();
-            openHistoryDrawer(record, isDeleted);
-        });
-
-        positionPopover(badge, pop);
-    });
-}
-
-function positionPopover(badge: HTMLElement, pop: HTMLElement): void {
-    const rect = badge.getBoundingClientRect();
-    const margin = 8;
-    const popWidth = Math.min(320, window.innerWidth - 32);
-    pop.style.width = `${popWidth}px`;
-
-    const spaceBelow = window.innerHeight - rect.bottom;
-    const placeBelow = spaceBelow > 180;
-
-    let left = rect.left;
-    if (left + popWidth > window.innerWidth - 16) {
-        left = window.innerWidth - popWidth - 16;
-    }
-    left = Math.max(16, left);
-
-    let top = placeBelow ? rect.bottom + margin : rect.top - pop.offsetHeight - margin;
-    top = Math.max(16, Math.min(top, window.innerHeight - pop.offsetHeight - 16));
-
-    pop.style.left = `${left}px`;
-    pop.style.top = `${top}px`;
-    pop.style.setProperty("--origin-x", `${rect.left - left + rect.width / 2}px`);
-    pop.style.setProperty("--origin-y", placeBelow ? "0px" : "100%");
-}
-
-function openHistoryDrawer(record: StoredMessageHistory, isDeleted: boolean): void {
-    closeDrawer();
-    const drawer = document.createElement("div");
-    drawer.className = "wf-rewind-drawer";
-    drawer.setAttribute("role", "dialog");
-    drawer.setAttribute("aria-label", "Full revision history");
-
-    drawer.innerHTML = `
-        <div class="wf-rewind-drawer-header">
-            <div class="wf-rewind-drawer-title">
-                <h3>Message Revision History</h3>
-                <span>${record.revisions.length} captured versions${isDeleted ? " &middot; deleted for everyone" : ""}</span>
-            </div>
-            <button type="button" class="wf-rewind-drawer-close" aria-label="Close">
-                ${CLOSE_ICON_SVG}
-            </button>
-        </div>
-        <div class="wf-rewind-drawer-list">
-            ${record.revisions
-                .map(
-                    (rev, i) => `
-                <div class="wf-rewind-version-card ${rev.isDeleted ? "wf-version-deleted" : ""}">
-                    <div class="wf-version-meta">
-                        <strong>Version ${i + 1}${rev.isDeleted ? " (Deleted)" : i === 0 ? " (Original)" : ""}</strong>
-                        <span>${new Date(rev.timestamp).toLocaleTimeString()}</span>
-                    </div>
-                    <div class="wf-version-body">${escapeHtml(rev.text)}</div>
-                </div>
-            `
-                )
-                .join("")}
-        </div>
-    `;
-
-    drawer.querySelector(".wf-rewind-drawer-close")?.addEventListener("click", closeDrawer);
-    document.body.appendChild(drawer);
-    activeDrawer = drawer;
-}
-
-function showRevokeToast(text: string): void {
-    const existing = document.querySelector(".wf-revoke-toast");
-    existing?.remove();
-
-    const toast = document.createElement("div");
-    toast.className = "wf-revoke-toast";
-    toast.textContent = text;
-    document.body.appendChild(toast);
-    setTimeout(() => toast.remove(), 3500);
-}
-
-function escapeHtml(str: string): string {
-    return str.replace(
-        /[&<>"']/g,
-        c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c] || c
-    );
-}
-
-function injectStyles(ctx: PluginContext): void {
-    ctx.style(`
-.wf-rewind-action {
-    display: flex;
-    justify-content: flex-end;
-    clear: both;
-    padding: 0 8px 8px;
-    margin-block-start: 4px;
-    box-sizing: border-box;
-}
-.wf-rewind-badge {
-    --wf-rewind-base: var(--incoming-background, #242626);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    min-block-size: 30px;
-    box-sizing: border-box;
-    padding: 4px 10px;
-    margin: 0;
-    border-radius: 999px;
-    border: 1px solid color-mix(in srgb, #25d366 40%, var(--wf-rewind-base));
-    background: linear-gradient(110deg, color-mix(in srgb, #25d366 22%, var(--wf-rewind-base)), color-mix(in srgb, #84e9cf 12%, var(--wf-rewind-base)));
-    color: var(--primary, #e9edef);
-    box-shadow: 0 2px 8px color-mix(in srgb, #25d366 12%, transparent);
-    font-family: inherit;
-    font-size: 12px;
-    font-weight: 600;
-    line-height: 20px;
-    white-space: nowrap;
-    cursor: pointer;
-    transition: box-shadow 180ms ease-out, border-color 180ms ease-out, transform 120ms ease-out;
-}
-.wf-rewind-badge svg { flex: none; width: 14px; height: 14px; }
-.wf-rewind-badge:hover, .wf-rewind-badge:focus-visible, .wf-rewind-badge.wf-badge-active {
-    border-color: #25d366;
-    box-shadow: 0 2px 14px color-mix(in srgb, #25d366 28%, transparent);
-}
-.wf-rewind-badge:hover { transform: translateY(-1px); }
-.wf-rewind-badge:focus-visible {
-    outline: 2px solid var(--primary, #e9edef);
-    outline-offset: 2px;
-}
-.wf-rewind-badge:active { transform: scale(0.97); }
-@media (prefers-reduced-motion: reduce) {
-    .wf-rewind-badge { transition: none; }
-    .wf-rewind-badge:hover, .wf-rewind-badge:active { transform: none; }
-    .wf-rewind-popover { animation: none !important; }
-}
-
-.wf-revealed-text {
-    margin-top: 4px;
-    padding: 6px 10px;
-    border-radius: 6px;
-    background: color-mix(in srgb, var(--wds-cool-gray-negative, #ea4335) 12%, transparent);
-    border-left: 3px solid var(--wds-cool-gray-negative, #ea4335);
-    color: var(--text-primary, #e9edef);
-    font-size: 13.5px;
-    line-height: 1.4;
-}
-
-/* Emil Kowalski origin-aware popover */
-.wf-rewind-popover {
-    position: fixed;
-    z-index: 10000;
-    background: var(--dropdown-background, #233138);
-    border: 1px solid var(--border-subtle, #222e35);
-    border-radius: 10px;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
-    color: var(--text-primary, #e9edef);
-    font-family: inherit;
-    font-size: 13px;
-    overflow: hidden;
-    transform-origin: var(--origin-x, center) var(--origin-y, center);
-    animation: wf-popover-in 160ms cubic-bezier(0.16, 1, 0.3, 1);
-}
-@keyframes wf-popover-in {
-    from { opacity: 0; transform: scale(0.95); }
-    to { opacity: 1; transform: scale(1); }
-}
-
-.wf-rewind-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 10px 12px;
-    border-bottom: 1px solid var(--border-subtle, #222e35);
-    background: var(--panel-header-background, #202c33);
-}
-.wf-rewind-title { font-weight: 600; color: var(--text-primary, #e9edef); font-size: 12.5px; }
-.wf-rewind-count { font-size: 11px; color: var(--text-muted, #667781); }
-
-.wf-rewind-body { padding: 10px 12px; }
-.wf-rewind-text-box {
-    position: relative;
-    padding: 8px 32px 8px 10px;
-    background: var(--input-background, #2a3942);
-    border-radius: 6px;
-    word-break: break-word;
-    max-height: 140px;
-    overflow-y: auto;
-}
-.wf-rewind-copy-btn {
-    position: absolute;
-    top: 6px;
-    right: 6px;
-    width: 24px;
-    height: 24px;
-    border: none;
-    border-radius: 4px;
-    background: transparent;
-    color: var(--text-secondary, #8696a0);
-    cursor: pointer;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    transition: transform 120ms ease-out, color 120ms ease;
-}
-.wf-rewind-copy-btn:hover { color: var(--primary, #00a884); }
-.wf-rewind-copy-btn:active { transform: scale(0.95); }
-.wf-rewind-copy-btn.copied { color: var(--primary, #00a884); }
-
-.wf-rewind-footer {
-    padding: 6px 12px;
-    background: var(--panel-header-background, #202c33);
-    border-top: 1px solid var(--border-subtle, #222e35);
-}
-.wf-rewind-full-btn {
-    width: 100%;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    background: transparent;
-    border: none;
-    color: var(--primary, #00a884);
-    font-size: 12px;
-    font-weight: 500;
-    cursor: pointer;
-    padding: 4px 0;
-}
-.wf-rewind-full-btn:active { transform: scale(0.98); }
-
-/* Drawer */
-.wf-rewind-drawer {
-    position: fixed;
-    top: 0;
-    right: 0;
-    bottom: 0;
-    width: 360px;
-    max-width: 90vw;
-    background: var(--background-default, #111b21);
-    border-left: 1px solid var(--border-subtle, #222e35);
-    z-index: 10001;
-    display: flex;
-    flex-direction: column;
-    box-shadow: -8px 0 24px rgba(0,0,0,0.35);
-    animation: wf-drawer-in 220ms cubic-bezier(0.16, 1, 0.3, 1);
-}
-@keyframes wf-drawer-in {
-    from { transform: translateX(100%); }
-    to { transform: translateX(0); }
-}
-.wf-rewind-drawer-header {
-    height: 59px;
-    padding: 0 16px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    background: var(--panel-header-background, #202c33);
-    border-bottom: 1px solid var(--border-subtle, #222e35);
-}
-.wf-rewind-drawer-title h3 { margin: 0; font-size: 15px; font-weight: 600; color: var(--text-primary, #e9edef); }
-.wf-rewind-drawer-title span { font-size: 11.5px; color: var(--text-muted, #667781); }
-.wf-rewind-drawer-close {
-    width: 32px;
-    height: 32px;
-    border-radius: 50%;
-    border: none;
-    background: transparent;
-    color: var(--text-secondary, #8696a0);
-    cursor: pointer;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-}
-.wf-rewind-drawer-close:hover { background: var(--background-default-hover, rgba(255,255,255,0.06)); color: var(--text-primary, #e9edef); }
-.wf-rewind-drawer-list {
-    flex: 1;
-    overflow-y: auto;
-    padding: 16px;
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-}
-.wf-rewind-version-card {
-    padding: 12px;
-    border-radius: 8px;
-    background: var(--input-background, #2a3942);
-    border: 1px solid var(--border-subtle, #222e35);
-}
-.wf-rewind-version-card.wf-version-deleted {
-    border-left: 3px solid var(--wds-cool-gray-negative, #ea4335);
-}
-.wf-version-meta {
-    display: flex;
-    justify-content: space-between;
-    font-size: 11.5px;
-    color: var(--text-muted, #667781);
-    margin-bottom: 6px;
-}
-.wf-version-body { font-size: 13px; color: var(--text-primary, #e9edef); line-height: 1.4; word-break: break-word; }
-
-/* Toast */
-.wf-revoke-toast {
-    position: fixed;
-    bottom: 24px;
-    left: 50%;
-    transform: translateX(-50%);
-    background: var(--panel-header-background, #202c33);
-    color: var(--text-primary, #e9edef);
-    padding: 10px 18px;
-    border-radius: 8px;
-    border: 1px solid var(--border-subtle, #222e35);
-    box-shadow: 0 4px 16px rgba(0,0,0,0.3);
-    font-size: 13px;
-    z-index: 10002;
-    animation: wf-toast-in 200ms cubic-bezier(0.16, 1, 0.3, 1);
-}
-@keyframes wf-toast-in {
-    from { opacity: 0; transform: translate(-50%, 10px); }
-    to { opacity: 1; transform: translate(-50%, 0); }
-}
-`);
-}
