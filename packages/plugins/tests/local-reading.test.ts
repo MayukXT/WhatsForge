@@ -1,12 +1,115 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
 import ghost from "../ghost-mode";
+import { hookJumpCount, jumpCount } from "../ghost-mode/jump-count";
 import { LocalReading, pendingMentionIds, pendingMessageIds } from "../ghost-mode/local-reading";
 import { domContext } from "./dom-context";
 
 const jid = "test@g.us";
 const ids = (n: number, start = 0) => Array.from({ length: n }, (_, i) => `false_${jid}_M${start + i}`);
 const cleanups: Array<() => void> = [];
+
+it("removes already-read messages from the jump button while preserving held sidebar receipts", () => {
+    const reading = new LocalReading();
+    reading.readThrough(jid, 20, ids(20), [], ids(20).at(-1)!);
+    expect(reading.counts(jid, 20)).toEqual({ kind: "held", count: 20 });
+    expect(jumpCount(reading, jid, 20, 20)).toBe(0);
+    expect(jumpCount(reading, jid, 23, 23)).toBe(3);
+    reading.readThrough(jid, 23, ids(2), ids(21, 2), ids(2).at(-1)!);
+    expect(jumpCount(reading, jid, 23, 23)).toBe(3);
+    document.body.innerHTML =
+        '<main id="main"><button><span data-testid="icon-unread-count"><span>20</span></span></button></main>';
+    const badge = document.querySelector<HTMLElement>("[data-testid]")!;
+    const props = { handleJumpToBottom: vi.fn(), chat: { id: jid, unreadCount: 20 }, newUnread: 20 };
+    Object.assign(badge, { __reactFiberTest: { memoizedProps: props } });
+    const h = domContext(ghost, { manualReadReceipts: true });
+    cleanups.push(h.stop);
+    hookJumpCount(h.ctx, () => reading);
+    h.scan();
+    expect(badge.classList.contains("wf-jump-count-empty")).toBe(true);
+    props.chat.unreadCount = props.newUnread = 23;
+    h.scan();
+    expect(badge.textContent).toBe("3");
+    expect(props.chat.unreadCount).toBe(23);
+    h.stop();
+    expect(badge.textContent).toBe("23");
+    expect(badge.className).toBe("");
+});
+
+it("tracks 4 -> 6 -> 8 group unread progression using chatId props without touching mention or cart badges", async () => {
+    const reading = new LocalReading();
+    // 4 initial unread messages arrive and are read locally (4 yellow).
+    reading.readThrough(jid, 4, ids(4), [], ids(4).at(-1)!);
+    const chat = { id: jid, unreadCount: 4 };
+    document.body.innerHTML = `<main id="main">
+        <button aria-label="Scroll to mentions"><span data-testid="icon-unread-count" id="mention-badge"><span>1</span></span></button>
+        <button aria-label="View cart"><span data-testid="icon-unread-count" id="cart-badge"><span>3</span></span></button>
+        <button aria-label="Scroll to bottom"><span data-testid="icon-unread-count" id="jump-badge"><span>4</span></span></button>
+    </main>`;
+    const jumpBadge = document.querySelector<HTMLElement>("#jump-badge")!;
+    const mentionBadge = document.querySelector<HTMLElement>("#mention-badge")!;
+    const cartBadge = document.querySelector<HTMLElement>("#cart-badge")!;
+
+    const jumpToButtonsFiber = {
+        memoizedProps: {
+            handleJumpToBottom: vi.fn(),
+            handleJumpToMention: vi.fn(),
+            chatId: { toString: () => jid },
+            newUnread: 4,
+            unreadMentionCount: 1
+        }
+    };
+    Object.assign(jumpBadge, { __reactFiberTest: { return: jumpToButtonsFiber } });
+    Object.assign(mentionBadge, {
+        __reactFiberTest: {
+            memoizedProps: { handleJumpToMention: vi.fn(), unreadMentionCount: 1 },
+            return: jumpToButtonsFiber
+        }
+    });
+    Object.assign(cartBadge, {
+        __reactFiberTest: {
+            memoizedProps: { showGroupMention: true, showIncomingMsgs: true },
+            return: jumpToButtonsFiber
+        }
+    });
+
+    const h = domContext(ghost, { manualReadReceipts: true });
+    h.ctx.alias = name => (name === "chats" ? { ChatCollection: { get: () => chat } } : undefined);
+    cleanups.push(h.stop);
+    hookJumpCount(h.ctx, () => reading);
+
+    // After reading all 4, the scroll-to-bottom badge is hidden while mention/cart badges remain untouched.
+    expect(jumpBadge.classList.contains("wf-jump-count-empty")).toBe(true);
+    expect(mentionBadge.textContent).toBe("1");
+    expect(mentionBadge.classList.contains("wf-jump-count-empty")).toBe(false);
+    expect(cartBadge.textContent).toBe("3");
+
+    // 2 new messages arrive -> native unread jumps to 6, scroll button must show 2 immediately via MutationObserver.
+    chat.unreadCount = 6;
+    jumpToButtonsFiber.memoizedProps.newUnread = 6;
+    jumpBadge.querySelector("span")!.textContent = "6";
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(jumpBadge.classList.contains("wf-jump-count-empty")).toBe(false);
+    expect(jumpBadge.textContent).toBe("2");
+
+    // User scrolls down and sees those 2 -> 6 yellow locally read, scroll badge hides again.
+    reading.readThrough(jid, 6, ids(6), [], ids(6).at(-1)!);
+    h.scan();
+    expect(jumpBadge.classList.contains("wf-jump-count-empty")).toBe(true);
+
+    // 2 more messages arrive -> native unread jumps to 8, scroll button must show 2 (not 8) and keep receipts unsent.
+    chat.unreadCount = 8;
+    jumpToButtonsFiber.memoizedProps.newUnread = 8;
+    jumpBadge.querySelector("span")!.textContent = "8";
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(jumpBadge.classList.contains("wf-jump-count-empty")).toBe(false);
+    expect(jumpBadge.textContent).toBe("2");
+    expect(chat.unreadCount).toBe(8);
+    expect(mentionBadge.textContent).toBe("1");
+    expect(cartBadge.textContent).toBe("3");
+});
 afterEach(() => {
     for (const stop of cleanups.splice(0)) stop();
     vi.restoreAllMocks();
@@ -136,7 +239,7 @@ function rect(top: number, height: number, left = 0, width = 400): DOMRect {
         }
     };
 }
-function fixture(archived = false) {
+function fixture(archived = false, scrollHeight = 2000) {
     vi.useFakeTimers();
     document.body.innerHTML = `<div ${archived ? 'data-testid="archived-chats"' : 'id="pane-side"'}><div role="row" data-jid="${jid}"><span class="slot"><span data-testid="icon-unread-count">20</span><i class="mute"></i></span></div></div><div id="main"><div class="messages" style="overflow-y:auto"></div></div>`;
     const main = document.querySelector<HTMLElement>("#main")!;
@@ -146,7 +249,10 @@ function fixture(archived = false) {
     vi.spyOn(main, "getBoundingClientRect").mockReturnValue(rect(0, 600));
     vi.spyOn(scroller, "getBoundingClientRect").mockReturnValue(rect(0, 600));
     vi.spyOn(document, "hasFocus").mockReturnValue(true);
-    Object.defineProperties(scroller, { clientHeight: { value: 600 }, scrollHeight: { value: 2000 } });
+    Object.defineProperties(scroller, {
+        clientHeight: { value: 600 },
+        scrollHeight: { value: scrollHeight }
+    });
     vi.spyOn(badge, "getBoundingClientRect").mockReturnValue(rect(80, 20, 300, 24));
     vi.spyOn(badge.parentElement!, "getBoundingClientRect").mockReturnValue(rect(50, 50, 250, 80));
     const models = ids(20).map(id => ({ id, type: "chat", getMsgChunk: () => ({ synthetic: true }) }));
@@ -190,13 +296,30 @@ function fixture(archived = false) {
 }
 
 describe("Ghost reading and archive integration", () => {
+    it("uses the native message viewport when a short group does not overflow", () => {
+        const f = fixture(false, 600);
+        f.scroller.dataset.testid = "conversation-panel-messages";
+        vi.mocked(f.scroller.getBoundingClientRect).mockReturnValue(rect(50, 550));
+        const pinned = document.createElement("div");
+        pinned.setAttribute("role", "dialog");
+        document.querySelector("#main")!.prepend(pinned);
+        vi.spyOn(pinned, "getBoundingClientRect").mockReturnValue(rect(0, 50.000004));
+        f.render(ids(20), 60);
+        f.h.scan();
+        vi.advanceTimersByTime(800);
+        f.h.scan();
+        expect(f.row.dataset.wfReadingKind).toBe("held");
+        expect(f.send).not.toHaveBeenCalled();
+    });
     it("reads a group below its nonmodal pinned-message dialog, but pauses behind a covering dialog", () => {
         const f = fixture();
         f.render(ids(20));
         const pinned = document.createElement("div");
         pinned.setAttribute("role", "dialog");
         document.querySelector("#main")!.prepend(pinned);
-        vi.spyOn(pinned, "getBoundingClientRect").mockReturnValue(rect(-49, 49));
+        // Actual Desktop geometry at zoom: pinned.bottom=151.93181228637695,
+        // viewport.top=151.9318084716797 (four millionths of a pixel overlap).
+        vi.spyOn(pinned, "getBoundingClientRect").mockReturnValue(rect(-49, 49.000004));
         f.h.scan();
         vi.advanceTimersByTime(800);
         f.h.scan();
@@ -536,5 +659,64 @@ describe("Ghost reading and archive integration", () => {
         vi.advanceTimersByTime(1000);
         f.h.scan();
         expect(f.row.querySelector(".wf-local-count")?.getAttribute("data-kind")).toBe("unseen");
+    });
+    it("turns yellow quickly after scrolling to the bottom even when an older saved anchor is offscreen", () => {
+        const saved = new LocalReading(localStorage, "whatsforge.local_reading.v1:me@c.us");
+        // Saved anchor from earlier session that is no longer in the rendered DOM rows.
+        saved.observe(jid, ids(10), ids(10).at(-1)!);
+        saved.save();
+        const f = fixture();
+        // Chat opens at the bottom showing only the newest 5 messages (older anchor is offscreen).
+        f.scroller.scrollTop = 1400; // scrollHeight(2000) - clientHeight(600) === 1400
+        f.render(ids(5, 15));
+        f.h.scan();
+        // Simulate active user scroll at the bottom — no 3s restore stall, and sidebar pushes immediately.
+        f.scroller.dispatchEvent(new Event("scroll"));
+        vi.advanceTimersByTime(220);
+        expect(f.row.querySelector(".wf-local-count")?.getAttribute("data-kind")).toBe("held");
+        expect(f.row.querySelector(".wf-local-count")?.textContent).toBe("20");
+        expect(f.send).not.toHaveBeenCalled();
+    });
+    it("marks a tall or subpixel-clipped message locally read once scrolled to the bottom", () => {
+        const f = fixture();
+        f.scroller.scrollTop = 1400; // atBottom === true
+        f.scroller.innerHTML = "";
+        const lastId = ids(1, 19)[0]!;
+        const tall = document.createElement("div");
+        tall.dataset.id = lastId;
+        tall.innerHTML = '<div data-testid="msg-container"><span data-testid="msg-meta"></span></div>';
+        // Bubble extends 120px past the bottom of the 600px viewport (taller than remaining viewport).
+        vi.spyOn(tall, "getBoundingClientRect").mockReturnValue(rect(100, 620));
+        f.scroller.append(tall);
+        f.h.scan();
+        f.scroller.dispatchEvent(new Event("scroll"));
+        vi.advanceTimersByTime(220);
+        expect(f.row.querySelector(".wf-local-count")?.getAttribute("data-kind")).toBe("held");
+        expect(f.row.querySelector(".wf-local-count")?.textContent).toBe("20");
+        expect(f.send).not.toHaveBeenCalled();
+    });
+    it("cancels a pending scroll restore immediately when the user scrolls manually", async () => {
+        const saved = new LocalReading(localStorage, "whatsforge.local_reading.v1:me@c.us");
+        saved.observe(jid, ids(5), ids(5).at(-1)!, 200);
+        saved.save();
+        const f = fixture();
+        f.h.scan();
+        let finish!: (value: boolean) => void;
+        f.openAt.mockImplementation(
+            () =>
+                new Promise<boolean>(resolve => {
+                    finish = resolve;
+                })
+        );
+        const navigation = (f.cmd.openChatFromUnread as any)({ chat: f.chat });
+        f.render(ids(5, 15));
+        f.scroller.scrollTop = 1400;
+        finish(true);
+        await navigation;
+        // User scrolls manually: must cancel restoreTarget and quickly turn yellow without waiting 10s.
+        f.scroller.dispatchEvent(new Event("scroll"));
+        vi.advanceTimersByTime(250);
+        expect(f.scroller.scrollTop).toBe(1400);
+        expect(f.row.querySelector(".wf-local-count")?.getAttribute("data-kind")).toBe("held");
     });
 });

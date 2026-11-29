@@ -1,6 +1,13 @@
 import { definePlugin, isRecentIncoming, type PluginContext, SCOPE_OPTIONS } from "@whatsforge/core";
 import { jidOf } from "../shared/safety";
-import { chatJidFromRow, chatModelFromRow, receiptChatRows, rectInHost } from "../shared/surfaces";
+import {
+    chatJidFromRow,
+    chatModelFromRow,
+    chatRowIdentity,
+    receiptChatRows,
+    rectInHost
+} from "../shared/surfaces";
+import { hookJumpCount } from "./jump-count";
 import { type LocalReading, pendingMentionIds, pendingMessageIds, startLocalReading } from "./local-reading";
 
 /**
@@ -113,17 +120,30 @@ export default definePlugin({
             hookReadReceipts(ctx, bindings);
         };
         installHooks();
+        ctx.onModule?.("WAWebPresenceChatAction", () => installHooks());
+        ctx.onModule?.("WAWebUpdateUnreadChatAction", () => installHooks());
         // Presence/read modules are often registered only after the first
         // relevant WhatsApp surface is opened. Retrying is cheap, idempotent,
         // and means startup order cannot permanently disable a plugin.
-        ctx.interval(installHooks, 1000);
+        ctx.interval(() => {
+            if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+            installHooks();
+        }, 2000);
         markReadWhenYouReply(ctx);
-        const reading = startLocalReading(ctx);
+        let syncSidebar: (() => void) | undefined;
+        let syncJumpCount: (() => void) | undefined;
+        const reading = startLocalReading(ctx, () => {
+            syncJumpCount?.();
+            syncSidebar?.();
+        });
         localReading = reading.ledger;
         ctx.dispose(() => {
             localReading = undefined;
+            syncSidebar = undefined;
+            syncJumpCount = undefined;
         });
-        injectChatListMarkReadButtons(ctx, reading.ledger);
+        syncSidebar = injectChatListMarkReadButtons(ctx, reading.ledger);
+        syncJumpCount = hookJumpCount(ctx, reading.ledger);
         injectStyles(ctx);
     },
 
@@ -335,194 +355,17 @@ export async function sendManualReadReceipt(ctx: PluginContext, chatOrJid: unkno
 
 const DOUBLE_CHECK_SVG = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 12 4 4L17 6m-5 10L22 6"/></svg>`;
 
-function injectChatListMarkReadButtons(ctx: PluginContext, ledger: () => LocalReading): void {
-    const scan = () => {
-        const rows = receiptChatRows();
-        const activeJid = activeChatJid(ctx);
-        if (ctx.settings.manualReadReceipts !== true) {
-            document.querySelectorAll(".wf-local-count, .wf-local-mention").forEach(badge => {
-                badge.remove();
-            });
-            document.querySelectorAll(".wf-reading-count").forEach(row => {
-                row.classList.remove("wf-reading-count");
-                row.removeAttribute("data-wf-reading-kind");
-                row.removeAttribute("data-wf-mention-kind");
-            });
-            document.querySelectorAll(".wf-mark-read-row-btn").forEach(button => {
-                button.remove();
-            });
-            document
-                .querySelectorAll<HTMLElement>(".wf-mark-read-slot-host, .wf-local-read")
-                .forEach(element => {
-                    releaseActionHost(element);
-                    element.classList.remove("wf-local-read");
-                });
-            document.querySelectorAll(".wf-mark-read-ready, .wf-mark-read-active").forEach(element => {
-                element.classList.remove("wf-mark-read-ready", "wf-mark-read-active");
-            });
-            return;
-        }
+function injectChatListMarkReadButtons(ctx: PluginContext, ledger: () => LocalReading): () => void {
+    let stopped = false;
+    let scanning = false;
+    let observedPane: Element | null = null;
+    let paneObserver: MutationObserver | undefined;
+    let queued = false;
+    let hasRenderedDecorations = false;
 
-        for (const row of rows) {
-            const unreadBadge = row.querySelector<HTMLElement>("[data-testid='icon-unread-count']");
-            const jid = chatJidFromRow(row);
-            const model = chatModelFromRow(row) ?? (ctx.alias("chats") as any)?.ChatCollection?.get?.(jid);
-            const inScope = Boolean(jid && ctx.inScope(model ?? jid));
-            row.classList.toggle("wf-mark-read-ready", Boolean(unreadBadge && jid));
-            row.classList.toggle("wf-mark-read-active", Boolean(jid && activeJid && jid === activeJid));
-
-            // The action deliberately lives beside an existing unread count.
-            // This keeps the list quiet and makes it impossible to mark the
-            // wrong row after WhatsApp virtualizes or reorders the list.
-            if (!unreadBadge || !inScope) {
-                row.querySelectorAll(".wf-local-count, .wf-local-mention").forEach(badge => {
-                    badge.remove();
-                });
-                row.classList.remove("wf-reading-count");
-                delete row.dataset.wfReadingKind;
-                delete row.dataset.wfMentionKind;
-                row.querySelector(".wf-mark-read-row-btn")?.remove();
-                row.querySelector<HTMLElement>(".wf-mark-read-slot-host") &&
-                    releaseActionHost(row.querySelector<HTMLElement>(".wf-mark-read-slot-host")!);
-                continue;
-            }
-
-            const host = unreadBadge.parentElement;
-            if (!host) continue;
-            prepareActionHost(host);
-
-            const nativeCount = Number(model?.unreadCount ?? unreadBadge.textContent?.replace(/[^0-9]/g, ""));
-            if (
-                Number.isInteger(nativeCount) &&
-                nativeCount > 0 &&
-                ctx.settings.keepUnreadAfterViewing !== false
-            ) {
-                const getters = ctx.alias("msgGetters") as Record<string, any> | undefined;
-                const pending = model ? pendingMessageIds(model, getters?.getIsUnreadType) : [];
-                const captured = model
-                    ? ledger().rememberMentions(jid, pendingMentionIds(model, pending))
-                    : false;
-                const reconciled = model ? ledger().reconcile(jid, nativeCount, pending) : false;
-                if (captured || reconciled) ledger().save();
-                const state = ledger().counts(jid, nativeCount);
-                let count = row.querySelector<HTMLElement>(".wf-local-count");
-                if (!count) {
-                    count = document.createElement("span");
-                    count.className = "wf-local-count";
-                    host.append(count);
-                }
-                if (count.parentElement !== host) host.append(count);
-                if (count.textContent !== String(state.count)) count.textContent = String(state.count);
-                count.dataset.kind = state.kind;
-                count.setAttribute(
-                    "aria-label",
-                    `${state.count} ${state.kind === "unseen" ? "messages not read locally" : "messages read locally; receipts not sent"}`
-                );
-                count.title = count.getAttribute("aria-label")!;
-                row.classList.add("wf-reading-count");
-                row.dataset.wfReadingKind = state.kind;
-                const mentions = ledger().mentions(jid);
-                const heldMentions = new Set(ledger().snapshot(jid));
-                const mentionKind =
-                    mentions.length && mentions.every(id => heldMentions.has(id)) ? "held" : "unseen";
-                row.dataset.wfMentionKind = mentionKind;
-                const nativeMention = row.querySelector("[data-testid='icon-mentions']");
-                let mention = row.querySelector<HTMLElement>(".wf-local-mention");
-                if (mentions.length && !nativeMention) {
-                    if (!mention) {
-                        mention = document.createElement("span");
-                        mention.className = "wf-local-mention";
-                        mention.textContent = "@";
-                    }
-                    if (mention.parentElement !== host) host.insertBefore(mention, unreadBadge);
-                    const isHeld = mentionKind === "held";
-                    mention.dataset.kind = isHeld ? "held" : "unseen";
-                    mention.setAttribute(
-                        "aria-label",
-                        isHeld ? "Mention read locally; receipt not sent" : "Unread mention"
-                    );
-                    mention.title = mention.getAttribute("aria-label")!;
-                } else mention?.remove();
-                positionReceiptButton(count, unreadBadge, host);
-            } else {
-                if (nativeCount === 0 && ledger().reconcile(jid, 0)) ledger().save();
-                row.querySelectorAll(".wf-local-count, .wf-local-mention").forEach(badge => {
-                    badge.remove();
-                });
-                row.classList.remove("wf-reading-count");
-                delete row.dataset.wfReadingKind;
-                delete row.dataset.wfMentionKind;
-            }
-            if (ctx.settings.showInChatListRow !== true) {
-                row.querySelector(".wf-mark-read-row-btn")?.remove();
-                row.classList.remove("wf-mark-read-ready");
-                continue;
-            }
-
-            const existing = row.querySelector<HTMLButtonElement>(".wf-mark-read-row-btn");
-            if (existing) {
-                if (existing.dataset.jid !== jid) {
-                    existing.dataset.jid = jid;
-                    existing.disabled = false;
-                    existing.removeAttribute("aria-busy");
-                    existing.classList.remove("sent", "failed");
-                    existing.title = "Mark chat as read (send blue ticks)";
-                }
-                if (existing.parentElement !== host) {
-                    const previousHost = existing.parentElement;
-                    host.append(existing);
-                    if (previousHost instanceof HTMLElement) releaseActionHost(previousHost);
-                }
-                positionReceiptButton(existing, unreadBadge, host);
-                continue;
-            }
-
-            const button = document.createElement("button");
-            button.type = "button";
-            button.className = "wf-mark-read-row-btn";
-            button.dataset.jid = jid;
-            button.setAttribute("aria-label", "Mark chat as read and send blue ticks");
-            button.title = "Mark chat as read (send blue ticks)";
-            button.innerHTML = DOUBLE_CHECK_SVG;
-            button.addEventListener("click", event => {
-                event.preventDefault();
-                event.stopPropagation();
-                event.stopImmediatePropagation();
-                if (button.disabled) return;
-                button.disabled = true;
-                button.setAttribute("aria-busy", "true");
-                const currentJid = chatJidFromRow(row);
-                const target = chatModelFromRow(row) ?? currentJid;
-                void sendManualReadReceipt(ctx, target).then(sent => {
-                    if (
-                        !button.isConnected ||
-                        chatJidFromRow(row) !== currentJid ||
-                        button.dataset.jid !== currentJid
-                    )
-                        return;
-                    button.disabled = false;
-                    button.removeAttribute("aria-busy");
-                    button.classList.toggle("sent", sent);
-                    button.classList.toggle("failed", !sent);
-                    button.title = sent
-                        ? "Read receipt sent"
-                        : "Could not mark this chat as read — WhatsApp action unavailable";
-                    ctx.timeout(() => {
-                        if (chatJidFromRow(row) !== currentJid) return;
-                        button.classList.remove("sent", "failed");
-                        button.title = "Mark chat as read (send blue ticks)";
-                    }, 1600);
-                });
-            });
-
-            host.append(button);
-            positionReceiptButton(button, unreadBadge, host);
-        }
-    };
-
-    ctx.interval(scan, 1000);
-    scan();
-    ctx.dispose(() => {
+    const cleanupAll = () => {
+        if (!hasRenderedDecorations) return;
+        hasRenderedDecorations = false;
         document.querySelectorAll(".wf-local-count, .wf-local-mention").forEach(badge => {
             badge.remove();
         });
@@ -541,7 +384,292 @@ function injectChatListMarkReadButtons(ctx: PluginContext, ledger: () => LocalRe
         document.querySelectorAll(".wf-mark-read-ready, .wf-mark-read-active").forEach(element => {
             element.classList.remove("wf-mark-read-ready", "wf-mark-read-active");
         });
+    };
+
+    const scheduleScan = () => {
+        if (stopped || scanning || queued) return;
+        queued = true;
+        const run = () => {
+            queued = false;
+            if (!stopped) scan();
+        };
+        if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+            window.requestAnimationFrame(run);
+        } else {
+            queueMicrotask(run);
+        }
+    };
+
+    const ensurePaneObserver = () => {
+        if (typeof document === "undefined" || typeof MutationObserver === "undefined") return;
+        const pane = document.querySelector("#pane-side");
+        if (pane === observedPane) return;
+        paneObserver?.disconnect();
+        paneObserver = undefined;
+        observedPane = pane;
+        if (!pane || stopped) return;
+        try {
+            paneObserver = new MutationObserver(records => {
+                if (stopped || scanning) return;
+                for (const rec of records) {
+                    const target = rec.target instanceof Element ? rec.target : rec.target.parentElement;
+                    if (target?.closest(".wf-local-count, .wf-local-mention, .wf-mark-read-row-btn")) {
+                        continue;
+                    }
+                    scheduleScan();
+                    return;
+                }
+            });
+            paneObserver.observe(pane, { childList: true, subtree: true, characterData: true });
+        } catch {
+            paneObserver = undefined;
+        }
+    };
+
+    const scan = () => {
+        if (stopped || scanning) return;
+        scanning = true;
+        try {
+            ensurePaneObserver();
+            if (ctx.settings.manualReadReceipts !== true) {
+                cleanupAll();
+                return;
+            }
+
+            const rows = receiptChatRows();
+            const activeJid = activeChatJid(ctx);
+            const chatsCollection = (ctx.alias("chats") as any)?.ChatCollection;
+            const getters = ctx.alias("msgGetters") as Record<string, any> | undefined;
+            const hostsToPrepare = new Set<HTMLElement>();
+            const pendingPositions: Array<{ element: HTMLElement; badge: HTMLElement; host: HTMLElement }> =
+                [];
+            let anyLedgerChanged = false;
+
+            for (const row of rows) {
+                const unreadBadge = row.querySelector<HTMLElement>("[data-testid='icon-unread-count']");
+                const hadDecoration =
+                    row.classList.contains("wf-mark-read-ready") ||
+                    row.classList.contains("wf-reading-count") ||
+                    row.classList.contains("wf-mark-read-active");
+                // Most sidebar rows are already read and undecorated; skip React fiber walks on them.
+                if (!unreadBadge && !hadDecoration) continue;
+
+                const identity = chatRowIdentity(row);
+                const jid = identity.jid;
+                const model = identity.model ?? chatsCollection?.get?.(jid);
+                const inScope = Boolean(jid && ctx.inScope(model ?? jid));
+                row.classList.toggle("wf-mark-read-ready", Boolean(unreadBadge && jid));
+                row.classList.toggle("wf-mark-read-active", Boolean(jid && activeJid && jid === activeJid));
+
+                // The action deliberately lives beside an existing unread count.
+                // This keeps the list quiet and makes it impossible to mark the
+                // wrong row after WhatsApp virtualizes or reorders the list.
+                if (!unreadBadge || !inScope) {
+                    if (hadDecoration) {
+                        row.querySelectorAll(".wf-local-count, .wf-local-mention").forEach(badge => {
+                            badge.remove();
+                        });
+                        row.classList.remove("wf-reading-count");
+                        delete row.dataset.wfReadingKind;
+                        delete row.dataset.wfMentionKind;
+                        row.querySelector(".wf-mark-read-row-btn")?.remove();
+                        const slotHost = row.querySelector<HTMLElement>(".wf-mark-read-slot-host");
+                        if (slotHost) releaseActionHost(slotHost);
+                    }
+                    continue;
+                }
+
+                const host = unreadBadge.parentElement;
+                if (!host) continue;
+                hasRenderedDecorations = true;
+                hostsToPrepare.add(host);
+
+                const nativeCount = Number(
+                    model?.unreadCount ?? unreadBadge.textContent?.replace(/[^0-9]/g, "")
+                );
+                if (
+                    Number.isInteger(nativeCount) &&
+                    nativeCount > 0 &&
+                    ctx.settings.keepUnreadAfterViewing !== false
+                ) {
+                    const pending = model ? pendingMessageIds(model, getters?.getIsUnreadType) : [];
+                    const captured = model
+                        ? ledger().rememberMentions(jid, pendingMentionIds(model, pending))
+                        : false;
+                    const reconciled = model ? ledger().reconcile(jid, nativeCount, pending) : false;
+                    if (captured || reconciled) anyLedgerChanged = true;
+                    const state = ledger().counts(jid, nativeCount);
+                    let count = row.querySelector<HTMLElement>(".wf-local-count");
+                    if (!count) {
+                        count = document.createElement("span");
+                        count.className = "wf-local-count";
+                        host.append(count);
+                    } else if (count.parentElement !== host) {
+                        host.append(count);
+                    }
+                    const nextText = String(state.count);
+                    if (count.textContent !== nextText) count.textContent = nextText;
+                    if (count.dataset.kind !== state.kind) count.dataset.kind = state.kind;
+                    const nextLabel = `${state.count} ${state.kind === "unseen" ? "messages not read locally" : "messages read locally; receipts not sent"}`;
+                    if (count.getAttribute("aria-label") !== nextLabel) {
+                        count.setAttribute("aria-label", nextLabel);
+                        count.title = nextLabel;
+                    }
+                    if (!row.classList.contains("wf-reading-count")) row.classList.add("wf-reading-count");
+                    if (row.dataset.wfReadingKind !== state.kind) row.dataset.wfReadingKind = state.kind;
+                    const mentions = ledger().mentions(jid);
+                    const heldMentions = new Set(ledger().snapshot(jid));
+                    const mentionKind =
+                        mentions.length && mentions.every(id => heldMentions.has(id)) ? "held" : "unseen";
+                    if (row.dataset.wfMentionKind !== mentionKind) row.dataset.wfMentionKind = mentionKind;
+                    const nativeMention = row.querySelector("[data-testid='icon-mentions']");
+                    let mention = row.querySelector<HTMLElement>(".wf-local-mention");
+                    if (mentions.length && !nativeMention) {
+                        if (!mention) {
+                            mention = document.createElement("span");
+                            mention.className = "wf-local-mention";
+                            mention.textContent = "@";
+                        }
+                        if (mention.parentElement !== host) host.insertBefore(mention, unreadBadge);
+                        const isHeld = mentionKind === "held";
+                        const nextMentionKind = isHeld ? "held" : "unseen";
+                        if (mention.dataset.kind !== nextMentionKind) mention.dataset.kind = nextMentionKind;
+                        const mentionLabel = isHeld
+                            ? "Mention read locally; receipt not sent"
+                            : "Unread mention";
+                        if (mention.getAttribute("aria-label") !== mentionLabel) {
+                            mention.setAttribute("aria-label", mentionLabel);
+                            mention.title = mentionLabel;
+                        }
+                    } else mention?.remove();
+                    pendingPositions.push({ element: count, badge: unreadBadge, host });
+                } else {
+                    if (nativeCount === 0 && ledger().reconcile(jid, 0)) anyLedgerChanged = true;
+                    row.querySelectorAll(".wf-local-count, .wf-local-mention").forEach(badge => {
+                        badge.remove();
+                    });
+                    row.classList.remove("wf-reading-count");
+                    delete row.dataset.wfReadingKind;
+                    delete row.dataset.wfMentionKind;
+                }
+
+                if (ctx.settings.showInChatListRow !== true) {
+                    row.querySelector(".wf-mark-read-row-btn")?.remove();
+                    row.classList.remove("wf-mark-read-ready");
+                    continue;
+                }
+
+                const existing = row.querySelector<HTMLButtonElement>(".wf-mark-read-row-btn");
+                if (existing) {
+                    if (existing.dataset.jid !== jid) {
+                        existing.dataset.jid = jid;
+                        existing.disabled = false;
+                        existing.removeAttribute("aria-busy");
+                        existing.classList.remove("sent", "failed");
+                        existing.title = "Mark chat as read (send blue ticks)";
+                    }
+                    if (existing.parentElement !== host) {
+                        const previousHost = existing.parentElement;
+                        host.append(existing);
+                        if (previousHost instanceof HTMLElement) releaseActionHost(previousHost);
+                    }
+                    pendingPositions.push({ element: existing, badge: unreadBadge, host });
+                    continue;
+                }
+
+                const button = document.createElement("button");
+                button.type = "button";
+                button.className = "wf-mark-read-row-btn";
+                button.dataset.jid = jid;
+                button.setAttribute("aria-label", "Mark chat as read and send blue ticks");
+                button.title = "Mark chat as read (send blue ticks)";
+                button.innerHTML = DOUBLE_CHECK_SVG;
+                button.addEventListener("click", event => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    event.stopImmediatePropagation();
+                    if (button.disabled) return;
+                    button.disabled = true;
+                    button.setAttribute("aria-busy", "true");
+                    const currentJid = chatJidFromRow(row);
+                    const target = chatModelFromRow(row) ?? currentJid;
+                    void sendManualReadReceipt(ctx, target).then(sent => {
+                        if (
+                            !button.isConnected ||
+                            chatJidFromRow(row) !== currentJid ||
+                            button.dataset.jid !== currentJid
+                        )
+                            return;
+                        button.disabled = false;
+                        button.removeAttribute("aria-busy");
+                        button.classList.toggle("sent", sent);
+                        button.classList.toggle("failed", !sent);
+                        button.title = sent
+                            ? "Read receipt sent"
+                            : "Could not mark this chat as read — WhatsApp action unavailable";
+                        ctx.timeout(() => {
+                            if (chatJidFromRow(row) !== currentJid) return;
+                            button.classList.remove("sent", "failed");
+                            button.title = "Mark chat as read (send blue ticks)";
+                        }, 1600);
+                    });
+                });
+
+                host.append(button);
+                pendingPositions.push({ element: button, badge: unreadBadge, host });
+            }
+
+            // Batch host style reads before any style writes to avoid forced synchronous reflows.
+            const hostsNeedingPosition: HTMLElement[] = [];
+            for (const host of hostsToPrepare) {
+                if (!host.classList.contains("wf-mark-read-slot-host")) {
+                    const pos = getComputedStyle(host).position;
+                    if (!pos || pos === "static") hostsNeedingPosition.push(host);
+                }
+            }
+            for (const host of hostsToPrepare) {
+                if (!host.classList.contains("wf-mark-read-slot-host")) {
+                    host.classList.add("wf-mark-read-slot-host");
+                }
+                if (host.getAttribute("aria-hidden") === "true") {
+                    host.dataset.wfRestoreAriaHidden = "true";
+                    host.removeAttribute("aria-hidden");
+                }
+            }
+            for (const host of hostsNeedingPosition) {
+                host.dataset.wfReceiptPosition = host.style.position;
+                host.style.position = "relative";
+            }
+
+            // Batch all bounding-rect reads before applying inline coordinates.
+            const slots = pendingPositions.map(item => ({
+                element: item.element,
+                slot: rectInHost(item.badge.getBoundingClientRect(), item.host)
+            }));
+            for (const { element, slot } of slots) {
+                applySlotStyle(element, slot);
+            }
+
+            if (anyLedgerChanged) ledger().save();
+        } finally {
+            scanning = false;
+        }
+    };
+
+    ctx.interval(() => {
+        if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+        scan();
+    }, 2000);
+    scan();
+    ctx.dispose(() => {
+        stopped = true;
+        paneObserver?.disconnect();
+        paneObserver = undefined;
+        observedPane = null;
+        hasRenderedDecorations = true;
+        cleanupAll();
     });
+    return scan;
 }
 
 function activeChatJid(ctx: PluginContext): string {
@@ -549,18 +677,6 @@ function activeChatJid(ctx: PluginContext): string {
     const collection = (chats as Record<string, unknown> | undefined)?.ChatCollection;
     const current = (collection as { getActive?: () => Record<string, unknown> } | undefined)?.getActive?.();
     return jidOf(current?.id) || jidOf(current);
-}
-
-function prepareActionHost(host: HTMLElement): void {
-    host.classList.add("wf-mark-read-slot-host");
-    if (getComputedStyle(host).position === "static" || !getComputedStyle(host).position) {
-        host.dataset.wfReceiptPosition = host.style.position;
-        host.style.position = "relative";
-    }
-    if (host.getAttribute("aria-hidden") === "true") {
-        host.dataset.wfRestoreAriaHidden = "true";
-        host.removeAttribute("aria-hidden");
-    }
 }
 
 function releaseActionHost(host: HTMLElement): void {
@@ -575,12 +691,18 @@ function releaseActionHost(host: HTMLElement): void {
     host.classList.remove("wf-mark-read-slot-host");
 }
 
-function positionReceiptButton(button: HTMLElement, badge: HTMLElement, host: HTMLElement): void {
-    const slot = rectInHost(badge.getBoundingClientRect(), host);
-    button.style.left = `${slot.left}px`;
-    button.style.top = `${slot.top}px`;
-    button.style.width = `${slot.width}px`;
-    button.style.height = `${slot.height}px`;
+function applySlotStyle(
+    element: HTMLElement,
+    slot: { left: number; top: number; width: number; height: number }
+): void {
+    const left = `${slot.left}px`;
+    const top = `${slot.top}px`;
+    const width = `${slot.width}px`;
+    const height = `${slot.height}px`;
+    if (element.style.left !== left) element.style.left = left;
+    if (element.style.top !== top) element.style.top = top;
+    if (element.style.width !== width) element.style.width = width;
+    if (element.style.height !== height) element.style.height = height;
 }
 
 function injectStyles(ctx: PluginContext): void {
@@ -636,9 +758,9 @@ function injectStyles(ctx: PluginContext): void {
 .wf-local-mention[data-kind="held"] { color:var(--wf-local-held,#f4c34e); }
 .wf-mark-read-ready:focus-within .wf-local-count { visibility:hidden; }
 .wf-mark-read-row-btn svg { display:block; flex:none; width:18px; height:18px; pointer-events:none; }
-.wf-mark-read-row-btn:focus-visible { outline:2px solid var(--primary,#25d366); outline-offset:2px; }
+.wf-mark-read-row-btn:focus-visible { outline:2px solid var(--wf-green, var(--WDS-accent, #25d366)); outline-offset:2px; }
 .wf-mark-read-row-btn[aria-busy="true"] { color: var(--text-secondary, #8696a0); cursor: progress; }
-.wf-mark-read-row-btn.sent { color: var(--primary, #00a884); }
+.wf-mark-read-row-btn.sent { color: var(--wf-green, var(--WDS-accent, #00a884)); }
 .wf-mark-read-row-btn.failed { color: var(--wds-cool-gray-negative, #ea4335); }
 @media (hover: hover) and (pointer: fine) {
     .wf-mark-read-ready:hover .wf-mark-read-row-btn {
@@ -649,7 +771,7 @@ function injectStyles(ctx: PluginContext): void {
         visibility: hidden;
     }
     .wf-mark-read-ready:hover .wf-local-count { visibility:hidden; }
-    .wf-mark-read-row-btn:hover { color: var(--primary, #00a884); background: var(--background-default-hover, rgba(255,255,255,0.08)); }
+    .wf-mark-read-row-btn:hover { color: var(--wf-green, var(--WDS-accent, #00a884)); background: var(--background-default-hover, rgba(255,255,255,0.08)); }
 }
 @media (prefers-reduced-motion: reduce) {
     .wf-mark-read-row-btn { transition: none; }
