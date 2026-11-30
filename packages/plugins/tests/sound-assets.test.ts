@@ -18,16 +18,16 @@ it("persists uploaded sounds with a transactional library limit and explicit del
     vi.stubGlobal("indexedDB", new IDBFactory());
     const library = new SoundAssets();
     cleanup.push(() => library.close());
-    for (let i = 0; i < 12; i++)
+    for (let i = 0; i < 50; i++)
         await library.put({ id: `asset:${i}`, name: "sound.wav", bytes: new ArrayBuffer(12), duration: 1 });
     await expect(
         library.put({ id: "asset:full", name: "overflow.wav", bytes: new ArrayBuffer(12), duration: 1 })
     ).rejects.toThrow("full");
-    expect(await library.list()).toHaveLength(12);
+    expect(await library.list()).toHaveLength(50);
     await library.remove("asset:0");
     const next = new SoundAssets();
     cleanup.push(() => next.close());
-    expect(await next.list()).toHaveLength(11);
+    expect(await next.list()).toHaveLength(49);
     await expect(
         next.put({
             id: "asset:huge",
@@ -36,7 +36,7 @@ it("persists uploaded sounds with a transactional library limit and explicit del
             duration: 1
         })
     ).rejects.toThrow();
-    expect(await next.list()).toHaveLength(11);
+    expect(await next.list()).toHaveLength(49);
 });
 
 it("validates size, file signature and decoded duration instead of trusting a filename", async () => {
@@ -48,15 +48,39 @@ it("validates size, file signature and decoded duration instead of trusting a fi
             decodeAudioData = decode;
         }
     );
-    await expect(decodeSound(new ArrayBuffer(MAX_SOUND_BYTES + 1))).rejects.toThrow("2 MB");
+    await expect(decodeSound(new ArrayBuffer(MAX_SOUND_BYTES + 1))).rejects.toThrow("10 MB");
     await expect(decodeSound(new TextEncoder().encode("not an audio file").buffer)).rejects.toThrow(
-        "not an MP3"
+        "Choose an audio file"
     );
     expect(decode).not.toHaveBeenCalled();
     const wav = new TextEncoder().encode("RIFFxxxxWAVEdata").buffer;
     expect((await decodeSound(wav)).duration).toBe(1);
+    const ogg = new TextEncoder().encode("OggS\x00\x02data").buffer;
+    expect((await decodeSound(ogg)).duration).toBe(1);
+    const m4a = new TextEncoder().encode("\x00\x00\x00\x20ftypM4A ").buffer;
+    expect((await decodeSound(m4a)).duration).toBe(1);
     duration = 16;
     await expect(decodeSound(wav)).rejects.toThrow("15 seconds");
+});
+
+it("merges missing host sounds even when IndexedDB already contains entries", async () => {
+    vi.stubGlobal("indexedDB", new IDBFactory());
+    const sampleB64 = btoa("RIFFxxxxWAVEdata");
+    (globalThis as Record<symbol, unknown>)[Symbol.for("whatsforge.host_sounds")] = [
+        { id: "asset:existing", name: "one.wav", duration: 1, base64: sampleB64 },
+        { id: "asset:recovered", name: "two.wav", duration: 2, base64: sampleB64 }
+    ];
+    const first = new SoundAssets();
+    cleanup.push(() => first.close());
+    await first.put({
+        id: "asset:existing",
+        name: "one.wav",
+        bytes: new TextEncoder().encode("RIFFxxxxWAVEdata").buffer,
+        duration: 1
+    });
+    const merged = await first.list();
+    expect(merged.map(a => a.id).sort()).toEqual(["asset:existing", "asset:recovered"]);
+    delete (globalThis as Record<symbol, unknown>)[Symbol.for("whatsforge.host_sounds")];
 });
 
 it.each([false, true])(
@@ -148,7 +172,7 @@ it.each([false, true])(
         eligible = false;
         native.showMessageNotification(event);
         expect(nativeTone).toHaveBeenCalledTimes(suspended ? 2 : 1);
-        const f = domContext(focus);
+        const f = domContext(focus, { alwaysMute: true });
         f.ctx.module = h.ctx.module;
         f.ctx.alias = () => undefined;
         f.start();
