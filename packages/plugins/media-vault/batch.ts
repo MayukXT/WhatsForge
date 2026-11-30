@@ -43,6 +43,9 @@ export function selectedAttachments(ctx: PluginContext, selected: Attachment[]):
                 "video",
                 "audio",
                 "ptt",
+                "ptv",
+                "instant_image",
+                "instant_video",
                 "document",
                 "sticker",
                 "album",
@@ -109,7 +112,8 @@ export function downloadErrorName(error: unknown): string {
 async function unusedFilename(
     directory: FileSystemDirectoryHandle,
     proposed: string,
-    signal: AbortSignal
+    signal: AbortSignal,
+    usedNames: Set<string>
 ): Promise<string> {
     const safe = downloadFilename(proposed);
     const dot = safe.lastIndexOf(".");
@@ -118,10 +122,15 @@ async function unusedFilename(
     for (let number = 1; number <= 10_000; number++) {
         aborted(signal);
         const name = number === 1 ? safe : `${stem} (${number})${extension}`;
+        const lower = name.toLowerCase();
+        if (usedNames.has(lower)) continue;
         try {
             await directory.getFileHandle(name);
         } catch (error) {
-            if (downloadErrorName(error) === "NotFoundError") return name;
+            if (downloadErrorName(error) === "NotFoundError") {
+                usedNames.add(lower);
+                return name;
+            }
             if (downloadErrorName(error) !== "TypeMismatchError") throw error;
         }
     }
@@ -150,6 +159,7 @@ export async function saveBatch(
         ),
         state: "waiting"
     }));
+    const usedNames = new Set<string>();
     update(entries);
     for (const entry of entries) {
         if (signal.aborted) break;
@@ -161,7 +171,7 @@ export async function saveBatch(
             const data = await cancellable(() => getData(entry.message), signal);
             if (!(data?.blob instanceof Blob)) throw new Error("No downloadable data");
             aborted(signal);
-            const name = await unusedFilename(directory, data.name || entry.name, signal);
+            const name = await unusedFilename(directory, data.name || entry.name, signal, usedNames);
             aborted(signal);
             const file = await directory.getFileHandle(name, { create: true });
             created = name;

@@ -1,5 +1,5 @@
 import { definePlugin, type PluginContext } from "@whatsforge/core";
-import { isMessageBubble, isRenderableMediaSource, mediaSource } from "../shared/safety";
+import { isRenderableMediaSource, mediaSource } from "../shared/safety";
 import {
     avatarImageIn,
     avatarOverlayHost,
@@ -15,8 +15,6 @@ import { hookSelectionDownloads } from "./selection-downloads";
 /**
  * Downloads media already available in the client.
  *
- * Replaces the old `status-saver` plugin, which did one of these four jobs.
- *
  * Selected attachments use WhatsApp's own download/decryption pipeline, including
  * attachments outside the rendered viewport. Individual voice/Status actions use
  * rendered media URLs. Profile pictures prefer the host's cached larger source.
@@ -24,8 +22,9 @@ import { hookSelectionDownloads } from "./selection-downloads";
  */
 export default definePlugin({
     id: "media-vault",
-    name: "Media downloads",
-    description: "Save selected photos, videos and files to a folder, plus voice notes, Status and avatars.",
+    name: "Better Downloads",
+    description:
+        "Download selected photos, videos, voice notes and documents together—including forwarded messages—from individual and group chats.",
     authors: ["WhatsForge"],
     version: "1.0.0",
     category: "media",
@@ -57,16 +56,11 @@ export default definePlugin({
     caveat: "Downloads available media; there is no persistent vault. Hidden or expired View Once media cannot be recovered. Profile quality depends on the source WhatsApp exposes.",
 
     settings: {
+        advanced: { type: "boolean", label: "Advanced download options", default: false },
         bulkDownloads: {
             type: "boolean",
             label: "Download all selected attachments",
-            hint: "Enables the selection download button for mixed media and files. Choose a folder, starting in Downloads.",
-            default: true
-        },
-        voiceNotes: {
-            type: "boolean",
-            label: "Download button on voice notes",
-            hint: "Adds a save button to voice message players.",
+            hint: "Save mixed selections to a folder using WhatsApp's download button, with no extra batch limit.",
             default: true
         },
         statuses: {
@@ -76,6 +70,8 @@ export default definePlugin({
             default: true
         },
         viewOnce: {
+            when: values => values.advanced === true,
+            parent: "advanced",
             type: "boolean",
             label: "Download button on view-once media",
             hint: "Only while the media is open — WhatsApp does not keep it either.",
@@ -88,14 +84,19 @@ export default definePlugin({
             default: true
         },
         saveCaptions: {
+            when: values => values.advanced === true,
+            parent: "advanced",
             type: "boolean",
             label: "Save captions alongside media",
             hint: "Writes a matching .txt caption for individual media and Status downloads.",
             default: true
         },
         filenameFormat: {
+            when: values => values.advanced === true,
+            parent: "advanced",
             type: "select",
-            label: "Filename format",
+            label: "Status and profile-picture filenames",
+            hint: "Selected batches use WhatsApp's native filenames.",
             default: "who_when",
             choices: [
                 { value: "who_when", label: "Who and when (Status_Alice_2026-08-26.jpg)" },
@@ -108,7 +109,6 @@ export default definePlugin({
         injectStyles(ctx);
         hookSelectionDownloads(ctx);
         hookStatusViewer(ctx);
-        hookVoiceNotes(ctx);
         hookViewOnce(ctx);
         hookProfilePicture(ctx);
 
@@ -178,13 +178,12 @@ function safeName(value: string): string {
 function stamp(): string {
     const d = new Date();
     const pad = (n: number) => String(n).padStart(2, "0");
-    return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}`;
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
 }
 
 function filenameFor(ctx: PluginContext, kind: string, who: string, extension: string): string {
     if (ctx.settings.filenameFormat === "when") return `${kind}_${stamp()}.${extension}`;
-    const date = new Date().toISOString().slice(0, 10);
-    return `${kind}_${safeName(who).replace(/ /g, "_")}_${date}.${extension}`;
+    return `${kind}_${safeName(who).replace(/ /g, "_")}_${stamp()}.${extension}`;
 }
 
 /** Hands a blob to the browser's downloader. */
@@ -197,8 +196,8 @@ function save(blob: Blob, filename: string): void {
     document.body.append(a);
     a.click();
     a.remove();
-    // Long enough for the download to have started; revoking immediately cancels it.
-    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    // Long enough for large or slow downloads; revoking early can cancel transfers.
+    setTimeout(() => URL.revokeObjectURL(url), 5 * 60_000);
 }
 
 /**
@@ -347,17 +346,22 @@ function statusModal(): HTMLElement | undefined {
 }
 
 function hookStatusViewer(ctx: PluginContext): void {
+    let mounted = false;
+    const clearStatusButtons = () => {
+        if (!mounted) return;
+        mounted = false;
+        for (const b of document.querySelectorAll(".wf-dl-btn--status")) b.remove();
+    };
     const scan = () => {
+        if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
         if (ctx.settings.statuses !== true) {
-            for (const b of document.querySelectorAll(".wf-dl-btn--status")) b.remove();
+            clearStatusButtons();
             return;
         }
 
         const modal = statusModal();
         if (!modal) {
-            document.querySelectorAll(".wf-dl-btn--status").forEach(button => {
-                button.remove();
-            });
+            clearStatusButtons();
             return;
         }
 
@@ -389,51 +393,30 @@ function hookStatusViewer(ctx: PluginContext): void {
             );
         });
 
+        mounted = true;
         actions.prepend(button);
     };
 
-    ctx.interval(scan, 900);
-}
-
-/* =========================================================================
-   Voice notes
-   ========================================================================= */
-
-function hookVoiceNotes(ctx: PluginContext): void {
-    const scan = () => {
-        if (ctx.settings.voiceNotes !== true) {
-            for (const b of document.querySelectorAll(".wf-dl-btn--voice")) b.remove();
-            return;
+    let clickTimer: ReturnType<typeof setTimeout> | undefined;
+    ctx.listen(
+        document,
+        "click",
+        () => {
+            if (clickTimer !== undefined) clearTimeout(clickTimer);
+            clickTimer = setTimeout(() => {
+                clickTimer = undefined;
+                scan();
+            }, 120);
+        },
+        { capture: true }
+    );
+    ctx.dispose(() => {
+        if (clickTimer !== undefined) {
+            clearTimeout(clickTimer);
+            clickTimer = undefined;
         }
-
-        // An <audio> inside a bubble is a voice note or an audio file; either way it
-        // is decrypted and saveable. WhatsApp keeps the element even when paused.
-        for (const audio of document.querySelectorAll<HTMLAudioElement>("#main audio[src]")) {
-            const bubble = audio.closest<HTMLElement>("div[data-id]");
-            if (!isMessageBubble(bubble) || bubble.querySelector(".wf-dl-btn--voice")) continue;
-
-            const player = audio.closest<HTMLElement>("div[aria-label], div[role='button']") ?? bubble;
-            const host = player.parentElement ?? bubble;
-
-            const button = makeButton("Save this voice note", "wf-dl-btn--voice wf-dl-btn--inline");
-            button.addEventListener("click", async event => {
-                event.preventDefault();
-                event.stopPropagation();
-                const source = mediaSource(audio);
-                if (!isRenderableMediaSource(source)) {
-                    acknowledge(button, false);
-                    return;
-                }
-                const outgoing = bubble.classList.contains("message-out");
-                const who = outgoing ? "Me" : activeChatName(ctx);
-                await runSave(button, () => saveFrom(ctx, source, "Voice", who, "ogg"));
-            });
-
-            host.append(button);
-        }
-    };
-
-    ctx.interval(scan, 900);
+    });
+    ctx.interval(scan, 1500);
 }
 
 /* =========================================================================
@@ -443,9 +426,20 @@ function hookVoiceNotes(ctx: PluginContext): void {
 function hookViewOnce(ctx: PluginContext): void {
     const viewerSelector =
         "div[role='dialog']:has(header [data-icon='status-v3-viewonce']), div[role='dialog']:has(header [data-icon='view-once'])";
+    let mounted = false;
+    const clearOnceButtons = () => {
+        if (!mounted) return;
+        mounted = false;
+        for (const b of document.querySelectorAll(".wf-dl-btn--once")) b.remove();
+    };
     const scan = () => {
+        if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
         if (ctx.settings.viewOnce !== true) {
-            for (const b of document.querySelectorAll(".wf-dl-btn--once")) b.remove();
+            clearOnceButtons();
+            return;
+        }
+        if (!document.querySelector("div[role='dialog']")) {
+            clearOnceButtons();
             return;
         }
 
@@ -454,9 +448,14 @@ function hookViewOnce(ctx: PluginContext): void {
         const viewer = [...document.querySelectorAll<HTMLElement>(viewerSelector)].find(
             candidate => isVisibleElement(candidate) && mediaIn(candidate)
         );
-        for (const old of document.querySelectorAll(".wf-dl-btn--once"))
-            if (!viewer?.contains(old)) old.remove();
-        if (!viewer) return;
+        if (mounted) {
+            for (const old of document.querySelectorAll(".wf-dl-btn--once"))
+                if (!viewer?.contains(old)) old.remove();
+        }
+        if (!viewer) {
+            mounted = false;
+            return;
+        }
 
         const actions = statusActions(viewer);
         if (!actions) return;
@@ -475,14 +474,41 @@ function hookViewOnce(ctx: PluginContext): void {
             const isVideo = media instanceof HTMLVideoElement;
             const source = mediaSource(media);
             await runSave(button, () =>
-                saveFrom(ctx, source, "ViewOnce", activeChatName(ctx), isVideo ? "mp4" : "jpg")
+                saveFrom(
+                    ctx,
+                    source,
+                    "ViewOnce",
+                    activeChatName(ctx),
+                    isVideo ? "mp4" : "jpg",
+                    captionNear(viewer)
+                )
             );
         });
 
+        mounted = true;
         actions.prepend(button);
     };
 
-    ctx.interval(scan, 900);
+    let clickTimer: ReturnType<typeof setTimeout> | undefined;
+    ctx.listen(
+        document,
+        "click",
+        () => {
+            if (clickTimer !== undefined) clearTimeout(clickTimer);
+            clickTimer = setTimeout(() => {
+                clickTimer = undefined;
+                scan();
+            }, 120);
+        },
+        { capture: true }
+    );
+    ctx.dispose(() => {
+        if (clickTimer !== undefined) {
+            clearTimeout(clickTimer);
+            clickTimer = undefined;
+        }
+    });
+    ctx.interval(scan, 1500);
 }
 
 /* =========================================================================
@@ -509,9 +535,23 @@ function fullProfilePicture(ctx: PluginContext, jid: string): string | undefined
 }
 
 function hookProfilePicture(ctx: PluginContext): void {
+    let mounted = false;
+    let needsPosition = true;
+    let lastDrawer: Element | null = null;
+    let lastImage: Element | null = null;
+    let lastHost: Element | null = null;
+
+    ctx.listen(window, "resize", () => {
+        needsPosition = true;
+    });
+
     const scan = () => {
+        if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
         if (ctx.settings.profilePictures !== true) {
-            for (const r of document.querySelectorAll(".wf-profile-avatar-action")) r.remove();
+            if (mounted) {
+                mounted = false;
+                for (const r of document.querySelectorAll(".wf-profile-avatar-action")) r.remove();
+            }
             return;
         }
 
@@ -534,13 +574,21 @@ function hookProfilePicture(ctx: PluginContext): void {
 
         const position = (control: HTMLElement) => {
             const rect = rectInHost(image.getBoundingClientRect(), host);
-            control.style.left = `${rect.left + rect.width - 34}px`;
-            control.style.top = `${rect.top + rect.height - 34}px`;
-            control.style.right = "auto";
-            control.style.bottom = "auto";
+            const left = `${rect.left + rect.width - 34}px`;
+            const top = `${rect.top + rect.height - 34}px`;
+            if (control.style.left !== left) control.style.left = left;
+            if (control.style.top !== top) control.style.top = top;
+            if (control.style.right !== "auto") control.style.right = "auto";
+            if (control.style.bottom !== "auto") control.style.bottom = "auto";
         };
         if (existing && existing.dataset.wfJid === jid && existing.parentElement === host) {
-            position(existing);
+            if (needsPosition || drawer !== lastDrawer || image !== lastImage || host !== lastHost) {
+                lastDrawer = drawer;
+                lastImage = image;
+                lastHost = host;
+                needsPosition = false;
+                position(existing);
+            }
             return;
         }
         existing?.remove();
@@ -566,11 +614,35 @@ function hookProfilePicture(ctx: PluginContext): void {
             void activate();
         });
 
+        mounted = true;
         host.append(button);
+        lastDrawer = drawer;
+        lastImage = image;
+        lastHost = host;
+        needsPosition = false;
         position(button);
     };
 
-    ctx.interval(scan, 1000);
+    let clickTimer: ReturnType<typeof setTimeout> | undefined;
+    ctx.listen(
+        document,
+        "click",
+        () => {
+            if (clickTimer !== undefined) clearTimeout(clickTimer);
+            clickTimer = setTimeout(() => {
+                clickTimer = undefined;
+                scan();
+            }, 120);
+        },
+        { capture: true }
+    );
+    ctx.dispose(() => {
+        if (clickTimer !== undefined) {
+            clearTimeout(clickTimer);
+            clickTimer = undefined;
+        }
+    });
+    ctx.interval(scan, 1500);
 }
 
 /* =========================================================================
@@ -598,7 +670,7 @@ function injectStyles(ctx: PluginContext): void {
 }
 .wf-dl-btn svg { display:block; flex:none; }
 .wf-dl-btn:active { transform: scale(0.94); }
-.wf-dl-btn.done { color: var(--primary, #00a884); }
+.wf-dl-btn.done { color: var(--wf-green, var(--WDS-accent, #00a884)); }
 .wf-dl-btn.failed { color: var(--wds-cool-gray-negative, #ea4335); }
 
 /* Over a photo or video, where there is no theme to inherit from. */
@@ -609,7 +681,7 @@ function injectStyles(ctx: PluginContext): void {
     background: rgba(0, 0, 0, 0.45);
     color: #fff;
 }
-.wf-dl-btn--overlay:hover { background: rgba(0, 0, 0, 0.72); color: var(--primary, #00a884); }
+.wf-dl-btn--overlay:hover { background: rgba(0, 0, 0, 0.72); color: var(--wf-green, var(--WDS-accent, #00a884)); }
 
 /* Beside a voice note, inside the bubble. */
 .wf-dl-btn--inline {
@@ -625,7 +697,7 @@ function injectStyles(ctx: PluginContext): void {
 div.message-in:hover .wf-dl-btn--inline,
 div.message-out:hover .wf-dl-btn--inline,
 .wf-dl-btn--inline:focus-visible { opacity: 1; }
-.wf-dl-btn--inline:hover { color: var(--primary, #00a884); background: var(--background-default-hover, rgba(255,255,255,0.08)); }
+.wf-dl-btn--inline:hover { color: var(--wf-green, var(--WDS-accent, #00a884)); background: var(--background-default-hover, rgba(255,255,255,0.08)); }
 
 /* Small, obvious control anchored to the avatar instead of a noisy drawer row. */
 .wf-profile-avatar-host {
@@ -647,7 +719,7 @@ div.message-out:hover .wf-dl-btn--inline,
 }
 .wf-profile-avatar-action:hover,
 .wf-profile-avatar-action:focus-visible {
-    background: var(--primary, #00a884);
+    background: var(--wf-green, var(--WDS-accent, #00a884));
     color: #071b13;
     outline: none;
 }

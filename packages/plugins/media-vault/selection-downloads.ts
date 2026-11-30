@@ -23,19 +23,24 @@ type Decoration = {
     label: string | null;
     click: EventListener;
 };
+type DownloadCapability = "ready" | "waiting" | "inactive" | "unsupported";
 
 function downloadButtons(): HTMLButtonElement[] {
-    const icons = [
+    const icons: Element[] = [
         ...document.querySelectorAll(
-            "[data-wf-bulk-download], [data-icon*='download'], [data-testid='download'], svg title"
+            "[data-wf-bulk-download], [data-icon*='download'], [data-testid='download']"
         )
-    ].filter(
-        icon =>
-            icon.tagName.toLowerCase() !== "title" ||
-            (icon.textContent || icon.getAttribute("data-wf-icon-title")) === "ic-download"
-    );
+    ];
+    for (const title of document.getElementsByTagName("title")) {
+        if (
+            (title.textContent || title.getAttribute("data-wf-icon-title")) === "ic-download" &&
+            title.closest("svg")
+        ) {
+            icons.push(title);
+        }
+    }
     return [...new Set(icons.map(icon => icon.closest("button")))].filter(
-        (button): button is HTMLButtonElement => !!button
+        (button): button is HTMLButtonElement => Boolean(button)
     );
 }
 
@@ -56,33 +61,48 @@ function restoreButton(button: HTMLButtonElement, record: Decoration): void {
     button.removeAttribute("aria-busy");
 }
 
-export function hookSelectionDownloads(ctx: PluginContext): void {
-    const buttons = new Map<HTMLButtonElement, Decoration>();
-    let stopped = false;
-    let busy = false;
-    let active: AbortController | undefined;
-    let dialog: HTMLElement | undefined;
-    let capability = "";
-    const nativeData = () => ctx.alias("downloadData") as Attachment | undefined;
-    const nativeSaver = () => {
-        const helper = ctx.alias("windowsMediaFiles") as Attachment | undefined;
-        try {
-            return typeof helper?.selectFolderAndSaveFiles === "function" &&
-                helper.supportsBulkMediaSaving?.() === true
-                ? helper
-                : undefined;
-        } catch {
-            return undefined;
-        }
+function resolveDownloadCapability(
+    ctx: PluginContext,
+    hasNativeSaver: boolean,
+    hasNativeData: boolean
+): { state: DownloadCapability; detail: string } {
+    if (ctx.settings.bulkDownloads === false) {
+        return { state: "inactive", detail: "Selected downloads are turned off." };
+    }
+    if (hasNativeSaver) {
+        return {
+            state: "ready",
+            detail: "Select attachments, then use the native download button to choose a folder."
+        };
+    }
+    if (typeof (window as PickerWindow).showDirectoryPicker !== "function") {
+        return { state: "unsupported", detail: "This WebView does not expose a writable folder picker." };
+    }
+    if (!hasNativeData) {
+        return { state: "waiting", detail: "Waiting for WhatsApp's attachment downloader." };
+    }
+    return {
+        state: "ready",
+        detail: "Select attachments, then use the native download button to choose a folder."
     };
-    // Native SVG icon titles leak names like "ic-download" into browser tooltips.
-    // Keep the real button's accessible name and the host's WDS tooltip instead.
+}
+
+/**
+ * Native SVG icon titles leak names like "ic-download" into browser tooltips.
+ * Keep the button's accessible name and the host's WDS tooltip while selected.
+ */
+function createTooltipCleaner(ctx: PluginContext) {
     const titles = new Map<SVGTitleElement, string>();
     const wrapperTitles = new Map<HTMLElement, string>();
-    const cleanTooltips = () => {
-        for (const title of ctx.settings.bulkDownloads === false
-            ? []
-            : document.querySelectorAll<SVGTitleElement>("svg title")) {
+
+    const clean = (hasActiveSelection: boolean) => {
+        if (!hasActiveSelection && titles.size === 0 && wrapperTitles.size === 0) return;
+
+        const svgTitles =
+            ctx.settings.bulkDownloads === false || !hasActiveSelection
+                ? []
+                : document.querySelectorAll<SVGTitleElement>("svg title");
+        for (const title of svgTitles) {
             const button = title.closest("button");
             if (!button?.getAttribute("aria-label") || !selectedMessagesAt(button)?.length) continue;
             if (title.textContent) {
@@ -101,33 +121,83 @@ export function hookSelectionDownloads(ctx: PluginContext): void {
                 }
             }
         }
+
         for (const [title, text] of titles) {
             const button = title.closest("button");
             if (
                 ctx.settings.bulkDownloads !== false &&
                 button?.isConnected &&
                 selectedMessagesAt(button)?.length
-            )
+            ) {
                 continue;
+            }
             if (!title.textContent) title.textContent = text;
             title.removeAttribute("data-wf-icon-title");
             titles.delete(title);
         }
+
         for (const [element, title] of wrapperTitles) {
             if (
                 element.isConnected &&
                 (element.matches("[data-wf-bulk-download]") ||
                     element.querySelector("[data-wf-bulk-download]"))
-            )
+            ) {
                 continue;
+            }
             if (!element.hasAttribute("title")) element.setAttribute("title", title);
             wrapperTitles.delete(element);
         }
     };
+
+    const restoreAll = () => {
+        for (const [title, text] of titles) {
+            if (!title.textContent) title.textContent = text;
+            title.removeAttribute("data-wf-icon-title");
+        }
+        for (const [element, title] of wrapperTitles) {
+            if (!element.hasAttribute("title")) element.setAttribute("title", title);
+        }
+        titles.clear();
+        wrapperTitles.clear();
+    };
+
+    return { clean, restoreAll };
+}
+
+export function hookSelectionDownloads(ctx: PluginContext): void {
+    const buttons = new Map<HTMLButtonElement, Decoration>();
+    const tooltips = createTooltipCleaner(ctx);
+    let stopped = false;
+    let busy = false;
+    let active: AbortController | undefined;
+    let dialog: HTMLElement | undefined;
+    let capability = "";
+
+    const nativeData = () => ctx.alias("downloadData") as Attachment | undefined;
+    const nativeSaver = () => {
+        const helper = ctx.alias("windowsMediaFiles") as Attachment | undefined;
+        try {
+            return typeof helper?.selectFolderAndSaveFiles === "function" &&
+                helper.supportsBulkMediaSaving?.() === true
+                ? helper
+                : undefined;
+        } catch {
+            return undefined;
+        }
+    };
+
     const showError = (message: string) => {
         closeDialog(dialog);
         const backdrop = document.createElement("div");
-        backdrop.innerHTML = `<div class="wf-bulk-dialog"><h3>Files could not be saved</h3><p role="alert"></p><div class="wf-bulk-actions"><button type="button">Close</button></div></div>`;
+        backdrop.innerHTML = `
+            <div class="wf-bulk-dialog">
+                <h3>Files could not be saved</h3>
+                <p role="alert"></p>
+                <div class="wf-bulk-actions">
+                    <button type="button">Close</button>
+                </div>
+            </div>
+        `;
         backdrop.querySelector("p")!.textContent = message;
         backdrop.querySelector("button")!.addEventListener("click", () => closeDialog(backdrop));
         openDialog(backdrop, "Files could not be saved", () => {
@@ -142,7 +212,18 @@ export function hookSelectionDownloads(ctx: PluginContext): void {
         active = controller;
         const backdrop = document.createElement("div");
         backdrop.className = "wf-bulk-backdrop";
-        backdrop.innerHTML = `<div class="wf-bulk-dialog"><h3>Download selected files</h3><p class="wf-bulk-summary" role="status" aria-live="polite"></p><progress aria-label="Files saved" value="0" max="1"></progress><ul class="wf-bulk-results"></ul><div class="wf-bulk-actions"><button type="button" class="wf-bulk-retry" hidden>Retry unsuccessful files</button><button type="button" class="wf-bulk-cancel">Cancel</button></div></div>`;
+        backdrop.innerHTML = `
+            <div class="wf-bulk-dialog">
+                <h3>Download selected files</h3>
+                <p class="wf-bulk-summary" role="status" aria-live="polite"></p>
+                <progress aria-label="Files saved" value="0" max="1"></progress>
+                <ul class="wf-bulk-results"></ul>
+                <div class="wf-bulk-actions">
+                    <button type="button" class="wf-bulk-retry" hidden>Retry unsuccessful files</button>
+                    <button type="button" class="wf-bulk-cancel">Cancel</button>
+                </div>
+            </div>
+        `;
         const summary = backdrop.querySelector<HTMLElement>(".wf-bulk-summary")!;
         const progress = backdrop.querySelector<HTMLProgressElement>("progress")!;
         const list = backdrop.querySelector<HTMLUListElement>("ul")!;
@@ -150,6 +231,7 @@ export function hookSelectionDownloads(ctx: PluginContext): void {
         const retry = backdrop.querySelector<HTMLButtonElement>(".wf-bulk-retry")!;
         let finished = false;
         const rows: HTMLLIElement[] = [];
+
         const update = (entries: DownloadEntry[]) => {
             if (stopped || !backdrop.isConnected) return;
             const saved = entries.filter(entry => entry.state === "saved").length;
@@ -157,7 +239,9 @@ export function hookSelectionDownloads(ctx: PluginContext): void {
             const pending = entries.some(entry => entry.state === "waiting" || entry.state === "saving");
             progress.max = Math.max(1, entries.length);
             progress.value = saved;
-            summary.textContent = `${saved} of ${entries.length} saved to ${directory.name}.${failed ? ` ${failed} failed.` : ""}${controller.signal.aborted ? " Saving canceled." : pending ? " Saving…" : ""}`;
+            const suffix = controller.signal.aborted ? " Saving canceled." : pending ? " Saving…" : "";
+            summary.textContent = `${saved} of ${entries.length} saved to ${directory.name}.${failed ? ` ${failed} failed.` : ""}${suffix}`;
+
             entries.forEach((entry, index) => {
                 let row = rows[index];
                 if (!row) {
@@ -169,26 +253,31 @@ export function hookSelectionDownloads(ctx: PluginContext): void {
                 row.textContent = `${entry.name} — ${entry.state}${entry.detail ? `: ${entry.detail}` : ""}`;
             });
         };
+
         cancel.addEventListener("click", () => {
-            if (finished) closeDialog(backdrop);
-            else {
-                controller.abort();
-                cancel.disabled = true;
-                cancel.textContent = "Canceling…";
+            if (finished) {
+                closeDialog(backdrop);
+                return;
             }
+            controller.abort();
+            cancel.disabled = true;
+            cancel.textContent = "Canceling…";
         });
+
         openDialog(backdrop, "Download selected files", () => {
             controller.abort();
             if (dialog === backdrop) dialog = undefined;
         });
         dialog = backdrop;
+
         const data = nativeData();
         return saveBatch(
             messages,
             directory,
             message => {
-                if (typeof data?.getMsgDownloadData !== "function")
+                if (typeof data?.getMsgDownloadData !== "function") {
                     return Promise.reject(new Error("Native download data is unavailable"));
+                }
                 return data.getMsgDownloadData(message, true) as Promise<DownloadData>;
             },
             controller.signal,
@@ -235,12 +324,13 @@ export function hookSelectionDownloads(ctx: PluginContext): void {
                 // The Windows bridge owns the chooser, decryption, download and extraction.
                 // Its promise does not certify disk completion (or distinguish cancellation).
                 await saver.selectFolderAndSaveFiles(messages);
-                if (!stopped)
+                if (!stopped) {
                     ctx.reportFeature(
                         "Selected downloads",
                         "ready",
                         "Saving is handled by WhatsApp's Windows folder chooser. Canceled choices do not download files."
                     );
+                }
                 return;
             }
             const picker = (window as PickerWindow).showDirectoryPicker;
@@ -266,44 +356,36 @@ export function hookSelectionDownloads(ctx: PluginContext): void {
     };
 
     const scan = () => {
-        const state =
-            ctx.settings.bulkDownloads === false
-                ? "inactive"
-                : nativeSaver()
-                  ? "ready"
-                  : typeof (window as PickerWindow).showDirectoryPicker !== "function"
-                    ? "unsupported"
-                    : typeof nativeData()?.getMsgDownloadData !== "function"
-                      ? "waiting"
-                      : "ready";
-        if (capability !== state) {
-            capability = state;
-            ctx.reportFeature(
-                "Selected downloads",
-                state,
-                state === "ready"
-                    ? "Select attachments, then use the native download button to choose a folder."
-                    : state === "waiting"
-                      ? "Waiting for WhatsApp's attachment downloader."
-                      : state === "inactive"
-                        ? "Selected downloads are turned off."
-                        : "This WebView does not expose a writable folder picker."
-            );
-        }
-        const enabled = state === "ready";
-        if (!enabled) active?.abort();
-        const current = new Set(
-            enabled ? downloadButtons().filter(button => selectedMessagesAt(button)?.length) : []
+        const nextCapability = resolveDownloadCapability(
+            ctx,
+            Boolean(nativeSaver()),
+            typeof nativeData()?.getMsgDownloadData === "function"
         );
+        if (capability !== nextCapability.state) {
+            capability = nextCapability.state;
+            ctx.reportFeature("Selected downloads", nextCapability.state, nextCapability.detail);
+        }
+
+        const enabled = nextCapability.state === "ready";
+        if (!enabled) active?.abort();
+
+        const selectedByButton = new Map<HTMLButtonElement, Attachment[]>();
+        if (enabled) {
+            for (const button of downloadButtons()) {
+                const selected = selectedMessagesAt(button);
+                if (selected?.length) selectedByButton.set(button, selected);
+            }
+        }
+
         for (const [button, record] of buttons) {
-            if (!button.isConnected || !current.has(button)) {
+            if (!button.isConnected || !selectedByButton.has(button)) {
                 restoreButton(button, record);
                 buttons.delete(button);
             }
         }
-        for (const button of current) {
-            const selected = selectedMessagesAt(button);
-            if (!selected || !selectedAttachments(ctx, selected).length) {
+
+        for (const [button, selected] of selectedByButton) {
+            if (!selectedAttachments(ctx, selected).length) {
                 const record = buttons.get(button);
                 if (record) {
                     restoreButton(button, record);
@@ -332,38 +414,104 @@ export function hookSelectionDownloads(ctx: PluginContext): void {
             button.setAttribute("aria-label", "Download selected files");
             button.dataset.wfBulkDownload = "ready";
         }
-        cleanTooltips();
+        tooltips.clean(selectedByButton.size > 0);
     };
+
     ctx.style(`
-button[data-wf-bulk-download="ready"] { color:var(--primary-strong,var(--text-primary,#e9edef)) !important; opacity:1 !important; pointer-events:auto; cursor:pointer; }
-button[data-wf-bulk-download="ready"] * { color:inherit !important; opacity:1 !important; }
-button[data-wf-bulk-download="ready"]:focus-visible { outline:2px solid var(--primary,#25d366); outline-offset:3px; }
-button[data-wf-bulk-download="ready"][aria-busy="true"] { cursor:progress; }
-.wf-bulk-dialog { padding:24px; }
-.wf-bulk-dialog h3 { margin:0 0 12px; font-size:18px; }
-.wf-bulk-dialog p { line-height:1.5; }
-.wf-bulk-dialog progress { width:100%; accent-color:var(--primary,#25d366); }
-.wf-bulk-results { list-style:none; padding:0; max-height:40vh; overflow:auto; }
-.wf-bulk-results li { padding:10px 0; overflow-wrap:anywhere; border-bottom:1px solid var(--border-default,#3b4145); font-size:13px; }
-.wf-bulk-results [data-state="failed"] { border-inline-start:2px solid var(--wds-cool-gray-negative,#e85a4f); padding-inline-start:10px; font-weight:600; }
-.wf-bulk-actions { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:12px; margin-top:20px; }
-.wf-bulk-actions button { border:1px solid var(--border-default,#3b4145); background:transparent; color:inherit; padding:8px 16px; }
+button[data-wf-bulk-download="ready"] {
+    color: var(--text-primary, #e9edef) !important;
+    opacity: 1 !important;
+    pointer-events: auto;
+    cursor: pointer;
+}
+button[data-wf-bulk-download="ready"] * {
+    color: inherit !important;
+    opacity: 1 !important;
+}
+button[data-wf-bulk-download="ready"]:focus-visible {
+    outline: 2px solid var(--wf-green, var(--WDS-accent, #25d366));
+    outline-offset: 3px;
+}
+button[data-wf-bulk-download="ready"][aria-busy="true"] {
+    cursor: progress;
+}
+.wf-bulk-dialog {
+    padding: 24px;
+}
+.wf-bulk-dialog h3 {
+    margin: 0 0 12px;
+    font-size: 18px;
+}
+.wf-bulk-dialog p {
+    line-height: 1.5;
+}
+.wf-bulk-dialog progress {
+    width: 100%;
+    accent-color: var(--wf-green, var(--WDS-accent, #25d366));
+}
+.wf-bulk-results {
+    list-style: none;
+    padding: 0;
+    max-height: 40vh;
+    overflow: auto;
+}
+.wf-bulk-results li {
+    padding: 10px 0;
+    overflow-wrap: anywhere;
+    border-bottom: 1px solid var(--border-default, #3b4145);
+    font-size: 13px;
+}
+.wf-bulk-results [data-state="failed"] {
+    border-inline-start: 2px solid var(--wds-cool-gray-negative, #e85a4f);
+    padding-inline-start: 10px;
+    font-weight: 600;
+}
+.wf-bulk-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 12px;
+    margin-top: 20px;
+}
+.wf-bulk-actions button {
+    border: 1px solid var(--border-default, #3b4145);
+    background: transparent;
+    color: inherit;
+    padding: 8px 16px;
+}
 `);
-    ctx.interval(scan, 500);
+
+    let clickTimer: ReturnType<typeof setTimeout> | undefined;
+    ctx.listen(
+        document,
+        "click",
+        () => {
+            if (clickTimer !== undefined) clearTimeout(clickTimer);
+            clickTimer = setTimeout(() => {
+                clickTimer = undefined;
+                scan();
+            }, 120);
+        },
+        { capture: true }
+    );
+    ctx.dispose(() => {
+        if (clickTimer !== undefined) {
+            clearTimeout(clickTimer);
+            clickTimer = undefined;
+        }
+    });
+    ctx.interval(() => {
+        if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+        scan();
+    }, 1500);
     scan();
+
     ctx.dispose(() => {
         stopped = true;
         active?.abort();
         closeDialog(dialog);
         for (const [button, record] of buttons) restoreButton(button, record);
         buttons.clear();
-        for (const [title, text] of titles) {
-            if (!title.textContent) title.textContent = text;
-            title.removeAttribute("data-wf-icon-title");
-        }
-        for (const [element, title] of wrapperTitles)
-            if (!element.hasAttribute("title")) element.setAttribute("title", title);
-        titles.clear();
-        wrapperTitles.clear();
+        tooltips.restoreAll();
     });
 }
