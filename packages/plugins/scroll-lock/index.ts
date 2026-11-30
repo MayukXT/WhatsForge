@@ -69,10 +69,11 @@ export default definePlugin({
 
             // The first row whose bottom edge is still on screen — that is the one
             // the eye is on, and the one worth keeping still.
+            const scTop = sc.getBoundingClientRect().top;
             for (const row of sc.querySelectorAll<HTMLElement>("div[data-id]")) {
                 if (!isMessageBubble(row)) continue;
                 const rect = row.getBoundingClientRect();
-                if (rect.bottom > sc.getBoundingClientRect().top) {
+                if (rect.bottom > scTop) {
                     anchor = { row, id: row.dataset.id!, offset: rectInHost(rect, sc).top - sc.scrollTop };
                     return;
                 }
@@ -95,7 +96,16 @@ export default definePlugin({
 
         // Scroll events do not bubble, so the only way to hear about the message
         // list's is to listen in the capture phase from the top.
-        ctx.listen(document, "scroll", remember, { capture: true, passive: true });
+        ctx.listen(
+            document,
+            "scroll",
+            event => {
+                const sc = findScroller();
+                if (!sc || (event.target !== sc && event.target !== document)) return;
+                remember();
+            },
+            { capture: true, passive: true }
+        );
         ctx.listen(document, "load", restore, { capture: true });
         ctx.listen(window, "resize", restore);
 
@@ -103,7 +113,7 @@ export default definePlugin({
         // the whole pane, and an observer bound to the old one would go quiet.
         let frame = 0;
         ctx.observe(document.body, { childList: true, subtree: true }, () => {
-            if (frame) return;
+            if (!anchor || frame) return;
             frame = requestAnimationFrame(() => {
                 frame = 0;
                 restore();

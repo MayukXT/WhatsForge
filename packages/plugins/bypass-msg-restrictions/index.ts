@@ -5,9 +5,9 @@ import { copyText, isMessageBubble } from "../shared/safety";
  * Bypass Message Restrictions.
  *
  * Lifts client-side message restrictions in WhatsApp Web:
- * 2. 1-Click OTP / Verification Code Chip: Auto-detects 4–8 digit auth codes and renders a quick copy chip.
- * 3. Copy-Protected Text: Restores standard text selection and copy actions on restricted channels.
- * 4. Forwarding limits are intentionally not bypassed: WhatsApp applies the
+ * 1. 1-Click OTP / Verification Code Chip: Auto-detects 4–8 digit auth codes and renders a quick copy chip.
+ * 2. Copy-Protected Text: Restores standard text selection and copy actions on restricted channels.
+ * 3. Forwarding limits are intentionally not bypassed: WhatsApp applies the
  *    limit in its own forwarding flow and this plugin has no send permission.
  */
 export default definePlugin({
@@ -68,7 +68,7 @@ export default definePlugin({
     }
 });
 
-const OTP_REGEX = /\b(?:\d{4,8}|[A-Z0-9]{5,8})\b/;
+const OTP_REGEX = /\b(?:\d{3}-\d{3}|\d{4,8}|(?=[A-Z0-9]*\d)[A-Z0-9]{5,8})\b/;
 const OTP_CONTEXT_REGEX = /(?:code|otp|verification|pin|password|código|passcode|secret)/i;
 
 const COPY_SVG = `<svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><path d="M16 1H6a2 2 0 0 0-2 2v12h2V3h10V1Zm3 4H10a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2Zm0 16h-9V7h9v14Z"/></svg>`;
@@ -82,19 +82,74 @@ function clearOtpChips(): void {
 }
 
 function hookOtpDetector(ctx: PluginContext): void {
-    ctx.dispose(clearOtpChips);
+    const scannedText = new WeakMap<HTMLElement, string>();
+    let observedMain: Element | null = null;
+    let mainObserver: MutationObserver | undefined;
+    let scanTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const clearTimer = () => {
+        if (scanTimer !== undefined) {
+            clearTimeout(scanTimer);
+            scanTimer = undefined;
+        }
+    };
+
+    const scheduleScan = () => {
+        if (scanTimer !== undefined) return;
+        scanTimer = setTimeout(() => {
+            scanTimer = undefined;
+            scan();
+        }, 150);
+    };
+
+    const bindMainObserver = (main: Element) => {
+        if (main === observedMain && mainObserver) return;
+        mainObserver?.disconnect();
+        observedMain = main;
+        if (typeof MutationObserver === "undefined") return;
+        mainObserver = new MutationObserver(records => {
+            const relevant = records.some(record => {
+                const el = record.target instanceof Element ? record.target : record.target.parentElement;
+                return !el?.closest("#main footer, #whatsforge-panel-mount, .wf-otp-chip");
+            });
+            if (relevant) scheduleScan();
+        });
+        mainObserver.observe(main, { childList: true, subtree: true });
+    };
+
+    ctx.dispose(() => {
+        clearTimer();
+        mainObserver?.disconnect();
+        mainObserver = undefined;
+        observedMain = null;
+        clearOtpChips();
+    });
+
     const scan = () => {
-        if (ctx.settings.quickCopyOtp !== true) return;
+        if (ctx.settings.quickCopyOtp !== true) {
+            clearOtpChips();
+            return;
+        }
         const main = document.querySelector("#main");
-        if (!main) return;
+        if (!main) {
+            mainObserver?.disconnect();
+            mainObserver = undefined;
+            observedMain = null;
+            return;
+        }
+        bindMainObserver(main);
 
         const bubbles = main.querySelectorAll<HTMLElement>("div[data-id]");
         for (const bubble of bubbles) {
             if (!isMessageBubble(bubble)) continue;
             const textNode = bubble.querySelector("span.selectable-text");
             const text = textNode?.textContent || "";
-            const otpCode = OTP_CONTEXT_REGEX.test(text) ? text.match(OTP_REGEX)?.[0] : undefined;
+            const prev = scannedText.get(bubble);
             const existing = bubble.querySelector(".wf-otp-chip");
+            if (prev === text && (!bubble.dataset.wfOtpDecorated || existing)) continue;
+            scannedText.set(bubble, text);
+
+            const otpCode = OTP_CONTEXT_REGEX.test(text) ? text.match(OTP_REGEX)?.[0] : undefined;
             if (otpCode && bubble.dataset.wfOtpDecorated === otpCode && existing) continue;
             existing?.remove();
             delete bubble.dataset.wfOtpDecorated;
@@ -127,7 +182,7 @@ function hookOtpDetector(ctx: PluginContext): void {
         }
     };
 
-    ctx.interval(scan, 800);
+    ctx.interval(scan, 2000);
 }
 
 function hookCopyProtectionBypass(ctx: PluginContext): void {
@@ -162,7 +217,7 @@ function injectStyles(ctx: PluginContext): void {
     padding: 4px 10px;
     border-radius: 9999px;
     border: 1px solid var(--border-subtle, #222e35);
-    background: color-mix(in srgb, var(--primary, #00a884) 12%, var(--input-background, #2a3942));
+    background: color-mix(in srgb, var(--wf-green, var(--WDS-accent, #00a884)) 12%, var(--input-background, #2a3942));
     color: var(--text-primary, #e9edef);
     font-size: 12px;
     font-weight: 500;
@@ -170,19 +225,19 @@ function injectStyles(ctx: PluginContext): void {
     transition: transform 120ms cubic-bezier(0.16, 1, 0.3, 1), background-color 120ms ease, border-color 120ms ease;
 }
 .wf-otp-chip:hover {
-    background: color-mix(in srgb, var(--primary, #00a884) 22%, var(--input-background, #2a3942));
-    border-color: var(--primary, #00a884);
+    background: color-mix(in srgb, var(--wf-green, var(--WDS-accent, #00a884)) 22%, var(--input-background, #2a3942));
+    border-color: var(--wf-green, var(--WDS-accent, #00a884));
 }
 .wf-otp-chip:active {
     transform: scale(0.96);
 }
 .wf-otp-chip strong {
-    color: var(--primary, #00a884);
+    color: var(--wf-green, var(--WDS-accent, #00a884));
     letter-spacing: 0.04em;
 }
 .wf-otp-chip.copied {
-    background: color-mix(in srgb, var(--primary, #00a884) 28%, transparent);
-    border-color: var(--primary, #00a884);
+    background: color-mix(in srgb, var(--wf-green, var(--WDS-accent, #00a884)) 28%, transparent);
+    border-color: var(--wf-green, var(--WDS-accent, #00a884));
 }
 `);
 }

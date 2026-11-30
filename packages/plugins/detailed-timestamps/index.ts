@@ -1,6 +1,7 @@
 import { definePlugin, type PluginContext } from "@whatsforge/core";
 import { findMessage } from "../shared/message-model";
 import { isMessageBubble } from "../shared/safety";
+import { visibleTimestamps } from "./visible";
 
 /**
  * Detailed Timestamps.
@@ -116,27 +117,30 @@ export default definePlugin({
             return timePart;
         };
 
-        ctx.wrap(
-            clock,
-            "timestampStr",
-            (original, ...args) => {
-                const at = args[0];
-                if (typeof at !== "number" || !Number.isFinite(at) || at <= 0) return original(...args);
-                if (!Number.isFinite(new Date((at + skew()) * 1000).getTime())) return original(...args);
-                return format(at);
-            },
-            "Clock.timestampStr"
-        );
+        const nativeTimestamp = clock.timestampStr as (seconds: number) => string;
+        const nativeRelative = clock.relativeStr as ((seconds: number) => string) | undefined;
+        // Keep the native formatter untouched. Compiler-cached detailed strings
+        // otherwise survive plugin teardown in surfaces we do not own.
 
         setupHoverDateTooltips(ctx, skew);
+        refreshVisible = visibleTimestamps(ctx, format, (seconds, sidebar) =>
+            sidebar && typeof nativeRelative === "function"
+                ? nativeRelative.call(clock, seconds)
+                : nativeTimestamp.call(clock, seconds)
+        );
+        ctx.dispose(() => {
+            refreshVisible = undefined;
+        });
     },
 
     settingsChanged() {
         clearHoverDates?.();
+        refreshVisible?.();
     }
 });
 
 let clearHoverDates: (() => void) | undefined;
+let refreshVisible: (() => void) | undefined;
 
 function setupHoverDateTooltips(ctx: PluginContext, getSkew: () => number): void {
     const originalTitles = new WeakMap<HTMLElement, string | null>();

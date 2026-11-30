@@ -69,6 +69,7 @@ export default definePlugin({
 
     start(ctx) {
         applyLimits(ctx);
+        ctx.onModule?.(LIMITS_MODULE, () => applyLimits(ctx));
         highlightPinnedRows(ctx);
         injectStyles(ctx);
     },
@@ -145,13 +146,20 @@ function restoreLimits(ctx: PluginContext): void {
 }
 
 function highlightPinnedRows(ctx: PluginContext): void {
+    let hasPinnedTint = true;
     const scan = () => {
+        if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
         const pane = document.querySelector("#pane-side");
         if (!pane) return;
 
         const wanted = ctx.settings.highlightPinned === true;
-        for (const row of pane.querySelectorAll<HTMLElement>("[data-wf-pinned]")) {
-            if (!wanted || !row.querySelector("[data-icon='pinned']")) delete row.dataset.wfPinned;
+        if (hasPinnedTint || !wanted) {
+            let remaining = 0;
+            for (const row of pane.querySelectorAll<HTMLElement>("[data-wf-pinned]")) {
+                if (!wanted || !row.querySelector("[data-icon='pinned']")) delete row.dataset.wfPinned;
+                else remaining++;
+            }
+            hasPinnedTint = remaining > 0;
         }
         if (!wanted) {
             return;
@@ -159,11 +167,14 @@ function highlightPinnedRows(ctx: PluginContext): void {
 
         for (const icon of pane.querySelectorAll<HTMLElement>("[data-icon='pinned']")) {
             const row = icon.closest<HTMLElement>("[role='listitem'], [role='row']");
-            if (row && !row.dataset.wfPinned) row.dataset.wfPinned = "true";
+            if (row) {
+                if (!row.dataset.wfPinned) row.dataset.wfPinned = "true";
+                hasPinnedTint = true;
+            }
         }
     };
 
-    ctx.interval(scan, 1000);
+    ctx.interval(scan, 2500);
 
     ctx.dispose(() => {
         for (const row of document.querySelectorAll<HTMLElement>("[data-wf-pinned]")) {
@@ -175,7 +186,7 @@ function highlightPinnedRows(ctx: PluginContext): void {
 function injectStyles(ctx: PluginContext): void {
     ctx.style(`
 #pane-side :is([role="listitem"], [role="row"])[data-wf-pinned="true"] {
-    background-color: color-mix(in srgb, var(--primary, #00a884) 4%, transparent);
+    background-color: color-mix(in srgb, var(--wf-green, var(--WDS-accent, #00a884)) 4%, transparent);
 }
 `);
 }

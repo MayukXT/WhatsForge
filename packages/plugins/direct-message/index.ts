@@ -1,4 +1,4 @@
-import { definePlugin, type PluginContext } from "@whatsforge/core";
+import { component, definePlugin, h, type PluginContext, react } from "@whatsforge/core";
 import { closeDialog, openDialog } from "../shared/dialog";
 import { safeJid } from "../shared/safety";
 
@@ -39,7 +39,15 @@ export default definePlugin({
     }
 });
 
-const DIAL_ICON_SVG = `<svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true"><path d="M20 15.5c-1.25 0-2.45-.2-3.57-.57a1.02 1.02 0 0 0-1.02.24l-2.2 2.2a15.045 15.045 0 0 1-6.59-6.59l2.2-2.21a.96.96 0 0 0 .25-1A11.36 11.36 0 0 1 8.5 4c0-.55-.45-1-1-1H4c-.55 0-1 .45-1 1 0 9.39 7.61 17 17 17 .55 0 1-.45 1-1v-3.5c0-.55-.45-1-1-1ZM19 12h2a9 9 0 0 0-9-9v2a7 7 0 0 1 7 7Zm-4 0h2a5 5 0 0 0-5-5v2a3 3 0 0 1 3 3Z"/></svg>`;
+function DialIcon(): unknown {
+    return h(
+        "svg",
+        { viewBox: "0 0 24 24", width: 20, height: 20, fill: "currentColor", "aria-hidden": true },
+        h("path", {
+            d: "M20 15.5c-1.25 0-2.45-.2-3.57-.57a1.02 1.02 0 0 0-1.02.24l-2.2 2.2a15.045 15.045 0 0 1-6.59-6.59l2.2-2.21a.96.96 0 0 0 .25-1A11.36 11.36 0 0 1 8.5 4c0-.55-.45-1-1-1H4c-.55 0-1 .45-1 1 0 9.39 7.61 17 17 17 .55 0 1-.45 1-1v-3.5c0-.55-.45-1-1-1ZM19 12h2a9 9 0 0 0-9-9v2a7 7 0 0 1 7 7Zm-4 0h2a5 5 0 0 0-5-5v2a3 3 0 0 1 3 3Z"
+        })
+    );
+}
 const CLOSE_SVG = `<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12 19 6.41Z"/></svg>`;
 
 function escapeHtml(str: string): string {
@@ -58,41 +66,73 @@ function closeModal(): void {
 }
 
 function injectDirectChatButton(ctx: PluginContext): void {
-    const scan = () => {
-        const header = document.querySelector("#side header");
-        const native = header
-            ?.querySelector("[data-icon='new-chat-outline'], [data-icon='new-chat']")
-            ?.closest("button, [role='button']");
-        const sideHeader = header?.querySelector("[role='toolbar']") ?? native?.parentElement;
-        if (!sideHeader || sideHeader.querySelector(".wf-direct-msg-btn")) return;
-
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "wf-direct-msg-btn";
-        btn.setAttribute("aria-label", "Chat with unsaved number");
-        btn.setAttribute("title", "Chat with unsaved phone number");
-        btn.innerHTML = DIAL_ICON_SVG;
-
-        btn.addEventListener("click", event => {
-            event.preventDefault();
-            event.stopPropagation();
-            openDirectChatModal(ctx);
-        });
-
-        sideHeader.prepend(btn);
-    };
-
-    ctx.interval(scan, 1000);
-
-    ctx.listen(document, "keydown", event => {
-        if ((event as KeyboardEvent).key === "Escape" && activeModal) {
-            closeModal();
+    let stopped = false;
+    ctx.reportFeature("Native chat action", "waiting", "Waiting for WhatsApp's new-chat component.");
+    ctx.onModule("WAWebNewChatMenuBarItem.react", exports => {
+        const host = react();
+        const Item = component("WDSMenuBarItem.react");
+        if (!host || !Item || typeof exports.default !== "function") {
+            ctx.reportFeature(
+                "Native chat action",
+                "unsupported",
+                "The native new-chat component is unavailable."
+            );
+            return;
         }
+        const installed = ctx.wrap(
+            exports,
+            "default",
+            (original, ...args) => {
+                const native = original(...args);
+                try {
+                    const props = args[0] as { disabled?: boolean } | undefined;
+                    const order = ctx.module("WAWebTabOrder")?.TAB_ORDER as
+                        | { CHATLIST_HEADER?: unknown }
+                        | undefined;
+                    return h(
+                        host.Fragment,
+                        null,
+                        native,
+                        h(Item, {
+                            key: "whatsforge-direct-message",
+                            title: "Chat with unsaved number",
+                            icon: DialIcon,
+                            disabled: props?.disabled === true,
+                            tabOrder: order?.CHATLIST_HEADER,
+                            onClick: () => {
+                                if (!stopped) openDirectChatModal(ctx);
+                            }
+                        })
+                    );
+                } catch {
+                    ctx.reportFeature(
+                        "Native chat action",
+                        "degraded",
+                        "The native chat action could not render."
+                    );
+                    return native;
+                }
+            },
+            "Native new-chat action"
+        );
+        if (installed === false) {
+            ctx.reportFeature(
+                "Native chat action",
+                "unsupported",
+                "WhatsApp refused the native component hook."
+            );
+            return;
+        }
+        ctx.reportFeature(
+            "Native chat action",
+            "ready",
+            "Attached beside WhatsApp's native new-chat button."
+        );
     });
 
     ctx.dispose(() => {
+        stopped = true;
         closeModal();
-        document.querySelector(".wf-direct-msg-btn")?.remove();
     });
 }
 
@@ -107,8 +147,10 @@ function openDirectChatModal(ctx: PluginContext): void {
     modal.setAttribute("role", "dialog");
     modal.setAttribute("aria-label", "Chat with unsaved number");
 
-    const defaultCode = String(ctx.settings.defaultCountryCode || "+1").trim();
-    const displayDefaultCode = escapeHtml(defaultCode.slice(0, 8));
+    const rawDefault = String(ctx.settings.defaultCountryCode || "+1").trim();
+    const defaultDigits = rawDefault.replace(/\D/g, "");
+    const normalizedDefaultCode = /^\d{1,3}$/.test(defaultDigits) ? `+${defaultDigits}` : "+1";
+    const displayDefaultCode = escapeHtml(normalizedDefaultCode.slice(0, 8));
 
     modal.innerHTML = `
         <div class="wf-direct-header">
@@ -229,28 +271,6 @@ function openDirectChatModal(ctx: PluginContext): void {
 
 function injectStyles(ctx: PluginContext): void {
     ctx.style(`
-.wf-direct-msg-btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 38px;
-    height: 38px;
-    border-radius: 50%;
-    border: none;
-    background: transparent;
-    color: var(--text-secondary, #8696a0);
-    cursor: pointer;
-    transition: transform 120ms cubic-bezier(0.16, 1, 0.3, 1), color 120ms ease, background-color 120ms ease;
-    margin-right: 4px;
-}
-.wf-direct-msg-btn:hover {
-    color: var(--text-primary, #e9edef);
-    background: var(--background-default-hover, rgba(255, 255, 255, 0.08));
-}
-.wf-direct-msg-btn:active {
-    transform: scale(0.95);
-}
-
 .wf-direct-backdrop {
     position: fixed;
     inset: 0;
@@ -322,7 +342,7 @@ function injectStyles(ctx: PluginContext): void {
     outline: none;
     transition: border-color 120ms ease;
 }
-.wf-direct-input:focus { border-color: var(--primary, #00a884); }
+.wf-direct-input:focus { border-color: var(--wf-green, var(--WDS-accent, #00a884)); }
 .wf-direct-hint { font-size: 11.5px; color: var(--text-muted, #667781); line-height: 1.4; }
 
 .wf-direct-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
@@ -346,7 +366,7 @@ function injectStyles(ctx: PluginContext): void {
     padding: 0 18px;
     border-radius: 8px;
     border: none;
-    background: var(--primary, #00a884);
+    background: var(--wf-green, var(--WDS-accent, #00a884));
     color: #111b21;
     font-size: 13px;
     font-weight: 600;
