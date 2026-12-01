@@ -1,10 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from "vitest";
 import audio from "../audio-speed";
-import compact from "../compact-mode";
 import ignore from "../ignore-them";
 import { closeDialog, openDialog } from "../shared/dialog";
-import { inspectData } from "../shared/inspect-data";
 import { messageMenuAction } from "../shared/message-menu";
 import { chatJidFromRow } from "../shared/surfaces";
 import { domContext, visibleLayout } from "./dom-context";
@@ -41,38 +39,14 @@ it("contains keyboard focus, closes the top dialog and restores its trigger", ()
     expect(back.isConnected).toBe(false);
 });
 
-it("inspects cycles, bigints and accessors without executing host code", () => {
-    const getter = vi.fn(() => {
-        throw Error("host getter");
-    });
-    const payload: any = { amount: 42n, dom: document.body, text: "x".repeat(9000) };
-    Object.defineProperty(payload, "secret", { get: getter, enumerable: true });
-    payload.self = payload;
-    payload.toJSON = vi.fn(() => {
-        throw Error("host serializer");
-    });
-    const result = inspectData(payload) as any;
-    expect(getter).not.toHaveBeenCalled();
-    expect(payload.toJSON).not.toHaveBeenCalled();
-    expect(result.secret).toBe("[Getter]");
-    expect(result.self).toBe("[Circular]");
-    expect(result.amount).toBe("42n");
-    expect(result.text.length).toBeLessThan(8100);
-    expect(result.dom).toBe("[DOM node]");
-    const items = [1];
-    Object.defineProperty(items, "0", { get: getter });
-    expect(inspectData(items)).toEqual(["[Getter]"]);
-    expect(getter).not.toHaveBeenCalled();
-});
-
-it("adds one inspector menu action and rejects a recycled target", async () => {
+it("adds one contextual menu action and rejects a recycled target", async () => {
     visibleLayout();
     document.body.innerHTML =
         '<main id="main"><div class="message-in" data-id="false_person@c.us_A">Text</div></main><div role="menu"><button>Reply</button></div>';
     const h = domContext(audio);
     cleanup.push(h.stop);
     const invoke = vi.fn();
-    messageMenuAction(h.ctx, "test-menu-item", "Inspect", invoke);
+    messageMenuAction(h.ctx, "test-menu-item", "Example action", invoke);
     const bubble = document.querySelector<HTMLElement>(".message-in")!;
     bubble.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true }));
     await Promise.resolve();
@@ -218,33 +192,6 @@ it("extends native voice keyboard shortcuts without putting custom rates in What
     for (let i = 0; i < 20; i++) prefs.decreasePlaybackRateFor("false_person@c.us_A");
     expect(player.playbackRate).toBe(0.25);
     expect(prefs.playbackRate).toBe(1);
-});
-
-it("matches compact chat heights to the virtualizer while preserving headers and unrelated lists", () => {
-    document.body.innerHTML = '<div id="pane-side"><div role="row" data-jid="person@c.us"></div></div>';
-    const original = vi.fn((props: any) => props);
-    const host = { FlatList: original };
-    const h = domContext(compact, { itemHeight: 44 });
-    h.ctx.module = () => host;
-    h.start();
-    cleanup.push(h.stop);
-    expect(document.head.textContent).not.toContain("height: 44px");
-    const header = { type: "HEADER", height: 25 };
-    const chat = { type: "ROW_CHATS", height: 72 };
-    const props = { testid: "chat-list", data: [header, chat] };
-    const result = host.FlatList(props);
-    expect(result.data[0]).toBe(header);
-    expect(result.data[1].height).toBe(44);
-    expect(chat.height).toBe(72);
-    const contacts = { testid: "contacts", data: [chat] };
-    expect(host.FlatList(contacts)).toBe(contacts);
-    h.ctx.settings.itemHeight = 72;
-    compact.settingsChanged?.(h.ctx);
-    expect(document.head.textContent).toContain("height: 44px");
-    expect(host.FlatList(props).data[1].height).toBe(72);
-    expect(document.head.textContent).toContain("height: 72px");
-    h.stop();
-    expect(host.FlatList).toBe(original);
 });
 
 it("groups consecutive ignored messages and reconceals them when peek is turned off", () => {

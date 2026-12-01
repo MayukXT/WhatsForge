@@ -5,6 +5,14 @@ import direct from "../direct-message";
 import scroll from "../scroll-lock";
 import { domContext } from "./dom-context";
 
+// Inspect the React element contract without bundling another React instance.
+vi.mock("@whatsforge/core", async importOriginal => ({
+    ...(await importOriginal<Record<string, unknown>>()),
+    h: (type: unknown, props: unknown, ...children: unknown[]) => ({ type, props, children }),
+    react: () => ({ Fragment: "native-fragment" }),
+    component: () => "native-menu-bar-item"
+}));
+
 const cleanup: Array<() => void> = [];
 afterEach(() => {
     for (const stop of cleanup.splice(0).reverse()) stop();
@@ -15,8 +23,8 @@ afterEach(() => {
 
 it("formats local time, preserves invalid native values and refreshes recycled timestamp tooltips", () => {
     document.body.innerHTML =
-        '<main id="main"><div class="message-in" data-id="false_person@c.us_A"><span data-testid="msg-meta"><span title="native">Time</span></span></div></main>';
-    const native = vi.fn(() => "native");
+        '<main id="main"><div class="message-in" data-id="false_person@c.us_A"><span data-testid="msg-meta"><span title="native">17:04</span></span></div></main>';
+    const native = vi.fn(() => "17:04");
     const clock = { timestampStr: native, getSkew: () => 0 };
     const h = domContext(timestamps, { showMilliseconds: true });
     const at = new Date(2026, 9, 7, 17, 4, 22).getTime() / 1000;
@@ -26,11 +34,13 @@ it("formats local time, preserves invalid native values and refreshes recycled t
     });
     h.start();
     cleanup.push(h.stop);
-    expect((clock.timestampStr as any)(at)).toBe("17:04:22.000");
+    expect(document.querySelector("[title]")!.textContent).toBe("17:04:22.000");
+    expect(clock.timestampStr).toBe(native);
     h.ctx.settings.clock = "12h";
-    expect((clock.timestampStr as any)(at)).toBe("5:04:22.000 PM");
-    expect((clock.timestampStr as any)(1e30)).toBe("native");
-    expect((clock.timestampStr as any)(NaN)).toBe("native");
+    timestamps.settingsChanged?.(h.ctx);
+    expect(document.querySelector("[title]")!.textContent).toBe("5:04:22.000 PM");
+    expect((clock.timestampStr as any)(1e30)).toBe("17:04");
+    expect((clock.timestampStr as any)(NaN)).toBe("17:04");
     const time = document.querySelector<HTMLElement>("[title]")!;
     time.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
     const before = time.title;
@@ -43,7 +53,8 @@ it("formats local time, preserves invalid native values and refreshes recycled t
 });
 
 it("opens a resolved native chat model, rejects invalid input and cancels stale async navigation", async () => {
-    document.body.innerHTML = '<div id="side"><header><div role="toolbar"></div></header></div>';
+    const native = vi.fn(() => "native-new-chat");
+    const anchor = { default: native as (...args: any[]) => any };
     const chat = { id: "919876543210@c.us" };
     const open = vi.fn();
     const find = vi.fn(async () => ({ chat }));
@@ -55,10 +66,21 @@ it("opens a resolved native chat model, rejects invalid input and cancels stale 
             : name === "WAWebFindChatAction"
               ? { findOrCreateLatestChat: find }
               : undefined;
+    h.ctx.onModule = (name, handler) => {
+        expect(name).toBe("WAWebNewChatMenuBarItem.react");
+        handler(anchor);
+    };
     h.start();
     cleanup.push(h.stop);
-    h.scan();
-    document.querySelector<HTMLButtonElement>(".wf-direct-msg-btn")!.click();
+    const tree = anchor.default({ disabled: false });
+    expect(native).toHaveBeenCalledTimes(1);
+    expect(tree.children[0]).toBe("native-new-chat");
+    const action = tree.children[1];
+    expect(action.type).toBe("native-menu-bar-item");
+    expect(action.props.title).toBe("Chat with unsaved number");
+    expect(anchor.default({ disabled: true }).children[1].props.disabled).toBe(true);
+    expect(h.scans).toHaveLength(0);
+    action.props.onClick();
     const input = document.querySelector<HTMLInputElement>("#wf-phone-input")!;
     const form = document.querySelector("form")!;
     input.value = "wrong";
@@ -69,12 +91,51 @@ it("opens a resolved native chat model, rejects invalid input and cancels stale 
     await Promise.resolve();
     await Promise.resolve();
     expect(open).toHaveBeenCalledWith({ chat, msgContext: null, chatEntryPoint: "NewChat" });
-    document.querySelector<HTMLButtonElement>(".wf-direct-msg-btn")!.click();
+    action.props.onClick();
     document.querySelector<HTMLInputElement>("#wf-phone-input")!.value = "+91 98765 43210";
     document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
     document.querySelector<HTMLButtonElement>(".wf-direct-cancel")!.click();
     await Promise.resolve();
     expect(open).toHaveBeenCalledTimes(1);
+    h.stop();
+    expect(anchor.default).toBe(native);
+    action.props.onClick();
+    expect(document.querySelector(".wf-direct-backdrop")).toBeNull();
+});
+
+it("does not double defaultCountryCode when configured without a leading plus sign", async () => {
+    const anchor = { default: () => "native-new-chat" };
+    const open = vi.fn();
+    const find = vi.fn(async () => ({ chat: { id: "919876543210@c.us" } }));
+    const h = domContext(direct, { defaultCountryCode: "91" });
+    h.ctx.alias = () => ({ Cmd: { openChatAt: open } });
+    h.ctx.module = name =>
+        name === "WAWebWidFactory"
+            ? { createWid: (id: string) => ({ id }) }
+            : name === "WAWebFindChatAction"
+              ? { findOrCreateLatestChat: find }
+              : undefined;
+    h.ctx.onModule = (_name, handler) => handler(anchor);
+    h.start();
+    cleanup.push(h.stop);
+
+    const tree = anchor.default();
+    (
+        tree as unknown as { children: [unknown, { props: { onClick: () => void } }] }
+    ).children[1].props.onClick();
+    const input = document.querySelector<HTMLInputElement>("#wf-phone-input")!;
+    expect(input.value).toBe("+91 ");
+    input.value = `${input.value}9876543210`;
+    document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(find).toHaveBeenCalledWith({ id: "919876543210@c.us" }, "whatsforgeDirectMessage");
+    expect(open).toHaveBeenCalledWith({
+        chat: { id: "919876543210@c.us" },
+        msgContext: null,
+        chatEntryPoint: "NewChat"
+    });
+    h.stop();
 });
 
 it.each([1, 2])("holds a reading anchor through image resize and row recycling at %sx scale", scale => {
