@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
+import type { PluginContext } from "@whatsforge/core";
 import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import anti from "../anti-revoke";
+import bypass from "../bypass-msg-restrictions";
 import ignore from "../ignore-them";
 import media from "../media-vault";
 import { appendNativeMenuItem, nativeActionMenu } from "../shared/native-menu";
@@ -195,7 +197,9 @@ describe("surface and entity regressions", () => {
         runtime.ctx.alias = name =>
             name === "chats"
                 ? { ChatCollection: { getActive: () => ({ msgs: { getModelsArray: () => [model] } }) } }
-                : alias(name);
+                : name === "messages"
+                  ? { MsgCollection: { get: (id: string) => (model.id === id ? model : undefined) } }
+                  : alias(name);
         running.push(runtime);
         runtime.start();
         await vi.waitFor(() => expect(runtime.scans.length).toBeGreaterThan(0));
@@ -203,6 +207,8 @@ describe("surface and entity regressions", () => {
         const badge = document.querySelector<HTMLButtonElement>(".wf-rewind-badge--deleted");
         expect(badge).not.toBeNull();
         expect(badge!.textContent).toBe("Rewind");
+        expect(badge!.firstElementChild?.textContent).toBe("Rewind");
+        expect(badge!.lastElementChild?.matches("svg[aria-hidden='true']")).toBe(true);
         expect(badge!.parentElement?.parentElement?.className).toBe("native-body");
         expect(document.querySelector("[data-testid='msg-meta']")!.textContent).toBe("11:13 pm");
         badge!.click();
@@ -219,6 +225,97 @@ describe("surface and entity regressions", () => {
         expect(document.querySelectorAll(".native-body > .wf-rewind-action")).toHaveLength(1);
         runtime.stop();
         expect(document.querySelector(".wf-rewind-action, .wf-rewind-badge")).toBeNull();
+    });
+    it("shows Rewind on self-edited messages via model metadata and renders full edit-edit-delete sidebar drawer", async () => {
+        vi.stubGlobal("indexedDB", new IDBFactory());
+        vi.stubGlobal("IDBKeyRange", IDBKeyRange);
+        const msgId = "true_chat@c.us_SELFEDIT_me@lid";
+        const body = `<div class="native-body"><span class="selectable-text">third version</span><div style="float:right"><span data-testid="msg-meta">Edited 12:15 am</span></div></div>`;
+        document.body.innerHTML = `<main id="main"><div class="message-out" data-id="${msgId}"><div data-testid="msg-container">${body}</div></div></main>`;
+        const model: Record<string, unknown> = {
+            id: msgId,
+            body: "first version",
+            t: Math.floor(Date.now() / 1000)
+        };
+
+        const runtime = domContext(anti);
+        const alias = runtime.ctx.alias;
+        const handlers = new Map<string, (msg: Record<string, unknown>) => void>();
+        runtime.ctx.onMessage = (event, handler) => {
+            handlers.set(event, handler as (msg: Record<string, unknown>) => void);
+            return () => undefined;
+        };
+        runtime.ctx.alias = name =>
+            name === "chats"
+                ? { ChatCollection: { getActive: () => ({ msgs: { getModelsArray: () => [model] } }) } }
+                : name === "messages"
+                  ? { MsgCollection: { get: (id: string) => (model.id === id ? model : undefined) } }
+                  : alias(name);
+        running.push(runtime);
+        runtime.start();
+
+        handlers.get("added")?.(model);
+        Object.assign(model, {
+            body: "second version",
+            latestEditMsgKey: "edit_k_1",
+            latestEditSenderTimestampMs: Date.now() + 1000
+        });
+        handlers.get("edited")?.(model);
+        Object.assign(model, {
+            body: "third version",
+            latestEditMsgKey: "edit_k_2",
+            latestEditSenderTimestampMs: Date.now() + 2000
+        });
+        handlers.get("edited")?.(model);
+
+        await vi.waitFor(() => expect(runtime.scans.length).toBeGreaterThan(0));
+        runtime.scan();
+
+        // Self-edited bubble with NO [data-icon='pencil'] must still get the Rewind button
+        const editBadge = document.querySelector<HTMLButtonElement>(".wf-rewind-badge");
+        expect(editBadge).not.toBeNull();
+        expect(editBadge!.classList.contains("wf-rewind-badge--deleted")).toBe(false);
+        expect(editBadge!.querySelector("span + svg")).not.toBeNull();
+
+        editBadge!.click();
+        await vi.waitFor(() =>
+            expect(document.querySelector(".wf-rewind-text")?.textContent).toBe("second version")
+        );
+        expect(document.querySelector(".wf-rewind-count")?.textContent).toContain("3 versions");
+
+        document.querySelector<HTMLButtonElement>(".wf-rewind-full-btn")!.click();
+        const cards = [...document.querySelectorAll(".wf-rewind-drawer .wf-rewind-version-card")];
+        expect(cards).toHaveLength(3);
+        expect(cards[0]?.textContent).toContain("Version 1 (Original)");
+        expect(cards[0]?.textContent).toContain("first version");
+        expect(cards[1]?.textContent).toContain("Version 2 (Edit)");
+        expect(cards[1]?.textContent).toContain("second version");
+        expect(cards[2]?.textContent).toContain("Version 3 (Current)");
+        expect(cards[2]?.textContent).toContain("third version");
+        document.querySelector<HTMLButtonElement>(".wf-rewind-drawer-close")!.click();
+
+        // Now delete the twice-edited message (edit-edit-delete) and verify deleted + 3-version drawer
+        Object.assign(model, {
+            id: "true_chat@c.us_REV_me@lid",
+            protocolMessageKey: msgId,
+            type: "revoked",
+            body: undefined
+        });
+        document.querySelector<HTMLElement>("[data-id]")!.dataset.id = "true_chat@c.us_REV_me@lid";
+        handlers.get("revoked")?.(model);
+        runtime.scan();
+
+        const delBadge = document.querySelector<HTMLButtonElement>(".wf-rewind-badge--deleted");
+        expect(delBadge).not.toBeNull();
+        delBadge!.click();
+        await vi.waitFor(() =>
+            expect(document.querySelector(".wf-rewind-count")?.textContent).toContain("3 versions · deleted")
+        );
+        document.querySelector<HTMLButtonElement>(".wf-rewind-full-btn")!.click();
+        const delCards = [...document.querySelectorAll(".wf-rewind-drawer .wf-rewind-version-card")];
+        expect(delCards).toHaveLength(3);
+        expect(delCards[2]?.textContent).toContain("Version 3 (Last before delete)");
+        runtime.stop();
     });
     it("keeps a single disclosure before the entire revealed Ignore run across rescans", () => {
         localStorage.setItem("whatsforge.ignored_users", '["person@c.us"]');
@@ -384,9 +481,9 @@ describe("surface and entity regressions", () => {
     it("binds Sound Board to the drawer's member instead of the active group", () => {
         document.body.innerHTML = `<div data-testid="contact-info-drawer" data-jid="member@c.us"><header>Member</header><div role="list"><div role="button">Message</div></div></div>`;
         start(sounds);
-        const action = document.querySelector<HTMLElement>(".wf-contact-sound-row");
-        expect(action?.dataset.wfJid).toBe("member@c.us");
-        expect(action?.tagName).toBe("BUTTON");
+        // Per-chat custom sounds now belong to the actual notification-tone menu.
+        // An ordinary contact drawer must not receive a second detached control.
+        expect(document.querySelector(".wf-contact-sound-row")).toBeNull();
     });
 
     it("rebinds history when a deleted-message DOM node is reused", async () => {
@@ -430,5 +527,113 @@ describe("surface and entity regressions", () => {
         await vi.waitFor(() =>
             expect(document.querySelector(".wf-rewind-text")?.textContent).toBe("Synthetic B")
         );
+    });
+
+    it("hot-updates an open Rewind popover from active download progress to rendered sticker image", async () => {
+        vi.stubGlobal("indexedDB", new IDBFactory());
+        vi.stubGlobal("IDBKeyRange", IDBKeyRange);
+        vi.stubGlobal("URL", { createObjectURL: () => "blob:live-sticker", revokeObjectURL: vi.fn() });
+
+        let resolveDownload!: (buf: ArrayBuffer) => void;
+        let reportProgress: ((ev: { loaded: number; total: number }) => void) | undefined;
+        const listeners = new Map<string, (msg: Record<string, unknown>) => void>();
+        const cleanup: Array<() => void> = [];
+        const scans: Array<() => void> = [];
+        const ctx = {
+            settings: {
+                retainMedia: true,
+                showDeletedInChat: true,
+                showEditedInChat: true,
+                autoRevealDeleted: false,
+                notifyOnRevoke: false,
+                retentionDays: 30
+            },
+            alias: (name: string) =>
+                name === "messages"
+                    ? { MsgCollection: { getModelsArray: () => [] } }
+                    : name === "downloads"
+                      ? {
+                            downloadManager: {
+                                downloadAndMaybeDecrypt: (opts: {
+                                    onProgress?: (ev: { loaded: number; total: number }) => void;
+                                }) => {
+                                    reportProgress = opts.onProgress;
+                                    return new Promise<ArrayBuffer>(resolve => {
+                                        resolveDownload = resolve;
+                                    });
+                                }
+                            }
+                        }
+                      : undefined,
+            messageId: (msg: Record<string, unknown>) => msg.id,
+            onMessage: (ev: string, fn: (msg: Record<string, unknown>) => void) => listeners.set(ev, fn),
+            wrap: (target: Record<string, any>, key: string, wrapper: (...args: any[]) => any) => {
+                const orig = target[key];
+                target[key] = (...args: unknown[]) => wrapper(orig, ...args);
+                cleanup.push(() => {
+                    target[key] = orig;
+                });
+            },
+            style: () => () => undefined,
+            interval: (fn: () => void) => scans.push(fn),
+            listen: (target: EventTarget, type: string, fn: EventListener) => {
+                target.addEventListener(type, fn);
+                cleanup.push(() => target.removeEventListener(type, fn));
+            },
+            dispose: (fn: () => void) => cleanup.push(fn),
+            log: { debug: vi.fn(), warn: vi.fn(), error: vi.fn() }
+        } as unknown as PluginContext;
+
+        const id = "false_person@c.us_LIVE_STK";
+        document.body.innerHTML = `<main id="main"><div class="message-in" data-id="${id}"><span data-icon="recalled-msg"></span><div data-testid="msg-meta"></div></div></main>`;
+        try {
+            anti.start?.(ctx);
+            listeners.get("added")?.({
+                id,
+                type: "sticker",
+                mimetype: "image/webp",
+                size: 16,
+                filehash: "fh-pop",
+                encFilehash: "enc-pop",
+                directPath: "/v/pop",
+                mediaKey: "mk-pop"
+            });
+            listeners.get("revoked")?.({
+                id: "false_person@c.us_LIVE_REV",
+                protocolMessageKey: id,
+                type: "revoked"
+            });
+            for (const scan of scans) scan();
+
+            document.querySelector<HTMLButtonElement>(".wf-rewind-badge")?.click();
+            await vi.waitFor(() =>
+                expect(document.querySelector(".wf-rewind-progress")?.textContent).toContain(
+                    "Capturing file…"
+                )
+            );
+            reportProgress?.({ loaded: 8, total: 16 });
+            expect(document.querySelector(".wf-rewind-progress")?.textContent).toBe(
+                "Capturing file… 8 B of 16 B"
+            );
+
+            resolveDownload(new Uint8Array([82, 73, 70, 70, 8, 0, 0, 0, 87, 69, 66, 80]).buffer);
+            await vi.waitFor(() =>
+                expect(
+                    document.querySelector<HTMLImageElement>(".wf-rewind-file img")?.getAttribute("src")
+                ).toBe("blob:live-sticker")
+            );
+            expect(document.querySelector(".wf-rewind-file--sticker")).not.toBeNull();
+        } finally {
+            anti.stop?.(ctx);
+            for (const fn of cleanup.reverse()) fn();
+        }
+    });
+
+    it("ignores plain uppercase English words when detecting OTP codes", () => {
+        document.body.innerHTML = `<main id="main"><div data-id="false_person@c.us_OTP_1"><span class="selectable-text">PLEASE enter your verification code: 482910</span></div></main>`;
+        const runtime = start(bypass, { quickCopyOtp: true, allowCopy: false, unlockContextMenu: false });
+        expect(document.querySelector(".wf-otp-chip")?.textContent).toContain("482910");
+        expect(document.querySelector(".wf-otp-chip")?.textContent).not.toContain("PLEASE");
+        runtime.stop();
     });
 });

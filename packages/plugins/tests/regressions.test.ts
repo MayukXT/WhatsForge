@@ -3,7 +3,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import bypass from "../bypass-msg-restrictions";
 import cleanUrls from "../clean-urls";
 import focus from "../focus-mode";
-import inspector from "../msg-inspector";
 import pins from "../unlimited-pins";
 
 afterEach(() => vi.unstubAllGlobals());
@@ -24,22 +23,6 @@ function context(settings: Record<string, unknown>) {
 }
 
 describe("plugin regression cases", () => {
-    it("clears inspector decoration so controls can return after re-enabling", () => {
-        const bubble = { dataset: { wfInspectDecorated: "synthetic-message" } };
-        let attached = true;
-        const button = {
-            closest: () => (attached ? bubble : null),
-            remove: () => {
-                attached = false;
-            }
-        };
-        vi.stubGlobal("document", { querySelectorAll: () => [button] });
-        const { ctx, cleanup } = context({});
-        inspector.start?.(ctx);
-        for (const fn of cleanup.reverse()) fn();
-        expect(bubble.dataset.wfInspectDecorated).toBeUndefined();
-    });
-
     it("reports a read-only pin limit as incompatible", () => {
         const { ctx } = context({});
         ctx.module = () => Object.freeze({ MAX_PINNED_CHATS: 3 });

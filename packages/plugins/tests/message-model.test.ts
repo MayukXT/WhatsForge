@@ -1,7 +1,12 @@
 // @vitest-environment jsdom
 import type { PluginContext } from "@whatsforge/core";
 import { afterEach, describe, expect, it } from "vitest";
-import { canonicalMessageId, findMessage } from "../shared/message-model";
+import {
+    canonicalMessageId,
+    createChatMessageIndex,
+    findMessage,
+    lookupChatMessage
+} from "../shared/message-model";
 import { isMessageBubble } from "../shared/safety";
 
 afterEach(() => {
@@ -37,5 +42,15 @@ describe("Desktop message identity", () => {
             '<div data-id="MID"><span data-testid="msg-meta"></span></div><div id="main"><div data-id="MID"></div><div data-id="MID"><div data-testid="msg-container"></div></div></div>';
         const rows = [...document.querySelectorAll<HTMLElement>("[data-id]")];
         expect(rows.map(isMessageBubble)).toEqual([false, false, true]);
+    });
+    it("indexes chat messages in one pass while still rejecting ambiguous short keys", () => {
+        const unique = { id: "false_group@g.us_UNIQ_a@lid" };
+        const dupA = { id: "false_group@g.us_DUP_a@lid" };
+        const dupB = { id: "false_group@g.us_DUP_b@lid" };
+        const index = createChatMessageIndex({ msgs: { getModelsArray: () => [unique, dupA, dupB] } });
+        expect(lookupChatMessage(index, "UNIQ")).toBe(unique);
+        expect(lookupChatMessage(index, dupB.id)).toBe(dupB);
+        expect(lookupChatMessage(index, "DUP")).toBeUndefined();
+        expect(index.positionByFull.get(dupB.id)).toBe(2);
     });
 });
