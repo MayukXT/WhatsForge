@@ -4,6 +4,7 @@
  * The preview tiles are drawn from each preset's own swatch colours rather than a
  * screenshot, so adding a preset needs no new assets.
  */
+import { readHostBinding } from "../../../state/host-bridge";
 import { settingsStore } from "../../../state/settings";
 import { h, type Node } from "../../host";
 import { ArrowUpRightIcon, CheckIcon, RefreshIcon } from "../../icons";
@@ -19,8 +20,8 @@ const REFRESH_THEMES_BINDING = "__whatsforge_refresh_themes";
 export function ThemesView(props?: ThemesViewProps): Node {
     const themes = settingsStore.getThemes();
     const imported = getImportedThemes();
-    const canOpenThemes = typeof getThemesFolderBridge() === "function";
-    const canRefreshThemes = typeof getRefreshThemesBridge() === "function";
+    const canOpenThemes = typeof readHostBinding(OPEN_THEMES_BINDING) === "function";
+    const canRefreshThemes = typeof readHostBinding(REFRESH_THEMES_BINDING) === "function";
 
     const set = (patch: Parameters<typeof settingsStore.updateThemes>[0]) => {
         settingsStore.updateThemes(patch);
@@ -99,7 +100,7 @@ export function ThemesView(props?: ThemesViewProps): Node {
                         ? "Open the WhatsForge themes folder"
                         : "The installed WhatsForge loader is required",
                     onClick: () => {
-                        const bridge = getThemesFolderBridge();
+                        const bridge = readHostBinding(OPEN_THEMES_BINDING);
                         if (bridge) bridge("");
                         else alert("Open themes folder is available when the WhatsForge loader is attached.");
                     }
@@ -153,8 +154,7 @@ export function ThemesView(props?: ThemesViewProps): Node {
                             ? "Scan the themes folder again"
                             : "The installed WhatsForge loader is required",
                         onClick: () => {
-                            getRefreshThemesBridge()?.("");
-                            props?.onUpdate?.();
+                            readHostBinding(REFRESH_THEMES_BINDING)?.("");
                         }
                     },
                     RefreshIcon({ size: 15 }),
@@ -207,17 +207,45 @@ export function ThemesView(props?: ThemesViewProps): Node {
         h("h3", { className: "wf-section-title" }, "Bubble corners"),
         h(
             "div",
-            { className: "wf-opt-slider" },
-            h("input", {
-                type: "range",
-                min: 0,
-                max: 24,
-                step: 1,
-                "aria-label": "Bubble corner radius",
-                value: String(themes.bubbleRadius),
-                onInput: (e: { target: { value: string } }) => set({ bubbleRadius: Number(e.target.value) })
-            }),
-            h("span", { className: "wf-opt-value" }, `${themes.bubbleRadius}px`)
+            { className: "wf-group-card" },
+            h(
+                "div",
+                { className: "wf-group-row wf-opt-row wf-opt-row--slider" },
+                h(
+                    "div",
+                    { className: "wf-opt-text" },
+                    h(
+                        "label",
+                        { className: "wf-opt-label", htmlFor: "wf-theme-bubble-radius" },
+                        "Corner radius"
+                    ),
+                    h(
+                        "span",
+                        { className: "wf-opt-hint" },
+                        "Adjusts incoming and outgoing message bubble roundness across WhatsApp."
+                    )
+                ),
+                h(
+                    "div",
+                    { className: "wf-opt-control" },
+                    h(
+                        "div",
+                        { className: "wf-opt-slider" },
+                        h("input", {
+                            id: "wf-theme-bubble-radius",
+                            type: "range",
+                            min: 0,
+                            max: 24,
+                            step: 1,
+                            "aria-label": "Bubble corner radius",
+                            value: String(themes.bubbleRadius),
+                            onInput: (e: { target: { value: string } }) =>
+                                set({ bubbleRadius: Number(e.target.value) })
+                        }),
+                        h("span", { className: "wf-opt-value" }, `${themes.bubbleRadius} px`)
+                    )
+                )
+            )
         ),
 
         h("h3", { className: "wf-section-title" }, "Your own CSS"),
@@ -230,19 +258,14 @@ export function ThemesView(props?: ThemesViewProps): Node {
             defaultValue: themes.customCss,
             // No onUpdate: re-rendering the panel would blow away the caret.
             onChange: (e: { target: { value: string } }) => {
-                settingsStore.updateThemes({ customCss: e.target.value });
+                const css = e.target.value;
+                settingsStore.getThemes().customCss = css;
                 applyTheme();
+                clearTimeout(cssDebounce);
+                cssDebounce = setTimeout(() => settingsStore.updateThemes({ customCss: css }), 300);
             }
         })
     );
 }
 
-function getThemesFolderBridge(): ((payload: string) => void) | undefined {
-    const candidate = (globalThis as unknown as Record<string, unknown>)[OPEN_THEMES_BINDING];
-    return typeof candidate === "function" ? (candidate as (payload: string) => void) : undefined;
-}
-
-function getRefreshThemesBridge(): ((payload: string) => void) | undefined {
-    const candidate = (globalThis as unknown as Record<string, unknown>)[REFRESH_THEMES_BINDING];
-    return typeof candidate === "function" ? (candidate as (payload: string) => void) : undefined;
-}
+let cssDebounce: ReturnType<typeof setTimeout> | undefined;

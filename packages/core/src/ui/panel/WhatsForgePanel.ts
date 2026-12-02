@@ -6,15 +6,22 @@
  * working, and the panel's Appearance view can intentionally theme both the host
  * client and this surface through semantic tokens.
  */
+import {
+    clearAlert,
+    dismissToast,
+    getAlerts,
+    subscribeAlerts,
+    type WhatsForgeAlert
+} from "../../notifications";
 import { all } from "../../plugins";
-import type { PluginCategory } from "../../plugins/types";
 import { settingsStore } from "../../state/settings";
-import { CURRENT_VERSION, getUpdateInfo } from "../../updater";
-import { h, type Node } from "../host";
+import { applyUpdate, CURRENT_VERSION, getUpdateInfo, RELEASES_URL, subscribeUpdates } from "../../updater";
+import { h, type Node, react } from "../host";
 import {
     BackupIcon,
     CloseIcon,
     DevIcon,
+    DownloadIcon,
     type IconProps,
     InfoIcon,
     PluginIcon,
@@ -27,7 +34,7 @@ import { AboutView } from "./views/AboutView";
 import { BackupView } from "./views/BackupView";
 import { DeveloperView } from "./views/DeveloperView";
 import { GeneralView } from "./views/GeneralView";
-import { PluginsView } from "./views/PluginsView";
+import { type PluginFilter, PluginsView } from "./views/PluginsView";
 import { ThemesView } from "./views/ThemesView";
 
 export interface WhatsForgePanelProps {
@@ -51,8 +58,14 @@ const TABS: readonly { id: string; label: string; icon: (props?: IconProps) => N
  * in the config.
  */
 let searchQuery = "";
-let category: PluginCategory | "all" = "all";
+let category: PluginFilter = "all";
 let expanded: string | undefined;
+
+(globalThis as Record<PropertyKey, unknown>)[Symbol.for("whatsforge.focus_plugin")] = (id: string) => {
+    category = "all";
+    searchQuery = "";
+    expanded = id;
+};
 
 /** Puts WhatsApp back on the Chats tab when the panel closes. */
 export function returnToChats(): void {
@@ -61,6 +74,59 @@ export function returnToChats(): void {
         b => b.getAttribute("aria-label") === "Chats" || b.getAttribute("data-testid") === "menu-bar-chats"
     );
     chatsBtn?.click();
+}
+
+function AlertBannerList(alerts: readonly WhatsForgeAlert[], onUpdate: () => void): Node {
+    if (!alerts.length) return null;
+    return h(
+        "div",
+        { className: "wf-alert-stack", role: "region", "aria-label": "WhatsForge notifications" },
+        alerts.map(alert =>
+            h(
+                "div",
+                { key: alert.id, className: `wf-panel-alert is-${alert.severity}`, role: "alert" },
+                h(
+                    "div",
+                    { className: "wf-panel-alert-copy" },
+                    h("strong", null, alert.title),
+                    h("p", null, alert.message)
+                ),
+                h(
+                    "div",
+                    { className: "wf-panel-alert-actions" },
+                    alert.actions.map(act =>
+                        h(
+                            "button",
+                            {
+                                key: act.id,
+                                type: "button",
+                                className: act.primary ? "wf-btn-primary" : "wf-btn-secondary",
+                                onClick: () => {
+                                    dismissToast(alert.id);
+                                    void act.onClick();
+                                    onUpdate();
+                                }
+                            },
+                            act.label
+                        )
+                    ),
+                    h(
+                        "button",
+                        {
+                            type: "button",
+                            className: "wf-panel-alert-dismiss",
+                            "aria-label": "Dismiss alert",
+                            onClick: () => {
+                                clearAlert(alert.id);
+                                onUpdate();
+                            }
+                        },
+                        CloseIcon({ size: 14 })
+                    )
+                )
+            )
+        )
+    );
 }
 
 export function WhatsForgePanel(props?: WhatsForgePanelProps): Node {
@@ -74,6 +140,12 @@ export function WhatsForgePanel(props?: WhatsForgePanelProps): Node {
 
     const update = () => props?.onUpdate?.();
     const updateInfo = getUpdateInfo();
+    const alerts = getAlerts();
+    const host = react();
+    if (host?.useEffect) {
+        host.useEffect(() => subscribeAlerts(update), []);
+        host.useEffect(() => subscribeUpdates(update), []);
+    }
 
     const versionNode = updateInfo.updateAvailable
         ? h(
@@ -105,11 +177,11 @@ export function WhatsForgePanel(props?: WhatsForgePanelProps): Node {
             case "general":
                 return GeneralView({ onUpdate: update });
             case "backup":
-                return BackupView({ onUpdate: update });
+                return h(BackupView, { onUpdate: update });
             case "dev":
                 return DeveloperView();
             case "about":
-                return AboutView({ onUpdate: update });
+                return AboutView();
             default:
                 return PluginsView({
                     entries,
@@ -191,6 +263,42 @@ export function WhatsForgePanel(props?: WhatsForgePanelProps): Node {
                 )
             ),
 
+            updateInfo.updateAvailable
+                ? h(
+                      "button",
+                      {
+                          type: "button",
+                          className: "wf-nav-update-banner",
+                          disabled: updateInfo.status === "downloading" || updateInfo.status === "installing",
+                          onClick: () => {
+                              if (updateInfo.canOneClickUpdate) {
+                                  applyUpdate(false);
+                              } else if (typeof window !== "undefined") {
+                                  window.open(
+                                      updateInfo.releaseUrl || RELEASES_URL,
+                                      "_blank",
+                                      "noopener,noreferrer"
+                                  );
+                              }
+                          }
+                      },
+                      h(
+                          "span",
+                          { className: "wf-nav-update-icon", "aria-hidden": true },
+                          DownloadIcon({ size: 13 })
+                      ),
+                      h(
+                          "span",
+                          { className: "wf-nav-update-text" },
+                          updateInfo.status === "downloading" || updateInfo.status === "verifying"
+                              ? `Downloading update (${updateInfo.progress}%)…`
+                              : updateInfo.status === "installing"
+                                ? "Installing update & restarting…"
+                                : "New version of WhatsForge is available. Click here to download."
+                      )
+                  )
+                : null,
+
             h(
                 "div",
                 { className: "wf-nav-footer" },
@@ -229,6 +337,7 @@ export function WhatsForgePanel(props?: WhatsForgePanelProps): Node {
         h(
             "section",
             { className: "wf-content-pane" },
+            AlertBannerList(alerts, update),
             h("div", { key: activeTab, className: "wf-view" }, renderActiveView())
         )
     );

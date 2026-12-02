@@ -88,8 +88,7 @@ function control(
             return h(
                 "label",
                 {
-                    className: `wf-switch shadcn-switch${disabled ? " is-disabled" : ""}`,
-                    "data-shadcn": "switch"
+                    className: `wf-switch${disabled ? " is-disabled" : ""}`
                 },
                 h("input", {
                     id,
@@ -99,7 +98,7 @@ function control(
                     disabled,
                     onChange: (e: { target: { checked: boolean } }) => set(e.target.checked)
                 }),
-                h("span", { className: "wf-slider shadcn-switch-thumb", "data-shadcn": "switch-thumb" })
+                h("span", { className: "wf-slider" })
             );
 
         case "select":
@@ -107,7 +106,7 @@ function control(
                 "select",
                 {
                     id,
-                    className: "wf-opt-select shadcn-select",
+                    className: "wf-opt-select",
                     "aria-label": option.label,
                     value: String(value ?? option.default),
                     disabled,
@@ -125,7 +124,7 @@ function control(
                 { className: "wf-opt-field" },
                 h(option.multiline ? "textarea" : "input", {
                     id,
-                    className: `wf-opt-input shadcn-input${typeof problem === "string" ? " invalid" : ""}`,
+                    className: `wf-opt-input${typeof problem === "string" ? " invalid" : ""}`,
                     "aria-label": option.label,
                     type: option.multiline ? undefined : "text",
                     rows: option.multiline ? 4 : undefined,
@@ -134,7 +133,10 @@ function control(
                     // Uncontrolled: a controlled input re-rendered on every
                     // keystroke loses the caret position mid-word.
                     defaultValue: String(value ?? ""),
-                    onBlur: (e: { target: { value: string } }) => set(e.target.value)
+                    onBlur: (e: { target: { value: string } }) => {
+                        if (typeof option.validate?.(e.target.value) === "string") return;
+                        set(e.target.value);
+                    }
                 }),
                 typeof problem === "string" ? h("span", { className: "wf-opt-error" }, problem) : null
             );
@@ -143,7 +145,7 @@ function control(
         case "number":
             return h("input", {
                 id,
-                className: "wf-opt-input shadcn-input wf-opt-input--number",
+                className: "wf-opt-input wf-opt-input--number",
                 "aria-label": option.label,
                 type: "number",
                 min: option.min,
@@ -162,7 +164,7 @@ function control(
             const unit = option.unit ? ` ${option.unit}` : "";
             return h(
                 "div",
-                { className: "wf-opt-slider shadcn-slider" },
+                { className: "wf-opt-slider" },
                 h("input", {
                     id,
                     type: "range",
