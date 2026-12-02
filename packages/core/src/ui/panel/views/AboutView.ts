@@ -1,173 +1,194 @@
-/**
- * About, and whatever the loader has found out about newer releases.
- *
- * There is no "check now" button. Core cannot reach GitHub — the page's
- * connect-src refuses it — so the tray app does the checking and this view
- * reports what it left behind. A button that always failed was worse than none.
- */
+/** Version and release information supplied by the Windows tray app. */
 import { BUILD_ID } from "../../../log";
 import {
+    applyUpdate,
     CURRENT_VERSION,
+    checkForUpdates,
+    getUpdateInfo,
     RELEASES_URL,
     REPO_NAME,
-    REPO_OWNER,
-    refreshUpdateInfo,
-    type UpdateInfo
+    REPO_OWNER
 } from "../../../updater";
 import { h, type Node } from "../../host";
-import { ArrowUpRightIcon, WhatsForgeAssetLogo } from "../../icons";
+import { ArrowUpRightIcon, RefreshIcon, WhatsForgeAssetLogo } from "../../icons";
+import { SettingsDisclosure, SettingsHeader } from "./SettingsSections";
 
-function updateLine(info: UpdateInfo): string {
-    if (info.updateAvailable) return `Version ${info.latestVersion} is available.`;
-    if (info.error) return info.error;
-    if (info.checkedAt > 0) {
-        return `Up to date, as of ${new Date(info.checkedAt).toLocaleString()}.`;
-    }
-    return "The WhatsForge tray app checks for new versions and will say so here.";
+function externalLink(label: string, href: string, className: string): Node {
+    return h(
+        "a",
+        { href, target: "_blank", rel: "noopener noreferrer", className },
+        label,
+        ArrowUpRightIcon({ size: 16 })
+    );
 }
 
-export function AboutView(_props?: { onUpdate?: () => void }): Node {
-    // The loader may write its findings after core booted, so read again rather
-    // than trusting the value from boot.
-    const updateInfo = refreshUpdateInfo();
-
+export function AboutView(): Node {
+    const info = getUpdateInfo();
+    const releaseTitle = info.updateAvailable
+        ? `Version ${info.latestVersion} available`
+        : info.error
+          ? "Update check failed"
+          : info.checkedAt > 0
+            ? "You’re up to date"
+            : "Awaiting first update check";
+    const releaseDetail =
+        info.error ||
+        (info.checkedAt > 0
+            ? `Last checked ${new Date(info.checkedAt).toLocaleString()}.`
+            : "The WhatsForge tray app checks for new releases.");
+    const repo = `https://github.com/${REPO_OWNER}/${REPO_NAME}`;
     return h(
         "div",
-        { className: "wf-about-view" },
+        { className: "wf-about-view wf-settings-view" },
+        SettingsHeader("About"),
         h(
-            "div",
-            { className: "wf-content-header" },
+            "section",
+            { className: "wf-group-card wf-about-product", "aria-label": "WhatsForge version and updates" },
             h(
                 "div",
-                null,
-                h("h2", null, "About"),
-                h("p", null, "A native plugin platform for official WhatsApp Desktop on Windows.")
-            )
-        ),
-
-        h(
-            "div",
-            { className: "wf-about-banner" },
-            h("span", { className: "wf-about-logo" }, WhatsForgeAssetLogo({ size: 48 })),
-            h(
-                "div",
-                { className: "wf-about-identity" },
-                h("h3", { className: "wf-about-banner-title" }, "WhatsForge for WhatsApp Desktop"),
-                h(
-                    "p",
-                    { className: "wf-about-banner-sub" },
-                    "A local-first runtime for carefully scoped WhatsApp extensions."
-                ),
+                { className: "wf-about-banner" },
+                h("span", { className: "wf-about-logo" }, WhatsForgeAssetLogo({ size: 48 })),
                 h(
                     "div",
-                    { className: "wf-about-meta-grid" },
-                    AboutMeta("Version", CURRENT_VERSION),
-                    AboutMeta("Build", BUILD_ID),
-                    AboutMeta("Maintained by", "Mayuk XT", `https://github.com/${REPO_OWNER}`),
-                    AboutMeta(
-                        "License",
-                        "MIT",
-                        `https://github.com/${REPO_OWNER}/${REPO_NAME}/blob/main/LICENSE`
+                    { className: "wf-about-identity" },
+                    h("h3", { className: "wf-about-banner-title" }, "WhatsForge"),
+                    h(
+                        "p",
+                        { className: "wf-about-banner-sub" },
+                        "A local plugin platform for WhatsApp Desktop on Windows."
+                    ),
+                    h(
+                        "p",
+                        { className: "wf-version-details" },
+                        h("span", null, "Version ", h("strong", null, CURRENT_VERSION)),
+                        h("span", null, "Build ", h("code", null, BUILD_ID))
                     )
                 )
-            )
-        ),
-
-        h(
-            "div",
-            { className: "wf-group-card wf-about-update" },
+            ),
             h(
                 "div",
-                { className: "wf-group-row wf-opt-row" },
+                { className: "wf-release-row" },
                 h(
                     "div",
-                    { className: "wf-opt-text" },
-                    h("span", { className: "wf-plugin-name" }, "Release status"),
-                    h("p", { className: "wf-plugin-desc" }, updateLine(updateInfo))
+                    { className: "wf-setting-copy" },
+                    h(
+                        "h4",
+                        { className: `wf-setting-label${info.error ? " wf-release-error" : ""}` },
+                        releaseTitle
+                    ),
+                    h("p", { className: "wf-setting-hint" }, releaseDetail)
                 ),
                 h(
-                    "a",
-                    {
-                        href: updateInfo.releaseUrl || RELEASES_URL,
-                        target: "_blank",
-                        rel: "noopener noreferrer",
-                        className: "wf-btn-secondary"
-                    },
-                    "View releases"
+                    "div",
+                    { className: "wf-release-actions" },
+                    h(
+                        "button",
+                        {
+                            type: "button",
+                            className: "wf-btn-secondary",
+                            disabled: info.status === "checking" || info.status === "downloading",
+                            onClick: () => checkForUpdates()
+                        },
+                        RefreshIcon({ size: 14 }),
+                        info.status === "checking" ? "Checking…" : "Check updates"
+                    ),
+                    externalLink(
+                        "View releases",
+                        info.releaseUrl || RELEASES_URL,
+                        "wf-btn-secondary wf-release-link"
+                    ),
+                    info.updateAvailable
+                        ? info.canOneClickUpdate
+                            ? h(
+                                  "button",
+                                  {
+                                      type: "button",
+                                      className: "wf-btn-primary",
+                                      disabled: info.status === "downloading" || info.status === "installing",
+                                      onClick: () => applyUpdate(false)
+                                  },
+                                  info.status === "downloading"
+                                      ? `Downloading ${info.progress}%…`
+                                      : info.status === "installing"
+                                        ? "Restarting…"
+                                        : `Update to v${info.latestVersion}`
+                              )
+                            : externalLink(
+                                  "Download",
+                                  info.releaseUrl || RELEASES_URL,
+                                  "wf-btn-primary wf-release-link"
+                              )
+                        : null
                 )
             ),
-            updateInfo.updateAvailable
+            info.status === "downloading" || info.status === "installing"
                 ? h(
                       "div",
-                      { className: "wf-update-banner" },
+                      { className: "wf-ota-progress" },
+                      h("span", { style: { width: `${Math.max(8, info.progress)}%` } })
+                  )
+                : null,
+            info.updateAvailable && (info.releaseName || info.releaseNotes)
+                ? SettingsDisclosure(
+                      "Release notes",
                       h(
                           "div",
-                          { className: "wf-update-banner-head" },
-                          h(
-                              "strong",
-                              { className: "wf-update-title" },
-                              updateInfo.releaseName || `WhatsForge v${updateInfo.latestVersion}`
-                          ),
-                          h(
-                              "a",
-                              {
-                                  href: updateInfo.releaseUrl || RELEASES_URL,
-                                  target: "_blank",
-                                  rel: "noopener noreferrer",
-                                  className: "wf-btn-primary"
-                              },
-                              "Download"
-                          )
-                      ),
-                      updateInfo.releaseNotes
-                          ? h("pre", { className: "wf-update-notes" }, updateInfo.releaseNotes)
-                          : null
+                          { className: "wf-release-notes" },
+                          info.releaseName
+                              ? h("h4", { className: "wf-setting-label" }, info.releaseName)
+                              : null,
+                          info.releaseNotes
+                              ? h("pre", { className: "wf-update-notes" }, info.releaseNotes)
+                              : null
+                      )
                   )
                 : null
         ),
-
-        h("h3", { className: "wf-section-title" }, "How it works"),
-        h("p", { className: "wf-section-hint" }, "A quick explanation of what happens on your PC."),
         h(
-            "div",
-            { className: "wf-about-steps" },
-            AboutStep(
-                "01",
-                "Runtime injection",
-                "The loader attaches WhatsForge to WhatsApp's WebView through CDP. It adds the panel at runtime; it does not replace WhatsApp's installed files or served web resources."
-            ),
-            AboutStep(
-                "02",
-                "Local-first settings",
-                "Plugin choices and Appearance settings stay in WhatsForge's local store. Export creates one JSON backup you can move between machines."
-            ),
-            AboutStep(
-                "03",
-                "Scoped permissions",
-                "Each plugin declares the capabilities it needs. Risk labels and the details panel let you review those requests before enabling it."
+            "section",
+            null,
+            h("h3", { className: "wf-settings-heading" }, "Project"),
+            h(
+                "dl",
+                { className: "wf-group-card wf-project-links" },
+                AboutMeta("Maintained by", REPO_OWNER, `https://github.com/${REPO_OWNER}`),
+                AboutMeta("Source", "GitHub", repo),
+                AboutMeta("License", "MIT", `${repo}/blob/main/LICENSE`)
+            )
+        ),
+        h(
+            "section",
+            null,
+            h("h3", { className: "wf-settings-heading" }, "How it works"),
+            h(
+                "div",
+                { className: "wf-about-steps" },
+                AboutStep(
+                    "01",
+                    "Runtime injection",
+                    "The Windows loader connects to WhatsApp’s WebView through CDP and adds the panel at runtime. WhatsApp keeps its installed files and web resources."
+                ),
+                AboutStep(
+                    "02",
+                    "Local-first settings",
+                    "Your plugin choices and Appearance settings stay on this device. Export a JSON backup to move your setup to another PC."
+                ),
+                AboutStep(
+                    "03",
+                    "Scoped permissions",
+                    "Each plugin lists the capabilities it needs. Open its details to review those permissions before enabling it."
+                )
             )
         )
     );
 }
 
-function AboutMeta(label: string, value: string, href?: string): Node {
+function AboutMeta(label: string, value: string, href: string): Node {
     return h(
         "div",
-        { className: "wf-about-meta" },
-        h("span", { className: "wf-about-meta-label" }, label),
-        href
-            ? h(
-                  "a",
-                  {
-                      href,
-                      target: "_blank",
-                      rel: "noopener noreferrer",
-                      className: "wf-about-meta-value wf-about-link"
-                  },
-                  h("span", null, value),
-                  ArrowUpRightIcon({ size: 14 })
-              )
-            : h("span", { className: "wf-about-meta-value", title: value }, value)
+        { className: "wf-project-link" },
+        h("dt", { className: "wf-about-meta-label" }, label),
+        h("dd", null, externalLink(value, href, "wf-about-link"))
     );
 }
 

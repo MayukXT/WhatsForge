@@ -1,136 +1,152 @@
-/**
- * General: platform switches and the factory reset.
- */
+/** General settings and the Windows startup handoff. */
+import { readHostBinding } from "../../../state/host-bridge";
 import { settingsStore } from "../../../state/settings";
 import { h, type Node } from "../../host";
+import { ResetSettings, SettingRow, SettingsHeader } from "./SettingsSections";
 
 export interface GeneralViewProps {
     onUpdate?: (() => void) | undefined;
 }
 
-function SwitchRow(props: {
-    title: string;
-    description: string;
-    checked: boolean;
-    onChange: (checked: boolean) => void;
-    titleClass?: string | undefined;
-}): Node {
-    return h(
-        "div",
-        { className: "wf-group-row wf-opt-row" },
-        h(
-            "div",
-            { className: "wf-opt-text" },
-            h(
-                "span",
-                { className: `wf-plugin-name${props.titleClass ? ` ${props.titleClass}` : ""}` },
-                props.title
-            ),
-            h("p", { className: "wf-plugin-desc" }, props.description)
-        ),
+const STARTUP_GLOBAL_KEY = Symbol.for("whatsforge.startup");
+const STARTUP_UPDATED_KEY = Symbol.for("whatsforge.startup.updated");
+const SET_MANAGED_STARTUP_BINDING = "__whatsforge_set_managed_startup";
+
+interface LoaderStartupState {
+    managed?: boolean;
+    autostart?: boolean;
+    whatsappAutostart?: string;
+    error?: string | null;
+}
+
+function getStartupState(): LoaderStartupState | undefined {
+    const raw = (globalThis as Record<symbol, unknown>)[STARTUP_GLOBAL_KEY];
+    return raw && typeof raw === "object" ? (raw as LoaderStartupState) : undefined;
+}
+
+function SwitchRow(
+    id: string,
+    title: string,
+    description: Node,
+    checked: boolean,
+    change: (on: boolean) => void,
+    disabled = false
+): Node {
+    return SettingRow(
+        title,
+        description,
         h(
             "label",
-            { className: "wf-switch" },
+            { className: `wf-switch${disabled ? " is-disabled" : ""}` },
             h("input", {
+                id,
                 type: "checkbox",
-                "aria-label": props.title,
-                checked: props.checked,
-                onChange: (e: { target: { checked: boolean } }) => props.onChange(e.target.checked)
+                "aria-label": title,
+                "aria-describedby": `${id}-hint`,
+                checked,
+                disabled,
+                onChange: (e: { target: { checked: boolean } }) => change(e.target.checked)
             }),
             h("span", { className: "wf-slider" })
-        )
+        ),
+        id
     );
 }
 
 export function GeneralView(props?: GeneralViewProps): Node {
     const general = settingsStore.getGeneral();
     const update = () => props?.onUpdate?.();
+    const startupState = getStartupState();
+    const setManaged = readHostBinding(SET_MANAGED_STARTUP_BINDING);
+    (globalThis as Record<symbol, unknown>)[STARTUP_UPDATED_KEY] = update;
 
     return h(
         "div",
-        { className: "wf-general-view" },
+        { className: "wf-general-view wf-settings-view" },
+        SettingsHeader("General", "Choose when WhatsForge runs and how it starts."),
         h(
             "div",
-            { className: "wf-content-header" },
-            h(
-                "div",
-                null,
-                h("h2", null, "General"),
-                h("p", null, "Platform behaviour, privacy guards, and navigation.")
+            { className: "wf-group-card wf-master-setting" },
+            SwitchRow(
+                "wf-general-enabled",
+                "Enable WhatsForge",
+                "Run your enabled plugins. You can still use settings and Appearance while paused.",
+                general.enabled,
+                enabled => {
+                    settingsStore.updateGeneral({ enabled });
+                    update();
+                }
             )
         ),
-
-        h("h3", { className: "wf-section-title" }, "Platform"),
         h(
-            "div",
-            { className: "wf-group-card wf-stagger" },
-            SwitchRow({
-                title: "Enable WhatsForge",
-                description:
-                    "Switch all plugins on or off. Appearance and the settings panel remain available.",
-                checked: general.enabled,
-                onChange: checked => {
-                    settingsStore.updateGeneral({ enabled: checked });
-                    update();
-                }
-            }),
-            SwitchRow({
-                title: "Developer mode",
-                description: "Exposes __whatsforge in the console and enables module registry inspection.",
-                checked: general.developerMode,
-                onChange: checked => {
-                    settingsStore.updateGeneral({ developerMode: checked });
-                    update();
-                }
-            })
-        ),
-
-        h("h3", { className: "wf-section-title" }, "Danger zone"),
-        h(
-            "p",
-            { className: "wf-section-hint" },
-            "Resets settings, themes, sound selections, and ignored contacts. Message history, uploaded audio, and local reading progress are kept."
-        ),
-        h(
-            "div",
-            { className: "wf-group-card danger" },
+            "section",
+            null,
+            h("h3", { className: "wf-settings-heading" }, "Windows startup"),
             h(
                 "div",
-                { className: "wf-group-row wf-opt-row" },
-                h(
-                    "div",
-                    { className: "wf-opt-text" },
+                { className: "wf-group-card" },
+                SwitchRow(
+                    "wf-general-startup",
+                    "Manage WhatsApp startup at sign-in",
                     h(
                         "span",
-                        { className: "wf-plugin-name", style: { color: "var(--wf-danger-ink)" } },
-                        "Factory reset"
+                        null,
+                        h("span", { className: "wf-setting-vital" }, "Please keep this enabled"),
+                        " Start WhatsForge first, then open WhatsApp. Disables WhatsApp’s own startup and background wakeups so your plugins load cleanly every time.",
+                        !setManaged
+                            ? h(
+                                  "span",
+                                  { className: "wf-setting-note" },
+                                  "Requires the installed WhatsForge loader."
+                              )
+                            : null,
+                        startupState?.error
+                            ? h(
+                                  "span",
+                                  { className: "wf-setting-error", role: "alert" },
+                                  `Could not update startup. ${startupState.error}`
+                              )
+                            : null
                     ),
-                    h(
-                        "p",
-                        { className: "wf-plugin-desc" },
-                        "Reverts WhatsForge to its out-of-the-box defaults."
-                    )
-                ),
-                h(
-                    "button",
-                    {
-                        type: "button",
-                        className: "wf-btn-danger",
-                        onClick: () => {
-                            // A genuinely destructive, irreversible action earns
-                            // one confirmation. Nothing else in the panel does.
-                            if (
-                                confirm("Reset all WhatsForge settings to defaults? This cannot be undone.")
-                            ) {
-                                if (!settingsStore.reset())
-                                    alert("Could not reset preferences. Your existing settings were kept.");
-                                update();
-                            }
-                        }
+                    Boolean(startupState?.managed),
+                    checked => {
+                        if (!setManaged) return;
+                        const current = getStartupState() ?? {};
+                        current.managed = checked;
+                        current.error = null;
+                        (globalThis as Record<symbol, unknown>)[STARTUP_GLOBAL_KEY] = current;
+                        setManaged(checked ? "true" : "false");
+                        update();
                     },
-                    "Reset"
+                    !setManaged
                 )
             )
-        )
+        ),
+        h(
+            "section",
+            null,
+            h("h3", { className: "wf-settings-heading" }, "Developer tools"),
+            h(
+                "div",
+                { className: "wf-group-card" },
+                SwitchRow(
+                    "wf-general-developer",
+                    "Developer mode",
+                    h(
+                        "span",
+                        null,
+                        "Inspect the module registry in the console with ",
+                        h("code", null, "__whatsforge"),
+                        "."
+                    ),
+                    general.developerMode,
+                    developerMode => {
+                        settingsStore.updateGeneral({ developerMode });
+                        update();
+                    }
+                )
+            )
+        ),
+        ResetSettings(update)
     );
 }
