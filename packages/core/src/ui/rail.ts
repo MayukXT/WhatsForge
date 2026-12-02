@@ -12,11 +12,20 @@ import { log } from "../log";
 import { onActiveChatChange, readActiveChat } from "../modules/chats";
 import { resolve } from "../modules/find";
 import { addTransform, type Factory, type ModuleRecord, onDefine } from "../modules/registry";
+import { getWarningAlertCount, subscribeAlerts } from "../notifications";
 import { settingsStore } from "../state/settings";
+import { getUpdateInfo, subscribeUpdates } from "../updater";
 import { component, h, type Node, react, reactDom } from "./host";
-import { ForgeMark } from "./icons";
+import { DownloadIcon, ForgeMark } from "./icons";
 import { injectPanelStyles } from "./panel/styles";
 import { returnToChats, WhatsForgePanel } from "./panel/WhatsForgePanel";
+import {
+    getRailButtons,
+    type RailButtonDef,
+    registerRailButton,
+    subscribeRailButtons,
+    updateRailButton
+} from "./rail-buttons";
 
 const OWNER = "core";
 const MOUNT_ID = "whatsforge-panel-mount";
@@ -35,6 +44,8 @@ const ANCHORS: readonly Anchor[] = [
 
 const EXPORTS_ARG = 6;
 const CHAT_COLLECTION_MODULE = "WAWebChatCollection";
+
+export { type RailButtonDef, registerRailButton, updateRailButton };
 
 /** Fallback rail width, used only if `.two > header` cannot be measured. */
 const RAIL_WIDTH_FALLBACK = 64;
@@ -438,6 +449,10 @@ function installGlobalListeners(): void {
         if (event.key !== "Escape" || !settingsStore.isOpen()) return;
         event.preventDefault();
         event.stopPropagation();
+        const active = document.activeElement as HTMLElement | null;
+        if (active?.closest?.("#whatsforge-panel-host")) {
+            active.blur?.();
+        }
         closePanel();
         if (settingsStore.getGeneral().collapseOnNav) returnToChats();
     };
@@ -459,6 +474,19 @@ function installGlobalListeners(): void {
         if (mine) {
             railActivated(event);
             return;
+        }
+
+        for (const def of getRailButtons()) {
+            const match =
+                (def.testid ? target.closest(`[data-testid="${def.testid}"]`) : null) ??
+                target.closest(`[aria-label="${def.title}"]`);
+            if (match) {
+                if (handledClicks.has(event)) return;
+                handledClicks.add(event);
+                if (settingsStore.isOpen()) closePanel();
+                guarded(`ui.rail.${def.id}`, def.onClick)();
+                return;
+            }
         }
 
         // Any other rail item means the user has navigated away, so get out of
@@ -515,22 +543,102 @@ function installGlobalListeners(): void {
  * re-render and the icon stays outline with `aria-pressed="false"` after the
  * panel is already open.
  */
-function WhatsForgeRailItem(): Node {
+export function WhatsForgeRailItem(): Node {
     try {
         const host = react();
         menuBarItem ??= component("WDSMenuBarItem.react");
         if (!host || !menuBarItem) return null;
 
         let isOpen = settingsStore.isOpen();
+        let alertCount = getWarningAlertCount();
+        let hasUpdate = getUpdateInfo().updateAvailable;
         if (host.useState && host.useEffect) {
             const [open, setOpen] = host.useState(isOpen);
+            const [alerts, setAlerts] = host.useState(alertCount);
+            const [upd, setUpd] = host.useState(hasUpdate);
             isOpen = open;
+            alertCount = alerts;
+            hasUpdate = upd;
             host.useEffect(() => settingsStore.subscribe(() => setOpen(settingsStore.isOpen())), []);
+            host.useEffect(() => subscribeAlerts(() => setAlerts(getWarningAlertCount())), []);
+            host.useEffect(() => subscribeUpdates(info => setUpd(info.updateAvailable)), []);
         }
 
+        const iconNode =
+            alertCount > 0 || hasUpdate
+                ? h(
+                      "span",
+                      {
+                          className: "wf-rail-mark-wrap",
+                          style: { position: "relative", display: "inline-flex" }
+                      },
+                      ForgeMark({ active: isOpen }),
+                      hasUpdate
+                          ? h(
+                                "span",
+                                {
+                                    className: "wf-rail-update-badge",
+                                    "aria-label": "Update available to download",
+                                    style: {
+                                        position: "absolute",
+                                        top: "-4px",
+                                        right: "-6px",
+                                        width: "16px",
+                                        height: "16px",
+                                        borderRadius: "999px",
+                                        background: "#25d366",
+                                        color: "#0b141a",
+                                        display: "inline-flex",
+                                        alignItems: "center",
+                                        justifyContent: "center",
+                                        boxSizing: "border-box",
+                                        boxShadow: "0 0 0 1.5px #1d1f1f",
+                                        pointerEvents: "none"
+                                    }
+                                },
+                                DownloadIcon({ size: 10 })
+                            )
+                          : null,
+                      alertCount > 0
+                          ? h(
+                                "span",
+                                {
+                                    className: "wf-rail-alert-badge",
+                                    "aria-label": `${alertCount} warning${alertCount === 1 ? "" : "s"}`,
+                                    style: {
+                                        position: "absolute",
+                                        ...(hasUpdate ? { bottom: "-4px" } : { top: "-4px" }),
+                                        right: "-6px",
+                                        minWidth: "16px",
+                                        height: "16px",
+                                        padding: "0 4px",
+                                        borderRadius: "999px",
+                                        background: "#e53935",
+                                        color: "#ffffff",
+                                        fontSize: "10px",
+                                        fontWeight: "700",
+                                        lineHeight: "16px",
+                                        textAlign: "center",
+                                        fontVariantNumeric: "tabular-nums",
+                                        boxSizing: "border-box",
+                                        boxShadow: "0 0 0 1.5px #1d1f1f",
+                                        pointerEvents: "none"
+                                    }
+                                },
+                                alertCount > 9 ? "9+" : String(alertCount)
+                            )
+                          : null
+                  )
+                : ForgeMark({ active: isOpen });
+
+        const titleParts = ["WhatsForge"];
+        if (hasUpdate) titleParts.push("update available");
+        if (alertCount > 0) titleParts.push(`${alertCount} warning${alertCount === 1 ? "" : "s"}`);
+
         return h(menuBarItem, {
-            icon: () => ForgeMark({ active: isOpen }),
-            title: "WhatsForge",
+            icon: () => iconNode,
+            title:
+                titleParts.length > 1 ? `${titleParts[0]} (${titleParts.slice(1).join(", ")})` : "WhatsForge",
             testid: "whatsforge-navbar-item",
             isActive: isOpen,
             onClick: (event?: { nativeEvent?: Event }) => railActivated(event?.nativeEvent ?? undefined),
@@ -539,6 +647,49 @@ function WhatsForgeRailItem(): Node {
         });
     } catch (err) {
         log.error("ui", "rail entry failed to render", err);
+        return null;
+    }
+}
+
+function PluginRailItems(): Node {
+    try {
+        const host = react();
+        menuBarItem ??= component("WDSMenuBarItem.react");
+        if (!host || !menuBarItem) return null;
+
+        const [, bump] = host.useState ? host.useState(0) : [0, () => undefined];
+        if (host.useEffect) {
+            host.useEffect(() => {
+                const onChange = () => (bump as (fn: (n: number) => number) => void)(n => n + 1);
+                return subscribeRailButtons(onChange);
+            }, []);
+        }
+
+        const list = getRailButtons();
+        if (!list.length) return null;
+
+        return list.map(def =>
+            h(menuBarItem, {
+                key: `wf-rail-${def.id}`,
+                icon: () => def.icon(Boolean(def.active)),
+                title: def.title,
+                testid: def.testid ?? `wf-rail-${def.id}`,
+                isActive: Boolean(def.active),
+                onClick: (event?: { nativeEvent?: Event }) => {
+                    const native = event?.nativeEvent;
+                    if (native) {
+                        if (handledClicks.has(native)) return;
+                        handledClicks.add(native);
+                    }
+                    if (settingsStore.isOpen()) closePanel();
+                    guarded(`ui.rail.${def.id}`, def.onClick)();
+                },
+                delayTooltipMs: 0,
+                tooltipPosition: "end"
+            })
+        );
+    } catch (err) {
+        log.error("ui", "plugin rail items failed to render", err);
         return null;
     }
 }
@@ -561,7 +712,13 @@ function claim(anchor: Anchor, exports: Record<string, unknown> | undefined): bo
         anchor.export,
         (original, props) => {
             const theirs = (original as (p: unknown) => unknown)(props);
-            return h(host.Fragment, null, h(WhatsForgeRailItem, { key: "whatsforge" }), theirs);
+            return h(
+                host.Fragment,
+                null,
+                h(PluginRailItems, { key: "wf-plugin-rail" }),
+                h(WhatsForgeRailItem, { key: "whatsforge" }),
+                theirs
+            );
         },
         label
     );

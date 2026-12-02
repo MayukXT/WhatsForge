@@ -14,7 +14,7 @@ import { log } from "../log";
 import { resolve } from "../modules/find";
 
 /** Only the parts of the host React namespace that core actually calls. */
-interface HostReact {
+export interface HostReact {
     createElement: (type: unknown, props?: Record<string, unknown> | null, ...kids: unknown[]) => unknown;
     Fragment: unknown;
     useState?: <S>(initial: S) => [S, (next: S | ((prev: S) => S)) => void];
@@ -104,8 +104,7 @@ export function reactDom(): HostReactDOM | undefined {
  * `createElement`, or nothing at all.
  *
  * Returning null rather than throwing is the point: a surface that cannot be
- * built is simply absent. Inventing markup instead is what made the predecessor
- * project's UI look bolted on.
+ * built is simply absent instead of falling back to mismatched ad-hoc markup.
  */
 export function h(type: unknown, props?: Record<string, unknown> | null, ...children: Node[]): Node {
     const host = react();
@@ -124,7 +123,8 @@ export function fragment(...children: Node[]): Node {
  *
  * WhatsApp's design-system modules export the component as the whole module
  * (`require("WDSMenuBarItem.react")` *is* the function), while its own
- * feature modules use a named export. Both shapes are handled, and anything
+ * newer captures expose it under default; feature modules use named exports.
+ * All three shapes are handled, and anything
  * that is neither a function nor a React object — memo, forwardRef — is
  * refused rather than rendered blindly.
  */
@@ -136,8 +136,8 @@ export function component(moduleName: string, exportName?: string): unknown | un
     }
 
     const candidate = exportName
-        ? (found.exports as Record<string, unknown>)[exportName]
-        : (found.exports as unknown);
+        ? found.exports[exportName]
+        : ((found.exports as Record<string, unknown>).default ?? found.exports);
 
     if (typeof candidate === "function") return candidate;
     if (candidate && typeof candidate === "object" && "$$typeof" in candidate) return candidate;

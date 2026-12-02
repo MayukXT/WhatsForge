@@ -13,7 +13,7 @@
 import { h, type Node } from "./host";
 
 export interface IconProps {
-    /** Size in pixels (width and height). Defaults to 24 for rail, 40 for button. */
+    /** Size in pixels (width and height). Defaults to 24. */
     size?: number;
     /** Fill color override (defaults to currentColor). */
     color?: string;
@@ -999,6 +999,25 @@ export function RefreshIcon(props?: IconProps): Node {
 export function DownloadIcon(props?: IconProps): Node {
     const s = props?.size ?? 14;
     return phosphor(PHOSPHOR.download, { ...props, size: s });
+}
+export function UploadIcon(props?: IconProps): Node {
+    const size = props?.size ?? 14;
+    return h(
+        "svg",
+        {
+            viewBox: "0 0 256 256",
+            width: size,
+            height: size,
+            fill: "none",
+            stroke: props?.color ?? "currentColor",
+            strokeWidth: 16,
+            strokeLinecap: "round",
+            strokeLinejoin: "round",
+            className: props?.className,
+            "aria-hidden": true
+        },
+        h("path", { d: "M40 144v64h176v-64M128 152V32M88 72l40-40 40 40" })
+    );
 }
 export function SpeakerIcon(props?: IconProps): Node {
     const s = props?.size ?? 16;
