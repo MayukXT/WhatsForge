@@ -1,6 +1,6 @@
 // Finds the plugin folders and writes the one module that imports them all.
 //
-// ADR 0003: plugins are compiled in, and adding a folder is enough — so nothing
+// Plugins are compiled in, and adding a folder is enough — so nothing
 // hand-maintains a list. The same source has to be available to esbuild (the
 // shipped bundle) and to vitest (the test run), which is why the discovery lives
 // here rather than inside either config.

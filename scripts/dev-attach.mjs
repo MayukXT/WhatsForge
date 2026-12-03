@@ -7,13 +7,15 @@
 //
 // It only ever registers a document_start script and reloads the page: no
 // messages are sent, nothing in the account is touched.
-import { readFileSync, watch } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readdirSync, readFileSync, watch } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { findPage, Session } from "./cdp.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const bundlePath = join(root, "packages/core/dist/whatsforge.js");
+const pluginsDir = join(root, "packages/core/dist/plugins");
 
 const once = process.argv.includes("--once");
 const watching = process.argv.includes("--watch");
@@ -86,17 +88,56 @@ session.on("Runtime.consoleAPICalled", ({ type, args }) => {
     console.log(`  [page:${type}] ${text}`);
 });
 
-let scriptId;
+const scriptIds = [];
+
+function buildDevPluginScripts() {
+    if (!existsSync(pluginsDir)) return [];
+    const entries = readdirSync(pluginsDir, { withFileTypes: true })
+        .filter(d => d.isDirectory())
+        .map(d => d.name)
+        .sort();
+    const manifest = [];
+    const factories = [];
+    for (const folder of entries) {
+        const entryPath = join(pluginsDir, folder, "index.js");
+        if (!existsSync(entryPath)) continue;
+        const code = readFileSync(entryPath, "utf8");
+        const hash = createHash("sha256").update(code).digest("hex").slice(0, 16);
+        manifest.push({ folder, origin: "builtin", hash, entry: "index.js" });
+        factories.push(
+            `(() => {\nconst factories = globalThis[Symbol.for('whatsforge.disk_plugins_factories')];\nif (!factories) return;\nfactories[${JSON.stringify(folder)}] = function(WhatsForge, definePlugin) {\nreturn function(require, module, exports) {\n"use strict";\n${code}\n};\n};\n})();\n//# sourceURL=whatsforge-plugin/${folder}/index.js`
+        );
+    }
+    if (manifest.length === 0) return [];
+    return [
+        `(() => { globalThis[Symbol.for('whatsforge.disk_plugins_managed')] = true; globalThis[Symbol.for('whatsforge.disk_plugins_factories')] = Object.create(null); globalThis[Symbol.for('whatsforge.disk_plugins')] = ${JSON.stringify(manifest)}; })()`,
+        ...factories,
+        "(() => { const payloads = globalThis[Symbol.for('whatsforge.disk_plugins')] || []; const sync = globalThis[Symbol.for('whatsforge.disk_plugins.sync')]; if (typeof sync === 'function') sync(payloads); return payloads.length; })()"
+    ];
+}
+
+async function clearRegisteredScripts() {
+    for (const identifier of scriptIds.splice(0)) {
+        await session.send("Page.removeScriptToEvaluateOnNewDocument", { identifier }).catch(() => undefined);
+    }
+}
 
 async function inject() {
-    if (scriptId) {
-        await session.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: scriptId });
-        scriptId = undefined;
+    await clearRegisteredScripts();
+    const pluginScripts = buildDevPluginScripts();
+    for (const pluginSource of pluginScripts) {
+        const { identifier } = await session.send("Page.addScriptToEvaluateOnNewDocument", {
+            source: pluginSource
+        });
+        scriptIds.push(identifier);
     }
     const source = readBundle();
     const id = readFileSync(join(root, "packages/core/dist/build-id.txt"), "utf8").trim();
-    ({ identifier: scriptId } = await session.send("Page.addScriptToEvaluateOnNewDocument", { source }));
-    console.log(`registered build ${id} (${(source.length / 1024).toFixed(1)}kb)`);
+    const { identifier } = await session.send("Page.addScriptToEvaluateOnNewDocument", { source });
+    scriptIds.push(identifier);
+    console.log(
+        `registered build ${id} (${(source.length / 1024).toFixed(1)}kb, ${Math.max(0, pluginScripts.length - 2)} plugins)`
+    );
 
     // The whole point is running before WhatsApp's bundle, so a reload is not
     // optional — evaluating it now would be too late for __d.
@@ -124,7 +165,7 @@ async function inject() {
 await inject();
 
 if (once) {
-    if (scriptId) await session.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: scriptId });
+    await clearRegisteredScripts();
     session.close();
     process.exit();
 }
@@ -141,8 +182,7 @@ if (watching) {
 console.log("attached. Ctrl-C to detach and remove the injected script.\n");
 process.on("SIGINT", async () => {
     try {
-        if (scriptId)
-            await session.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: scriptId });
+        await clearRegisteredScripts();
         console.log("\ndetached — reload WhatsApp once to get a clean page");
     } finally {
         session.close();

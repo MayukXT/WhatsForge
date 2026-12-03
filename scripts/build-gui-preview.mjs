@@ -64,13 +64,6 @@ const PLUGINS = [
         "Global speed control for voice notes with natural pitch."
     ],
     [
-        "Compact chat density",
-        "appearance",
-        "safe",
-        false,
-        "Tighter chat list rows, smaller avatars, denser bubbles."
-    ],
-    [
         "Detailed timestamps",
         "utility",
         "safe",
@@ -107,13 +100,6 @@ const PLUGINS = [
         "safe",
         false,
         "Collapse messages from chosen members without blocking them."
-    ],
-    [
-        "Message payload inspector",
-        "developer",
-        "safe",
-        false,
-        "Raw message JSON, pretty-printed, right in the chat."
     ],
     [
         "Custom notification sounds",
@@ -480,7 +466,7 @@ ${css}
               <div>
                 <h3 class="wf-about-banner-title">WhatsForge for WhatsApp Desktop</h3>
                 <p class="wf-about-banner-sub">Version ${version} (${buildId})</p>
-                <p class="wf-about-banner-meta">https://github.com/whatsforge/whatsforge · MIT license</p>
+                <p class="wf-about-banner-meta">https://github.com/MayukXT/WhatsForge · MIT license</p>
               </div>
             </div>
             <div class="wf-group-card">

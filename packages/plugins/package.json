@@ -1,9 +1,9 @@
 {
     "name": "@whatsforge/plugins",
-    "version": "0.1.5",
+    "version": "0.1.7",
     "private": true,
     "type": "module",
-    "description": "First-party WhatsForge plugins, compiled into the core bundle",
+    "description": "First-party WhatsForge plugins, built and seeded into the user's plugins folder",
     "scripts": {
         "typecheck": "tsc --noEmit"
     }
