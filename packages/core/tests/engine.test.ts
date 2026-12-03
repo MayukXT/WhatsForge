@@ -135,7 +135,9 @@ describe("wrap", () => {
 
     it("refuses what it cannot wrap", () => {
         const target = { notAFunction: 4, Thing: class Thing {} } as unknown as Record<string, unknown>;
-        expect(engine.wrap("t", target, "notAFunction", o => o()).unhook).toBeTypeOf("function");
+        const refused = engine.wrap("t", target, "notAFunction", o => o());
+        expect(refused.unhook).toBeTypeOf("function");
+        expect(refused.active).toBe(false);
         expect(engine.hookCount()).toBe(0);
 
         engine.wrap("t", target, "Thing", o => o());
@@ -153,9 +155,11 @@ describe("unhook", () => {
         const a = engine.wrap("a", target, "greet", (o, ...args) => o(...args));
         const b = engine.wrap("b", target, "greet", (o, ...args) => o(...args));
         expect(engine.hookCount()).toBe(2);
+        expect(a.active).toBe(true);
 
         // The inner one first: this is the case a save-and-restore scheme gets wrong.
         a.unhook();
+        expect(a.active).toBe(false);
         expect(engine.hookCount()).toBe(1);
         expect((target as { greet: (n: string) => string }).greet("sam")).toBe("hello sam");
 

@@ -234,4 +234,31 @@ describe("ctx.onMessage permission gate", () => {
 
         expect(seen).toHaveLength(1);
     });
+
+    it("lazily attaches when WAWebMsgCollection becomes ready after ctx.onMessage is called", async () => {
+        const lateCollection = new FakeCollection();
+        const pendingCallbacks: Array<(exports: unknown) => void> = [];
+        (globalThis as unknown as { require?: unknown }).require = () => undefined;
+        (globalThis as unknown as { requireLazy?: unknown }).requireLazy = (
+            names: string[],
+            cb: (exports: unknown) => void
+        ) => {
+            if (names.includes("WAWebMsgCollection")) pendingCallbacks.push(cb);
+        };
+
+        const live = withPermissions(["messages:read"]);
+        const seen: unknown[] = [];
+        live.ctx.onMessage("added", msg => seen.push(msg));
+        await Promise.resolve();
+
+        expect(pendingCallbacks).toHaveLength(1);
+        pendingCallbacks[0]!({ MsgCollection: lateCollection });
+        lateCollection.emit("add", { body: "late" });
+        expect(seen).toEqual([{ body: "late" }]);
+
+        live.teardown();
+        lateCollection.emit("add", { body: "after-teardown" });
+        expect(seen).toEqual([{ body: "late" }]);
+        delete (globalThis as unknown as { requireLazy?: unknown }).requireLazy;
+    });
 });
