@@ -67,10 +67,10 @@ Open a terminal and run:
 It prints what it can see and needs no administrator rights:
 
 ```
-WhatsForge 0.1.7
+WhatsForge 0.1.8
   core in this binary  3385bee355e4
   installed            yes — C:\Users\you\AppData\Local\Programs\WhatsForge
-  installed version    0.1.7 (2026-12-04T...)
+  installed version    0.1.8 (2026-12-04T...)
   installed core       3385bee355e4
   starts at sign-in    yes
   manages WhatsApp boot yes
