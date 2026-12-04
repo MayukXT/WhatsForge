@@ -47,7 +47,7 @@ pub fn load_profile(state_dir: &Path) -> Option<Value> {
     read_valid_profile(&state_dir.join(PROFILE_BACKUP_FILE)).map(|(_, value)| value)
 }
 
-fn unique_temp_path(target: &Path) -> PathBuf {
+pub fn unique_temp_path(target: &Path) -> PathBuf {
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let name = target

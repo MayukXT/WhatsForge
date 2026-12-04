@@ -24,11 +24,16 @@ export const GLOBAL_SOUND_STORAGE_KEY = "whatsforge.global_sound";
 export const FOCUS_SKIPPED_STORAGE_KEY = "whatsforge.focus_skipped";
 export const LOCAL_READING_COMPACT_KEY = "whatsforge.local_reading_compact";
 const HOST_PREFERENCE_KEYS = [
-    ...PORTABLE_PREFERENCE_KEYS,
-    GLOBAL_SOUND_STORAGE_KEY,
-    FOCUS_SKIPPED_STORAGE_KEY,
-    LOCAL_READING_COMPACT_KEY
+    ...new Set([
+        ...PORTABLE_PREFERENCE_KEYS,
+        GLOBAL_SOUND_STORAGE_KEY,
+        FOCUS_SKIPPED_STORAGE_KEY,
+        LOCAL_READING_COMPACT_KEY
+    ])
 ] as const;
+
+export { HOST_PREFERENCE_KEYS };
+
 const STATE_TIMESTAMP_KEY = "whatsforge.state.updated_at";
 const SETTINGS_KEY = "whatsforge.settings";
 const BACKUP_SETTINGS_KEY = "whatsforge.settings.last-good";
@@ -75,6 +80,8 @@ type GlobalRecord = Record<PropertyKey, unknown>;
 
 let syncTimer: ReturnType<typeof setTimeout> | undefined;
 let stateChangedHooksRegistered = false;
+let pendingSettingsOverride: unknown;
+let pendingSoundRequest: Promise<HostSoundRecord[]> | undefined;
 
 function globals(): GlobalRecord {
     return globalThis as GlobalRecord;
@@ -115,6 +122,64 @@ function writeLocalTimestamp(ts: number): void {
     } catch {
         // Ignore storage quota failures.
     }
+}
+
+function isValidLocalSettingsRaw(raw: string | null): boolean {
+    if (!raw) return false;
+    try {
+        const parsed = JSON.parse(raw) as unknown;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+        const obj = parsed as Record<string, unknown>;
+        return (
+            (obj.general !== undefined && typeof obj.general === "object" && obj.general !== null) ||
+            (obj.plugins !== undefined && typeof obj.plugins === "object" && obj.plugins !== null) ||
+            (obj.themes !== undefined && typeof obj.themes === "object" && obj.themes !== null)
+        );
+    } catch {
+        return false;
+    }
+}
+
+function pomodoroFinalEndMs(s: FocusSessionRecord): number {
+    let t = s.endsAt;
+    const focusMs = Math.max(1, s.focusMinutes) * 60_000;
+    const shortMs = Math.max(0, s.shortBreakMinutes) * 60_000;
+    const longMs = Math.max(0, s.longBreakMinutes) * 60_000;
+    let cycle = Math.max(1, s.cycleIndex);
+    const total = Math.max(1, s.totalCycles);
+    let phase = s.phase;
+    let steps = 0;
+    while (steps++ < 64) {
+        if (phase === "focus") {
+            const isFinal = cycle >= total;
+            const shouldLong =
+                (isFinal && total >= 2 && longMs > 0) || (!isFinal && cycle % 4 === 0 && longMs > 0);
+            if (isFinal && !shouldLong) break;
+            const nextBreakMs = shouldLong ? longMs : shortMs;
+            if (nextBreakMs > 0) {
+                t += nextBreakMs;
+                phase = shouldLong ? "long_break" : "short_break";
+            } else if (isFinal) {
+                break;
+            } else {
+                cycle += 1;
+                t += focusMs;
+                phase = "focus";
+            }
+        } else {
+            if (cycle >= total) break;
+            cycle += 1;
+            t += focusMs;
+            phase = "focus";
+        }
+    }
+    return t;
+}
+
+export function isFocusSessionPotentiallyActive(session: FocusSessionRecord, nowMs = Date.now()): boolean {
+    if (session.endsAt > nowMs) return true;
+    if (session.mode === "pomodoro") return pomodoroFinalEndMs(session) > nowMs;
+    return false;
 }
 
 export function isValidFocusSessionRecord(value: unknown): value is FocusSessionRecord {
@@ -177,13 +242,14 @@ export function hydrateFromHostState(rawOverride?: unknown): {
             return null;
         }
     })();
+    const hasValidLocal = isValidLocalSettingsRaw(localSettingsRaw);
 
     if (!host) {
-        return { hydrated: false, needsInitialUpload: Boolean(localSettingsRaw) };
+        return { hydrated: false, needsInitialUpload: hasValidLocal };
     }
 
     const localTs = readLocalTimestamp();
-    if (localSettingsRaw && host.updatedAt <= localTs) {
+    if (hasValidLocal && host.updatedAt <= localTs) {
         return { hydrated: false, needsInitialUpload: host.updatedAt < localTs };
     }
 
@@ -198,7 +264,7 @@ export function hydrateFromHostState(rawOverride?: unknown): {
                 else localStorage.removeItem(key);
             }
         }
-        if (host.focusSession && host.focusSession.endsAt > Date.now()) {
+        if (host.focusSession && isFocusSessionPotentiallyActive(host.focusSession, Date.now())) {
             localStorage.setItem(FOCUS_SESSION_STORAGE_KEY, JSON.stringify(host.focusSession));
         } else {
             localStorage.removeItem(FOCUS_SESSION_STORAGE_KEY);
@@ -256,7 +322,6 @@ export function collectHostSnapshot(settingsOverride?: unknown): HostStateSnapsh
         }
 
         const now = Date.now();
-        writeLocalTimestamp(now);
         return {
             version: 1,
             updatedAt: now,
@@ -274,13 +339,16 @@ export function flushHostStateSync(settingsOverride?: unknown): boolean {
         clearTimeout(syncTimer);
         syncTimer = undefined;
     }
-    const snapshot = collectHostSnapshot(settingsOverride);
+    const effectiveOverride = settingsOverride !== undefined ? settingsOverride : pendingSettingsOverride;
+    const snapshot = collectHostSnapshot(effectiveOverride);
     if (!snapshot) return false;
     globals()[HOST_STATE_SYMBOL] = snapshot;
     const send = binding(SAVE_STATE_BINDING);
     if (!send) return false;
     try {
         send(JSON.stringify(snapshot));
+        pendingSettingsOverride = undefined;
+        writeLocalTimestamp(snapshot.updatedAt);
         return true;
     } catch {
         return false;
@@ -288,7 +356,7 @@ export function flushHostStateSync(settingsOverride?: unknown): boolean {
 }
 
 export function notifyHostStateChanged(immediate = false, settingsOverride?: unknown): void {
-    writeLocalTimestamp(Date.now());
+    if (settingsOverride !== undefined) pendingSettingsOverride = settingsOverride;
     if (immediate) {
         flushHostStateSync(settingsOverride);
         return;
@@ -296,7 +364,7 @@ export function notifyHostStateChanged(immediate = false, settingsOverride?: unk
     if (syncTimer !== undefined) clearTimeout(syncTimer);
     syncTimer = setTimeout(() => {
         syncTimer = undefined;
-        flushHostStateSync(settingsOverride);
+        flushHostStateSync();
     }, 150);
 }
 
@@ -338,7 +406,7 @@ export function installHostStateUpdateListener(onRestored: () => void): void {
     };
     if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
         const flushPending = () => {
-            if (syncTimer !== undefined) flushHostStateSync();
+            if (syncTimer !== undefined || pendingSettingsOverride !== undefined) flushHostStateSync();
         };
         window.addEventListener("pagehide", flushPending);
         window.addEventListener("beforeunload", flushPending);
@@ -365,6 +433,28 @@ export function base64ToArrayBuffer(base64: string): ArrayBuffer {
     return bytes.buffer;
 }
 
+export interface HostSoundMeta {
+    id: string;
+    name: string;
+    duration: number;
+}
+
+export function readHostSoundMeta(): HostSoundMeta[] {
+    const raw = globals()[HOST_SOUNDS_META_SYMBOL];
+    if (!Array.isArray(raw)) return [];
+    return raw.filter(
+        (item): item is HostSoundMeta =>
+            Boolean(item) &&
+            typeof item === "object" &&
+            typeof (item as HostSoundMeta).id === "string" &&
+            (item as HostSoundMeta).id.length > 0 &&
+            typeof (item as HostSoundMeta).name === "string" &&
+            typeof (item as HostSoundMeta).duration === "number" &&
+            Number.isFinite((item as HostSoundMeta).duration) &&
+            (item as HostSoundMeta).duration > 0
+    );
+}
+
 export function readHostSoundAssets(): HostSoundRecord[] {
     const raw = globals()[HOST_SOUNDS_SYMBOL];
     if (!Array.isArray(raw)) return [];
@@ -383,24 +473,36 @@ export function readHostSoundAssets(): HostSoundRecord[] {
     );
 }
 
-export function requestHostSoundAssets(): Promise<HostSoundRecord[]> {
+export function requestHostSoundAssets(force = false): Promise<HostSoundRecord[]> {
     const existing = readHostSoundAssets();
-    if (existing.length > 0) return Promise.resolve(existing);
+    if (!force && existing.length > 0) return Promise.resolve(existing);
+    if (pendingSoundRequest) return pendingSoundRequest;
     const send = binding(REQUEST_SOUNDS_BINDING);
-    if (!send) return Promise.resolve([]);
-    return new Promise(resolve => {
-        const timer = setTimeout(() => resolve(readHostSoundAssets()), 4000);
-        globals()[HOST_SOUNDS_UPDATED_SYMBOL] = () => {
+    if (!send) return Promise.resolve(existing);
+    pendingSoundRequest = new Promise<HostSoundRecord[]>(resolve => {
+        const timer = setTimeout(() => resolve(readHostSoundAssets()), 15_000);
+        const prev = globals()[HOST_SOUNDS_UPDATED_SYMBOL];
+        globals()[HOST_SOUNDS_UPDATED_SYMBOL] = (...args: unknown[]) => {
             clearTimeout(timer);
+            if (typeof prev === "function") {
+                try {
+                    (prev as (...a: unknown[]) => void)(...args);
+                } catch {
+                    // Ignore previous listener errors.
+                }
+            }
             resolve(readHostSoundAssets());
         };
         try {
             send("");
         } catch {
             clearTimeout(timer);
-            resolve([]);
+            resolve(readHostSoundAssets());
         }
+    }).finally(() => {
+        pendingSoundRequest = undefined;
     });
+    return pendingSoundRequest;
 }
 
 export function mirrorHostSoundAsset(asset: {
@@ -431,6 +533,9 @@ export function mirrorHostSoundAsset(asset: {
 export function deleteHostSoundAsset(id: string): void {
     if (Array.isArray(globals()[HOST_SOUNDS_SYMBOL])) {
         globals()[HOST_SOUNDS_SYMBOL] = readHostSoundAssets().filter(item => item.id !== id);
+    }
+    if (Array.isArray(globals()[HOST_SOUNDS_META_SYMBOL])) {
+        globals()[HOST_SOUNDS_META_SYMBOL] = readHostSoundMeta().filter(item => item.id !== id);
     }
     const send = binding(DELETE_SOUND_BINDING);
     if (!send) return;

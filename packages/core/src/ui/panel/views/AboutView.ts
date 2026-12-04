@@ -86,7 +86,10 @@ export function AboutView(): Node {
                         {
                             type: "button",
                             className: "wf-btn-secondary",
-                            disabled: info.status === "checking" || info.status === "downloading",
+                            disabled:
+                                info.status === "checking" ||
+                                info.status === "downloading" ||
+                                info.status === "verifying",
                             onClick: () => checkForUpdates()
                         },
                         RefreshIcon({ size: 14 }),
@@ -104,14 +107,19 @@ export function AboutView(): Node {
                                   {
                                       type: "button",
                                       className: "wf-btn-primary",
-                                      disabled: info.status === "downloading" || info.status === "installing",
+                                      disabled:
+                                          info.status === "downloading" ||
+                                          info.status === "verifying" ||
+                                          info.status === "installing",
                                       onClick: () => applyUpdate(false)
                                   },
                                   info.status === "downloading"
                                       ? `Downloading ${info.progress}%…`
-                                      : info.status === "installing"
-                                        ? "Restarting…"
-                                        : `Update to v${info.latestVersion}`
+                                      : info.status === "verifying"
+                                        ? "Verifying…"
+                                        : info.status === "installing"
+                                          ? "Restarting…"
+                                          : `Update to v${info.latestVersion}`
                               )
                             : externalLink(
                                   "Download",
@@ -121,7 +129,7 @@ export function AboutView(): Node {
                         : null
                 )
             ),
-            info.status === "downloading" || info.status === "installing"
+            info.status === "downloading" || info.status === "verifying" || info.status === "installing"
                 ? h(
                       "div",
                       { className: "wf-ota-progress" },

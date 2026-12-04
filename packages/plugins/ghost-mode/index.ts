@@ -122,6 +122,10 @@ export default definePlugin({
         installHooks();
         ctx.onModule?.("WAWebPresenceChatAction", () => installHooks());
         ctx.onModule?.("WAWebUpdateUnreadChatAction", () => installHooks());
+        ctx.onModule?.("WAWebMarkPlayedMsgAction", () => installHooks());
+        ctx.onModule?.("WAWebSendPlayedReceiptJob", () => installHooks());
+        ctx.onModule?.("WAWebContactStatusBridge", () => installHooks());
+        ctx.onModule?.("WAWebSendReadReceiptJob", () => installHooks());
         // Presence/read modules are often registered only after the first
         // relevant WhatsApp surface is opened. Retrying is cheap, idempotent,
         // and means startup order cannot permanently disable a plugin.
@@ -190,10 +194,12 @@ function markReadWhenYouReply(ctx: PluginContext): void {
 
         const id = msg.id as Record<string, unknown> | undefined;
         if (id?.fromMe !== true) return;
+        if (msg.local !== true) return;
         if (!isRecentIncoming(msg, started)) return;
 
-        const chat = id.remote ?? msg.to;
-        if (chat && ctx.inScope(chat)) void sendManualReadReceipt(ctx, chat);
+        const chat = id.remote ?? msg.to ?? msg.chat;
+        const target = chat ? chatActionTarget(ctx, chat) : undefined;
+        if (target && ctx.inScope(target)) void sendManualReadReceipt(ctx, target);
     });
 }
 
@@ -246,43 +252,127 @@ function hookPresenceActions(ctx: PluginContext, bindings: WeakMap<object, Set<s
     }
 }
 
+function wrapManualReceiptTarget(
+    ctx: PluginContext,
+    bindings: WeakMap<object, Set<string>>,
+    mod: Record<string, unknown> | undefined,
+    modLabel: string,
+    methods: readonly string[],
+    chatExtractor: (args: unknown[]) => unknown
+): void {
+    if (!mod) return;
+    const bound = bindings.get(mod) ?? new Set<string>();
+    bindings.set(mod, bound);
+    for (const method of methods) {
+        if (typeof mod[method] !== "function" || bound.has(method)) continue;
+        ctx.wrap(
+            mod,
+            method,
+            (original, ...args) => {
+                if (!ghostModeActive) return original(...args);
+                const subject = chatExtractor(args);
+                const chat = subject ? chatActionTarget(ctx, subject) : undefined;
+                const jid = jidForChat(chat ?? subject);
+                if (jid && manualSendTargets.has(jid)) return original(...args);
+                if (ctx.settings.manualReadReceipts === true && ctx.inScope(chat ?? subject)) {
+                    ctx.log.debug(`suppressed automatic ${modLabel}.${method}`);
+                    return Promise.resolve();
+                }
+                return original(...args);
+            },
+            `${modLabel}.${method}`
+        );
+        bound.add(method);
+    }
+}
+
+function receiptSubjectFromValue(value: unknown): unknown {
+    if (!value || typeof value !== "object") return value;
+    const rec = value as Record<string, unknown>;
+    if (rec.chat) return rec.chat;
+    if (rec.msg) return receiptSubjectFromValue(rec.msg);
+    const msgId = rec.id as Record<string, unknown> | undefined;
+    return msgId?.remote ?? rec.remote ?? rec.chatWid ?? rec.wid ?? rec.jid ?? value;
+}
+
+function receiptSubjectFromArgs(args: unknown[]): unknown {
+    return receiptSubjectFromValue(args[0]);
+}
+
 function hookReadReceipts(ctx: PluginContext, bindings: WeakMap<object, Set<string>>): void {
     // Not on `sendMessage`, which is the obvious guess and where this used to
     // look: `WAWebSendMsgChatAction` exports only addAndSendMsgToChat,
     // resendMsgToChat and addVoipCallLogMsgToChat. sendSeen and friends live on
     // WAWebUpdateUnreadChatAction, so every wrap here silently matched nothing
     // and manual read receipts did nothing at all.
+    // markSeen applies incoming read-status sync; blocking it leaves this device
+    // stale after the phone reads a chat. Only the send actions emit receipts.
     const unread = ctx.alias("unreadActions");
     if (!unread) {
         ctx.log.debug("unreadActions module is not loaded yet; read-receipt suppression will retry");
-        return;
-    }
-
-    const bound = bindings.get(unread) ?? new Set<string>();
-    bindings.set(unread, bound);
-
-    // markSeen applies incoming read-status sync; blocking it leaves this device
-    // stale after the phone reads a chat. Only the send actions emit receipts.
-    for (const method of ["sendSeen", "sendSeenDebounced"]) {
-        if (typeof unread[method] !== "function" || bound.has(method)) continue;
-        ctx.wrap(
+    } else {
+        wrapManualReceiptTarget(
+            ctx,
+            bindings,
             unread,
-            method,
-            (original, ...args) => {
-                if (!ghostModeActive) return original(...args);
-                const chat = readActionChat(args[0]);
-                const jid = jidForChat(chat);
-                if (jid && manualSendTargets.has(jid)) return original(...args);
-                if (ctx.settings.manualReadReceipts === true && ctx.inScope(chat)) {
-                    ctx.log.debug(`suppressed automatic ${method}`);
-                    return Promise.resolve();
-                }
-                return original(...args);
-            },
-            `unreadActions.${method}`
+            "unreadActions",
+            ["sendSeen", "sendSeenDebounced"],
+            args => readActionChat(args[0])
         );
-        bound.add(method);
     }
+
+    const markPlayedMod = (ctx.alias("markPlayedAction") ?? ctx.module?.("WAWebMarkPlayedMsgAction")) as
+        | Record<string, unknown>
+        | undefined;
+    wrapManualReceiptTarget(
+        ctx,
+        bindings,
+        markPlayedMod,
+        "markPlayedAction",
+        ["markPlayed"],
+        receiptSubjectFromArgs
+    );
+
+    const playedJobMod = (ctx.alias("playedReceiptJob") ?? ctx.module?.("WAWebSendPlayedReceiptJob")) as
+        | Record<string, unknown>
+        | undefined;
+    if (playedJobMod) {
+        const playedMethods = Object.keys(playedJobMod).filter(
+            k => /^(?:sendPlayed|markPlayed)/.test(k) && typeof playedJobMod[k] === "function"
+        );
+        wrapManualReceiptTarget(
+            ctx,
+            bindings,
+            playedJobMod,
+            "playedReceiptJob",
+            playedMethods,
+            receiptSubjectFromArgs
+        );
+    }
+
+    const statusBridgeMod = (ctx.alias("statusBridge") ?? ctx.module?.("WAWebContactStatusBridge")) as
+        | Record<string, unknown>
+        | undefined;
+    wrapManualReceiptTarget(
+        ctx,
+        bindings,
+        statusBridgeMod,
+        "statusBridge",
+        ["sendReadStatus"],
+        receiptSubjectFromArgs
+    );
+
+    const readReceiptJobMod = (ctx.alias("readReceiptJob") ?? ctx.module?.("WAWebSendReadReceiptJob")) as
+        | Record<string, unknown>
+        | undefined;
+    wrapManualReceiptTarget(
+        ctx,
+        bindings,
+        readReceiptJobMod,
+        "readReceiptJob",
+        ["markStatusRead"],
+        receiptSubjectFromArgs
+    );
 }
 
 /**

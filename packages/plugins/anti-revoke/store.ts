@@ -4,7 +4,7 @@ import {
     isRewindVaultAvailable,
     listProtectedRewindRecords,
     type PluginContext,
-    readRewindRecord,
+    readRewindRecordStatus,
     saveRewindBatch,
     saveRewindRecord
 } from "@whatsforge/core";
@@ -23,6 +23,7 @@ export const MAX_REVISIONS = 100;
 export const RAM_RECORD_LIMIT = 10_000;
 export const RAM_PERSISTED_BLOB_BYTES = 64 * 1024 * 1024;
 export const SEED_FLUSH_CHUNK = 40;
+export const MAX_VAULT_BATCH_BYTES = 12 * 1024 * 1024;
 export const HISTORY_BYTES = 256 * 1024 * 1024;
 export const PRUNE_COOLDOWN_MS = 30_000;
 
@@ -39,6 +40,7 @@ export interface RamStore {
     markDeleted(id: string): StoredMessageHistory | undefined;
     read(db: IDBDatabase | null, id: string): Promise<StoredMessageHistory | null>;
     attachDb(db: IDBDatabase): void;
+    rehydrateFromVault(): Promise<void>;
     schedulePrune(force?: boolean): void;
     dispose(): void;
 }
@@ -213,6 +215,20 @@ function mergeRevisionLists(
             merged.push({ text: rev.text, timestamp: rev.timestamp });
         }
     }
+    if (merged.length > 2) {
+        const [orig, ...rest] = merged;
+        if (rest.every(rev => rev.timestamp > 0)) {
+            rest.sort((a, b) => a.timestamp - b.timestamp);
+            const deduped: StoredMessageRevision[] = [orig!];
+            for (const rev of rest) {
+                const last = deduped.at(-1)!;
+                if (last.text !== rev.text) {
+                    deduped.push(rev);
+                }
+            }
+            return deduped;
+        }
+    }
     return merged;
 }
 
@@ -314,21 +330,61 @@ async function mirrorToWindowsVault(record: StoredMessageHistory): Promise<void>
     await saveRewindRecord(await serializeForVault(record));
 }
 
+function estimateVaultPayloadBytes(record: StoredMessageHistory): number {
+    const rawBlob = record.attachment?.blob?.size ?? 0;
+    const base64Bytes = rawBlob > 0 ? Math.ceil((rawBlob * 4) / 3) : 0;
+    return base64Bytes + 2048;
+}
+
 async function mirrorBatchToWindowsVault(
     batch: readonly StoredMessageHistory[],
     isStopped: () => boolean
 ): Promise<void> {
     if (!isRewindVaultAvailable() || isStopped() || batch.length === 0) return;
-    const payloads = await Promise.all(batch.map(serializeForVault));
-    if (isStopped()) return;
-    await saveRewindBatch(payloads);
+    let chunk: Record<string, unknown>[] = [];
+    let chunkBytes = 0;
+
+    for (const record of batch) {
+        if (isStopped()) return;
+        const estimated = estimateVaultPayloadBytes(record);
+        const payload = await serializeForVault(record);
+        if (isStopped()) return;
+
+        if (estimated > MAX_VAULT_BATCH_BYTES) {
+            if (chunk.length > 0) {
+                await saveRewindBatch(chunk);
+                if (isStopped()) return;
+                chunk = [];
+                chunkBytes = 0;
+            }
+            await saveRewindRecord(payload);
+            continue;
+        }
+
+        if (chunk.length > 0 && chunkBytes + estimated > MAX_VAULT_BATCH_BYTES) {
+            await saveRewindBatch(chunk);
+            if (isStopped()) return;
+            chunk = [];
+            chunkBytes = 0;
+        }
+
+        chunk.push(payload);
+        chunkBytes += estimated;
+    }
+
+    if (chunk.length > 0 && !isStopped()) {
+        await saveRewindBatch(chunk);
+    }
 }
 
-async function readFromWindowsVault(id: string): Promise<StoredMessageHistory | null> {
-    if (!isRewindVaultAvailable()) return null;
-    const raw = await readRewindRecord(id);
-    if (!raw) return null;
-    return deserializeVaultRecord(raw);
+async function readFromWindowsVaultStatus(
+    id: string
+): Promise<{ ok: boolean; record: StoredMessageHistory | null }> {
+    if (!isRewindVaultAvailable()) return { ok: false, record: null };
+    const res = await readRewindRecordStatus(id);
+    if (!res.ok) return { ok: false, record: null };
+    if (!res.record) return { ok: true, record: null };
+    return { ok: true, record: deserializeVaultRecord(res.record) };
 }
 
 export function createRamStore(
@@ -336,11 +392,13 @@ export function createRamStore(
     isStopped: () => boolean,
     dbReady: Promise<IDBDatabase | null>,
     resolveAlternateId: (id: string) => string | undefined,
-    onVaultHydrate?: () => void
+    onVaultHydrate?: () => void,
+    onRetryMissingMedia?: (id: string, attachment: StoredAttachment) => void
 ): RamStore {
     const records = new Map<string, StoredMessageHistory>();
     const midIndex = new Map<string, Set<string>>();
     const persistedIds = new Set<string>();
+    const pendingVaultMirror = new Set<string>();
     const hydratedFromDb = new Set<string>();
     const hydratedFromVault = new Set<string>();
     const dirtyLive = new Set<string>();
@@ -373,7 +431,12 @@ export function createRamStore(
         if (records.size > RAM_RECORD_LIMIT) {
             for (const [key, value] of records) {
                 if (records.size <= RAM_RECORD_LIMIT) break;
-                if (!value.isDeleted && persistedIds.has(key) && !dirtyLive.has(key)) {
+                if (
+                    !value.isDeleted &&
+                    persistedIds.has(key) &&
+                    !dirtyLive.has(key) &&
+                    !pendingVaultMirror.has(key)
+                ) {
                     ramBlobBytes = Math.max(0, ramBlobBytes - (value.attachment?.blob?.size ?? 0));
                     records.delete(key);
                 }
@@ -389,6 +452,7 @@ export function createRamStore(
                 !value.isDeleted &&
                 persistedIds.has(key) &&
                 !dirtyLive.has(key) &&
+                !pendingVaultMirror.has(key) &&
                 value.attachment
             ) {
                 delete value.attachment.blob;
@@ -418,6 +482,7 @@ export function createRamStore(
             tx.onabort = () => storageFailed(targetDb);
             tx.onerror = () => storageFailed(targetDb);
             const store = tx.objectStore(STORE_NAME);
+            const vaultBatch: StoredMessageHistory[] = [];
             for (const id of ids) {
                 const ramRecord = records.get(id);
                 if (!ramRecord) continue;
@@ -429,21 +494,26 @@ export function createRamStore(
                         const merged = mergeRecords(existing, snapshot);
                         store.put(merged);
                         persistedIds.add(id);
+                        if (isRewindVaultAvailable()) {
+                            vaultBatch.push(cloneHistory(merged));
+                        }
                     } catch {
                         tx.abort();
                     }
                 };
             }
             tx.oncomplete = () => {
-                evictIfNeeded();
-                if (isRewindVaultAvailable()) {
-                    const batch: StoredMessageHistory[] = [];
-                    for (const id of ids) {
-                        const rec = records.get(id);
-                        if (rec) batch.push(cloneHistory(rec));
-                    }
-                    void mirrorBatchToWindowsVault(batch, isStopped);
+                if (isRewindVaultAvailable() && vaultBatch.length > 0 && !isStopped()) {
+                    const mirroredIds = vaultBatch.map(item => item.id);
+                    for (const id of mirroredIds) pendingVaultMirror.add(id);
+                    evictIfNeeded();
+                    void mirrorBatchToWindowsVault(vaultBatch, isStopped).finally(() => {
+                        for (const id of mirroredIds) pendingVaultMirror.delete(id);
+                        if (!isStopped()) evictIfNeeded();
+                    });
+                    return;
                 }
+                evictIfNeeded();
             };
         } catch {
             // Closing the plugin can race an already queued transaction.
@@ -688,7 +758,8 @@ export function createRamStore(
                         (cand, idx, arr): cand is string => Boolean(cand) && arr.indexOf(cand) === idx
                     );
                     for (const candidate of candidates) {
-                        const vaultHit = await readFromWindowsVault(candidate);
+                        const vaultRes = await readFromWindowsVaultStatus(candidate);
+                        const vaultHit = vaultRes.record;
                         if (!vaultHit || isStopped()) continue;
                         const storeKey = resolveStoredId(id) || candidate;
                         const deletedRecord: StoredMessageHistory = {
@@ -708,6 +779,13 @@ export function createRamStore(
                         notify(storeKey, deletedRecord);
                         if (storeKey !== id) notify(id, deletedRecord);
                         if (storeKey !== candidate) notify(candidate, deletedRecord);
+                        if (
+                            deletedRecord.attachment &&
+                            !deletedRecord.attachment.blob &&
+                            deletedRecord.attachment.descriptor
+                        ) {
+                            onRetryMissingMedia?.(storeKey, deletedRecord.attachment);
+                        }
                         const targetDb = db ?? (await dbReady);
                         if (targetDb && !isStopped()) {
                             mutateRecord(targetDb, storeKey, cur =>
@@ -738,7 +816,17 @@ export function createRamStore(
                     targetDb,
                     targetKey,
                     stored => {
-                        if (!stored || stored.isDeleted) return;
+                        if (!stored) return;
+                        if (stored.isDeleted) {
+                            if (
+                                stored.attachment &&
+                                !stored.attachment.blob &&
+                                stored.attachment.descriptor
+                            ) {
+                                onRetryMissingMedia?.(targetKey, stored.attachment);
+                            }
+                            return;
+                        }
                         const updated: StoredMessageHistory = {
                             ...stored,
                             isDeleted: true,
@@ -750,6 +838,9 @@ export function createRamStore(
                         indexMid(targetKey);
                         notify(targetKey, updated);
                         if (targetKey !== id) notify(id, updated);
+                        if (updated.attachment && !updated.attachment.blob && updated.attachment.descriptor) {
+                            onRetryMissingMedia?.(targetKey, updated.attachment);
+                        }
                         void mirrorToWindowsVault(updated);
                         return updated;
                     },
@@ -813,17 +904,24 @@ export function createRamStore(
                     dbHit.revisions.length <= 1 ||
                     Boolean((dbHit.attachment || ramHit?.attachment) && !dbHit.attachment?.blob))
             ) {
-                hydratedFromVault.add(key);
                 const candidates = [key, alt, dbHit?.id].filter(
                     (cand, idx, arr): cand is string => Boolean(cand) && arr.indexOf(cand) === idx
                 );
+                let allVaultReadsOk = candidates.length > 0;
                 for (const candidate of candidates) {
-                    const vaultHit = await readFromWindowsVault(candidate);
+                    const vaultRes = await readFromWindowsVaultStatus(candidate);
+                    if (!vaultRes.ok) {
+                        allVaultReadsOk = false;
+                    }
+                    const vaultHit = vaultRes.record;
                     if (vaultHit) {
                         dbHit = dbHit ? mergeRecords(dbHit, vaultHit) : vaultHit;
                         recoveredFromVault = true;
                         break;
                     }
+                }
+                if (allVaultReadsOk) {
+                    hydratedFromVault.add(key);
                 }
             }
             if (!dbHit) {
@@ -846,6 +944,13 @@ export function createRamStore(
             scheduleSeedFlush();
             void hydrateProtectedFromVault();
             backfillIdbToVault(opened);
+        },
+        async rehydrateFromVault() {
+            if (isStopped() || !isRewindVaultAvailable()) return;
+            hydratedFromVault.clear();
+            vaultHydrateStarted = false;
+            await hydrateProtectedFromVault();
+            if (!isStopped()) onVaultHydrate?.();
         },
         schedulePrune(force = false) {
             if (!db || isStopped()) return;
@@ -878,6 +983,7 @@ export function createRamStore(
             db = null;
             dirtyLive.clear();
             dirtySeed.clear();
+            pendingVaultMirror.clear();
             listeners.clear();
             records.clear();
             ramBlobBytes = 0;

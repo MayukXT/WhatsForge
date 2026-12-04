@@ -1446,6 +1446,25 @@ button.wf-version-pill,
   transform: translateY(0);
 }
 
+.wf-group-card:has(.wf-select-wrap.is-open),
+.wf-plugin-card:has(.wf-select-wrap.is-open) {
+  position: relative;
+  z-index: 30;
+  overflow: visible;
+}
+
+.wf-group-row:has(.wf-select-wrap.is-open),
+.wf-opt-row:has(.wf-select-wrap.is-open) {
+  position: relative;
+  z-index: 25;
+}
+
+.wf-detail-clip:has(.wf-select-wrap.is-open),
+.wf-detail-clip.open > .wf-detail-inner:has(.wf-select-wrap.is-open) {
+  overflow: visible;
+  transform: none;
+}
+
 .wf-plugin-drawer {
   display: flex;
   flex-direction: column;
@@ -1665,11 +1684,19 @@ button.wf-version-pill,
   margin-left: auto;
 }
 
+.wf-select-wrap {
+  position: relative;
+  min-width: 196px;
+  max-width: 100%;
+}
+
+.wf-select-trigger,
 .wf-opt-select,
 .wf-opt-input {
   min-height: 40px;
   padding: 0 14px;
   color: var(--wf-ink);
+  font-family: inherit;
   font-size: 14px;
   line-height: 20px;
   background: var(--wf-surface-raised);
@@ -1677,6 +1704,115 @@ button.wf-version-pill,
   border-radius: var(--wf-radius-pill);
   outline: none;
   color-scheme: dark;
+}
+
+.wf-select-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 0 14px 0 16px;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color var(--wf-t-fast) ease,
+    background-color var(--wf-t-fast) ease,
+    box-shadow var(--wf-t-fast) ease;
+}
+
+.wf-select-trigger:hover:not(:disabled) {
+  background: var(--wf-surface-hover);
+  border-color: color-mix(in srgb, var(--wf-line-strong) 75%, var(--wf-ink));
+}
+
+.wf-select-trigger-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wf-select-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  color: var(--wf-muted);
+  transition:
+    transform var(--wf-t-fast) var(--wf-ease),
+    color var(--wf-t-fast) ease;
+}
+
+.wf-select-wrap.is-open .wf-select-chevron {
+  color: var(--wf-accent);
+  transform: rotate(180deg);
+}
+
+.wf-select-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 100%;
+  width: max-content;
+  max-width: min(320px, calc(100vw - 48px));
+  max-height: 240px;
+  padding: 6px;
+  overflow-y: auto;
+  background: var(--wf-surface-raised);
+  border: 1px solid var(--wf-line-strong);
+  border-radius: 16px;
+  box-shadow:
+    0 12px 32px rgb(0 0 0 / 56%),
+    0 2px 8px rgb(0 0 0 / 32%);
+}
+
+.wf-select-wrap.is-drop-up .wf-select-menu {
+  top: auto;
+  bottom: calc(100% + 6px);
+}
+
+.wf-select-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  min-height: 36px;
+  padding: 7px 12px;
+  color: var(--wf-ink);
+  font-family: inherit;
+  font-size: 13.5px;
+  line-height: 18px;
+  text-align: left;
+  white-space: nowrap;
+  background: transparent;
+  border: none;
+  border-radius: 10px;
+  cursor: pointer;
+  transition:
+    background-color 110ms ease,
+    color 110ms ease;
+}
+
+.wf-select-option:hover,
+.wf-select-option.is-active {
+  background: var(--wf-surface-hover);
+}
+
+.wf-select-option.is-selected {
+  color: var(--wf-ink);
+  background: var(--wf-mint);
+}
+
+.wf-select-option-check {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  color: var(--wf-accent);
 }
 
 .wf-opt-select {
@@ -1722,13 +1858,16 @@ button.wf-version-pill,
   border-radius: var(--wf-radius-tile);
 }
 
+.wf-select-wrap.is-open .wf-select-trigger,
+.wf-select-trigger:focus-visible,
 .wf-opt-select:focus-visible,
 .wf-opt-input:focus-visible {
+  outline: none;
   border-color: var(--wf-accent);
-  outline: 2px solid var(--wf-accent);
-  outline-offset: 2px;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--wf-accent) 24%, transparent);
 }
 
+.wf-select-trigger:disabled,
 .wf-opt-select:disabled,
 .wf-opt-input:disabled {
   color: var(--wf-faint);
@@ -2384,6 +2523,7 @@ button.wf-version-pill,
     gap: 12px;
   }
 
+  .wf-select-wrap,
   .wf-opt-select {
     width: 100%;
   }

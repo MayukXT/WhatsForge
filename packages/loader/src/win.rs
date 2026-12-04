@@ -23,7 +23,8 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
     CreateEventW, CreateMutexW, GetCurrentProcess, GetExitCodeProcess, OpenEventW,
-    OpenProcessToken, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
+    OpenProcess, OpenProcessToken, SetEvent, TerminateProcess, WaitForSingleObject,
+    EVENT_MODIFY_STATE, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
@@ -167,6 +168,24 @@ pub fn signal(event: &str) -> bool {
             }
             Err(_) => false,
         }
+    }
+}
+
+/// Terminates a wedged process by PID and waits briefly for kernel cleanup.
+pub fn terminate_pid(pid: u32) -> bool {
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid) else {
+            return false;
+        };
+        let ok = TerminateProcess(handle, 1).is_ok();
+        if ok {
+            let _ = WaitForSingleObject(handle, 5_000);
+        }
+        let _ = CloseHandle(handle);
+        ok
     }
 }
 

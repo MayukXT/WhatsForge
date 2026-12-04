@@ -10,6 +10,7 @@ afterEach(() => {
     delete (globalThis as Record<symbol, unknown>)[Symbol.for("whatsforge.startup")];
     delete (globalThis as Record<symbol, unknown>)[Symbol.for("whatsforge.startup.updated")];
     delete (globalThis as Record<string, unknown>).__whatsforge_set_managed_startup;
+    delete (globalThis as Record<string, unknown>).__whatsforge_rewind_rpc;
 });
 
 function flattenElements(node: unknown, out: Array<{ type: unknown; props: any; children: unknown[] }> = []) {
@@ -298,5 +299,210 @@ describe("panel navigation geometry", () => {
                 .find(el => el.type === "span" && el.props?.className === "wf-custom-badge")
                 ?.children.join("")
         ).toBe("Custom");
+    });
+
+    it("renders custom dark SelectControl menus with open-stacking rules and full keyboard/click selection", async () => {
+        expect(PANEL_CSS).toContain(".wf-group-card:has(.wf-select-wrap.is-open)");
+        expect(PANEL_CSS).toContain(".wf-detail-clip.open > .wf-detail-inner:has(.wf-select-wrap.is-open)");
+        expect(PANEL_CSS).toContain(".wf-select-menu");
+        expect(PANEL_CSS).toMatch(
+            /\.wf-select-wrap\.is-open \.wf-select-trigger,\s*\.wf-select-trigger:focus-visible,\s*\.wf-opt-select:focus-visible,\s*\.wf-opt-input:focus-visible\s*\{[^}]*outline:\s*none;/s
+        );
+
+        const hookStates: unknown[] = [];
+        let hookCursor = 0;
+        vi.stubGlobal("window", {
+            innerHeight: 900,
+            __d: () => undefined,
+            require: (name: string) =>
+                name === "react"
+                    ? {
+                          createElement: (type: unknown, props: any, ...children: unknown[]) => ({
+                              type,
+                              props,
+                              children
+                          }),
+                          useState: (initial: unknown) => {
+                              const slot = hookCursor++;
+                              if (!(slot in hookStates)) hookStates[slot] = initial;
+                              return [
+                                  hookStates[slot],
+                                  (next: unknown) => {
+                                      hookStates[slot] =
+                                          typeof next === "function"
+                                              ? (next as (prev: unknown) => unknown)(hookStates[slot])
+                                              : next;
+                                  }
+                              ];
+                          },
+                          useEffect: () => undefined
+                      }
+                    : undefined
+        });
+
+        const { install } = await import("../src/modules/registry");
+        install();
+        (window as unknown as { __d: (id: string, deps: unknown[], fn: () => void) => void }).__d(
+            "react",
+            [],
+            () => undefined
+        );
+
+        const { SelectControl } = await import("../src/ui/panel/views/SelectControl");
+        const { OptionRows } = await import("../src/ui/panel/views/OptionRows");
+
+        // OptionRows routes select options through SelectControl instead of native <select>.
+        const optTree = flattenElements(
+            OptionRows(
+                "better-chat",
+                {
+                    highlightIntensity: {
+                        type: "select",
+                        label: "Highlight brightness",
+                        default: "medium",
+                        choices: [
+                            { value: "subtle", label: "Subtle" },
+                            { value: "medium", label: "Medium" },
+                            { value: "bold", label: "Bold" }
+                        ]
+                    }
+                },
+                true,
+                vi.fn()
+            )
+        );
+        expect(optTree.some(el => el.type === "select")).toBe(false);
+        expect(optTree.some(el => el.type === SelectControl)).toBe(true);
+
+        const onChange = vi.fn();
+        let currentValue = "medium";
+        const renderSelect = (disabled = false) => {
+            hookCursor = 0;
+            return SelectControl({
+                id: "wf-opt-better-chat-highlightIntensity",
+                ariaLabel: "Highlight brightness",
+                value: currentValue,
+                disabled,
+                choices: [
+                    { value: "subtle", label: "Subtle" },
+                    { value: "medium", label: "Medium" },
+                    { value: "bold", label: "Bold" }
+                ],
+                onChange: next => {
+                    currentValue = next;
+                    onChange(next);
+                }
+            });
+        };
+
+        // Closed initially
+        const closedNodes = flattenElements(renderSelect());
+        const triggerClosed = closedNodes.find(el => el.props?.role === "combobox")!;
+        expect(triggerClosed.props["aria-expanded"]).toBe(false);
+        expect(closedNodes.some(el => el.props?.role === "listbox")).toBe(false);
+
+        // Open via click, navigate down, select with Enter -> moves "medium" -> "bold" and closes
+        triggerClosed.props.onClick({ currentTarget: null });
+        const openNodes = flattenElements(renderSelect());
+        const listbox = openNodes.find(el => el.props?.role === "listbox");
+        const options = openNodes.filter(el => el.props?.role === "option");
+        expect(listbox).toBeDefined();
+        expect(
+            options.map(
+                o =>
+                    flattenElements(o)
+                        .find(el => el.props?.className === "wf-select-option-label")
+                        ?.children.join("") ?? ""
+            )
+        ).toEqual(["Subtle", "Medium", "Bold"]);
+        expect(options[1]?.props["aria-selected"]).toBe(true);
+
+        const triggerOpen = openNodes.find(el => el.props?.role === "combobox")!;
+        triggerOpen.props.onKeyDown({ key: "ArrowDown", preventDefault: vi.fn() });
+        const steppedNodes = flattenElements(renderSelect());
+        const triggerStepped = steppedNodes.find(el => el.props?.role === "combobox")!;
+        expect(triggerStepped.props["aria-activedescendant"]).toBe(
+            "wf-opt-better-chat-highlightIntensity-opt-2"
+        );
+
+        triggerStepped.props.onKeyDown({ key: "Enter", preventDefault: vi.fn() });
+        expect(onChange).toHaveBeenCalledWith("bold");
+
+        const afterSelectNodes = flattenElements(renderSelect());
+        expect(afterSelectNodes.some(el => el.props?.role === "listbox")).toBe(false);
+
+        // Escape closes without firing onChange again and stops propagation to panel Escape handler
+        afterSelectNodes.find(el => el.props?.role === "combobox")!.props.onClick({ currentTarget: null });
+        const reopenedNodes = flattenElements(renderSelect());
+        expect(reopenedNodes.some(el => el.props?.role === "listbox")).toBe(true);
+        const stopProp = vi.fn();
+        reopenedNodes
+            .find(el => el.props?.role === "combobox")!
+            .props.onKeyDown({ key: "Escape", preventDefault: vi.fn(), stopPropagation: stopProp });
+        expect(stopProp).toHaveBeenCalled();
+        expect(flattenElements(renderSelect()).some(el => el.props?.role === "listbox")).toBe(false);
+        expect(onChange).toHaveBeenCalledTimes(1);
+
+        const disabledNodes = flattenElements(renderSelect(true));
+        disabledNodes.find(el => el.props?.role === "combobox")!.props.onClick({ currentTarget: null });
+        expect(flattenElements(renderSelect(true)).some(el => el.props?.role === "listbox")).toBe(false);
+    });
+
+    it("stops retrying failed Rewind stats fetch and renders an explicit Retry button", async () => {
+        const calls: string[] = [];
+        const resolveRpc = (id: number, response: Record<string, unknown>) => {
+            const fn = (globalThis as Record<PropertyKey, unknown>)[Symbol.for("whatsforge.rpc.resolve")] as
+                | ((reqId: number, res: Record<string, unknown>) => void)
+                | undefined;
+            fn?.(id, response);
+        };
+        vi.stubGlobal("window", {
+            __d: () => undefined,
+            require: (name: string) =>
+                name === "react"
+                    ? {
+                          createElement: (type: unknown, props: any, ...children: unknown[]) => ({
+                              type,
+                              props,
+                              children
+                          })
+                      }
+                    : undefined
+        });
+        const { install } = await import("../src/modules/registry");
+        install();
+        (window as unknown as { __d: (id: string, deps: unknown[], fn: () => void) => void }).__d(
+            "react",
+            [],
+            () => undefined
+        );
+        (globalThis as Record<string, unknown>).__whatsforge_rewind_rpc = (raw: string) => {
+            const parsed = JSON.parse(raw) as { reqId: number; op: string };
+            calls.push(parsed.op);
+            queueMicrotask(() => {
+                resolveRpc(parsed.reqId, { ok: false, error: "Vault offline" });
+            });
+        };
+
+        const { RewindStorageSection, resetRewindStorageUiState } = await import(
+            "../src/ui/panel/views/RewindStorageSection"
+        );
+        resetRewindStorageUiState();
+        let renders = 0;
+        let lastTree: unknown;
+        const onUpdate = () => {
+            renders += 1;
+            if (renders < 10) {
+                lastTree = RewindStorageSection(onUpdate);
+            }
+        };
+        lastTree = RewindStorageSection(onUpdate);
+        await vi.waitFor(() => {
+            expect(renders).toBeGreaterThanOrEqual(1);
+        });
+        await new Promise(r => setTimeout(r, 20));
+        expect(calls.filter(c => c === "stats")).toHaveLength(1);
+        const buttons = flattenElements(lastTree).filter(el => el.type === "button");
+        expect(buttons.some(b => b.children.join("") === "Retry")).toBe(true);
     });
 });

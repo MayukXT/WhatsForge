@@ -22,6 +22,7 @@ fn main() {
     let stamp = repo.join("packages/core/dist/build-id.txt");
     let stamped_build_id = verify_core(&core, &stamp);
     generate_preloaded_plugins(&repo, &out, &stamped_build_id);
+    generate_discord_app(&repo, &out, &stamped_build_id);
 
     let logo = repo.join("assets/icons/whatsforge-128.png");
     let icon = repo.join("assets/icons/whatsforge.ico");
@@ -79,6 +80,65 @@ fn verify_core(core: &Path, stamp: &Path) -> String {
     println!("cargo:rustc-env=WF_CORE_PATH={}", core.display());
     println!("cargo:rustc-env=WF_CORE_BUILD_ID={stamped}");
     stamped
+}
+
+fn generate_discord_app(repo: &Path, out: &Path, salt_seed: &str) {
+    println!("cargo:rerun-if-env-changed=WF_DISCORD_APP_ID");
+    let secret_file = repo.join("kb/ops/discord-app-id");
+    println!("cargo:rerun-if-changed={}", secret_file.display());
+
+    let from_env = env::var("WF_DISCORD_APP_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let from_file = fs::read_to_string(&secret_file).ok().and_then(|raw| {
+        raw.lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(ToString::to_string)
+    });
+    let chosen = from_env.or(from_file).filter(|id| {
+        (17..=22).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit())
+    });
+
+    let dest = out.join("discord_app.rs");
+    let Some(app_id) = chosen else {
+        fs::write(
+            &dest,
+            "pub fn default_client_id() -> Option<String> {\n    None\n}\n",
+        )
+        .unwrap();
+        return;
+    };
+
+    // Derive a deterministic build-time XOR key so no raw ASCII digit string for
+    // the Client ID lives in source or plain `strings` scans of the binary.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in salt_seed.as_bytes().iter().chain(app_id.as_bytes()) {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let key_bytes = hash.to_le_bytes();
+    let masked: Vec<u8> = app_id
+        .as_bytes()
+        .iter()
+        .enumerate()
+        .map(|(i, b)| b ^ key_bytes[i % key_bytes.len()] ^ ((i as u8).wrapping_mul(37).wrapping_add(0x5A)))
+        .collect();
+
+    let code = format!(
+        "const MASK_KEY: [u8; 8] = {key_bytes:?};\n\
+         const MASKED_APP_ID: &[u8] = &{masked:?};\n\
+         pub fn default_client_id() -> Option<String> {{\n\
+             let bytes: Vec<u8> = MASKED_APP_ID\n\
+                 .iter()\n\
+                 .enumerate()\n\
+                 .map(|(i, b)| b ^ MASK_KEY[i % MASK_KEY.len()] ^ ((i as u8).wrapping_mul(37).wrapping_add(0x5A)))\n\
+                 .collect();\n\
+             String::from_utf8(bytes).ok()\n\
+         }}\n"
+    );
+    fs::write(&dest, code).unwrap();
 }
 
 fn generate_preloaded_plugins(repo: &Path, out: &Path, expected_build_id: &str) {

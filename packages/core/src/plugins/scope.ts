@@ -38,14 +38,15 @@ function jidOf(subject: unknown): string | undefined {
     if (!subject || typeof subject !== "object") return undefined;
 
     const record = subject as Record<string, unknown>;
-    const id = record.id ?? record.jid ?? record.chatId;
-    if (typeof id === "string") return id;
-    if (id && typeof id === "object") {
-        const wid = id as Record<string, unknown>;
-        if (typeof wid._serialized === "string") return wid._serialized;
-        if (typeof wid.user === "string" && typeof wid.server === "string")
-            return `${wid.user}@${wid.server}`;
-    }
+    const remote = jidOf(record.remote);
+    if (remote) return remote;
+    if (typeof record._serialized === "string") return record._serialized;
+    if (typeof record.user === "string" && typeof record.server === "string")
+        return `${record.user}@${record.server}`;
+
+    const nested = record.chat ?? record.chatId ?? record.jid ?? record.id;
+    if (typeof nested === "string") return nested;
+    if (nested && typeof nested === "object") return jidOf(nested);
     return undefined;
 }
 

@@ -56,7 +56,13 @@ function emit(level: LogLevel, scope: string, args: unknown[]) {
         message: args.map(printable).join(" ").slice(0, 320)
     });
     if (history.length > LOG_HISTORY_LIMIT) history.splice(0, history.length - LOG_HISTORY_LIMIT);
-    for (const listener of listeners) listener();
+    for (const listener of [...listeners]) {
+        try {
+            listener();
+        } catch {
+            // Keep UI log subscribers isolated from application execution.
+        }
+    }
 
     // Console access goes through a saved reference: plugins and WhatsApp both
     // touch console, and a broken console must not take core down with it.

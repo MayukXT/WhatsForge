@@ -187,4 +187,159 @@ describe("disk-backed plugin loader", () => {
 
         resetDiskPluginState();
     });
+
+    it("restarts an already-enabled plugin when syncDiskPlugins hot-reloads a changed definition", async () => {
+        const storage = new Map<string, string>();
+        vi.stubGlobal("localStorage", {
+            getItem: (k: string) => storage.get(k) ?? null,
+            setItem: (k: string, v: string) => storage.set(k, v),
+            removeItem: (k: string) => storage.delete(k)
+        });
+        vi.stubGlobal("window", {
+            localStorage: globalThis.localStorage,
+            __d: () => undefined
+        });
+
+        const lifecycle: string[] = [];
+        const makeFactory =
+            (tag: string) =>
+            (_api: unknown, definePlugin: (d: unknown) => unknown) =>
+            (_r: unknown, m: { exports: unknown }) => {
+                m.exports = definePlugin({
+                    id: "hot-plugin",
+                    name: "Hot Plugin",
+                    description: tag,
+                    authors: ["WhatsForge"],
+                    version: tag === "v1" ? "1.0.0" : "1.0.1",
+                    category: "productivity",
+                    permissions: ["ui"],
+                    enabledByDefault: true,
+                    start() {
+                        lifecycle.push(`start:${tag}`);
+                    },
+                    stop() {
+                        lifecycle.push(`stop:${tag}`);
+                    }
+                });
+            };
+        const g = globalThis as Record<PropertyKey, unknown>;
+        g[Symbol.for("whatsforge.disk_plugins_managed")] = true;
+        g[Symbol.for("whatsforge.disk_plugins_factories")] = { "hot-plugin": makeFactory("v1") };
+        g[Symbol.for("whatsforge.disk_plugins")] = [
+            { folder: "hot-plugin", origin: "builtin", hash: "v1", entry: "index.js" }
+        ];
+
+        const { initPlugins, isRunning, resetDiskPluginState, syncDiskPlugins } = await import(
+            "../src/plugins"
+        );
+        initPlugins();
+
+        expect(isRunning("hot-plugin")).toBe(true);
+        expect(lifecycle).toEqual(["start:v1"]);
+
+        // Push a changed hash while already running: reconcile must start the new definition.
+        (g[Symbol.for("whatsforge.disk_plugins_factories")] as Record<string, unknown>)["hot-plugin"] =
+            makeFactory("v2");
+
+        syncDiskPlugins([{ folder: "hot-plugin", origin: "builtin", hash: "v2", entry: "index.js" }]);
+
+        expect(isRunning("hot-plugin")).toBe(true);
+        expect(lifecycle).toEqual(["start:v1", "stop:v1", "start:v2"]);
+
+        resetDiskPluginState();
+    });
+
+    it("restarts running dependents after their dependency hot-reloads", async () => {
+        const storage = new Map<string, string>();
+        vi.stubGlobal("localStorage", {
+            getItem: (k: string) => storage.get(k) ?? null,
+            setItem: (k: string, v: string) => storage.set(k, v),
+            removeItem: (k: string) => storage.delete(k)
+        });
+        vi.stubGlobal("window", {
+            localStorage: globalThis.localStorage,
+            __d: () => undefined
+        });
+
+        const lifecycle: string[] = [];
+        const baseFactory =
+            (tag: string) =>
+            (_api: unknown, definePlugin: (d: unknown) => unknown) =>
+            (_r: unknown, m: { exports: unknown }) => {
+                m.exports = definePlugin({
+                    id: "dep-base",
+                    name: "Base",
+                    description: tag,
+                    authors: ["WhatsForge"],
+                    version: "1.0.0",
+                    category: "utility",
+                    permissions: ["ui"],
+                    enabledByDefault: true,
+                    start() {
+                        lifecycle.push(`base:start:${tag}`);
+                    },
+                    stop() {
+                        lifecycle.push(`base:stop:${tag}`);
+                    }
+                });
+            };
+        const childFactory =
+            (_api: unknown, definePlugin: (d: unknown) => unknown) =>
+            (_r: unknown, m: { exports: unknown }) => {
+                m.exports = definePlugin({
+                    id: "dep-child",
+                    name: "Child",
+                    description: "depends on dep-base",
+                    authors: ["WhatsForge"],
+                    version: "1.0.0",
+                    category: "utility",
+                    permissions: ["ui"],
+                    enabledByDefault: true,
+                    dependencies: ["dep-base"],
+                    start() {
+                        lifecycle.push("child:start");
+                    },
+                    stop() {
+                        lifecycle.push("child:stop");
+                    }
+                });
+            };
+
+        const g = globalThis as Record<PropertyKey, unknown>;
+        g[Symbol.for("whatsforge.disk_plugins_managed")] = true;
+        g[Symbol.for("whatsforge.disk_plugins_factories")] = {
+            "dep-base": baseFactory("v1"),
+            "dep-child": childFactory
+        };
+        g[Symbol.for("whatsforge.disk_plugins")] = [
+            { folder: "dep-base", origin: "builtin", hash: "v1", entry: "index.js" },
+            { folder: "dep-child", origin: "builtin", hash: "c1", entry: "index.js" }
+        ];
+
+        const { initPlugins, isRunning, resetDiskPluginState, syncDiskPlugins } = await import(
+            "../src/plugins"
+        );
+        initPlugins();
+        expect(isRunning("dep-base")).toBe(true);
+        expect(isRunning("dep-child")).toBe(true);
+
+        (g[Symbol.for("whatsforge.disk_plugins_factories")] as Record<string, unknown>)["dep-base"] =
+            baseFactory("v2");
+        syncDiskPlugins([
+            { folder: "dep-base", origin: "builtin", hash: "v2", entry: "index.js" },
+            { folder: "dep-child", origin: "builtin", hash: "c1", entry: "index.js" }
+        ]);
+
+        expect(isRunning("dep-base")).toBe(true);
+        expect(isRunning("dep-child")).toBe(true);
+        expect(lifecycle).toEqual([
+            "base:start:v1",
+            "child:start",
+            "child:stop",
+            "base:stop:v1",
+            "base:start:v2",
+            "child:start"
+        ]);
+        resetDiskPluginState();
+    });
 });

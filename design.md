@@ -235,11 +235,14 @@ settings rows:
   `#8f959a` hints, right-aligned `flex-shrink: 0` controls, and responsive
   stacking on narrow viewports for multi-control rows while keeping switches
   aligned on the right.
-- **Elevated embedded controls.** Text inputs, number inputs, selects, and
-  search fields inside `--wf-surface` (`#1b1e20`) tiles use
-  `background: var(--wf-surface-raised)` (`#24282a`),
+- **Elevated embedded controls.** Text inputs, number inputs, custom dark
+  select popovers (`SelectControl`), and search fields inside `--wf-surface`
+  (`#1b1e20`) tiles use `background: var(--wf-surface-raised)` (`#24282a`),
   `border: 1px solid var(--wf-line-strong)`, `border-radius: 9999px` (or `25px`
-  for multi-line `<textarea>`), and `var(--wf-accent)` `:focus-visible` borders.
+  for multi-line `<textarea>` and `16px` for `.wf-select-menu`), and a single
+  clean `var(--wf-accent)` border + subtle ring on `:focus-visible` / open
+  states. Open `.wf-select-wrap.is-open` menus elevate their parent row and card
+  above neighboring controls so option lists never clip or overlap underlying copy.
 - **Active switches.** Active boolean switches use `var(--wf-accent)` track
   background with a `#111315` circular knob; inactive switches use
   `var(--wf-surface-raised)` with `1px solid var(--wf-line-strong)` and a muted
@@ -252,9 +255,10 @@ settings rows:
 ### Settings rows and fields
 
 Grouped settings outside plugins sit inside dark 25px `.wf-group-card` tiles
-containing quiet `1px solid var(--wf-line)` hairline-divided rows. Selects,
-number inputs, and text fields use raised dark surfaces with a dark native
-colour scheme so the opened option list remains readable. Sliders use the
+containing quiet `1px solid var(--wf-line)` hairline-divided rows. Custom dark
+select popovers (`SelectControl`), number inputs, and text fields use raised
+dark surfaces (`--wf-surface-raised`) and clean elevation stacking so opened
+option lists stay readable and never overlap setting text below. Sliders use the
 selected accent as a native value track; their value has a space before the
 unit (`30 days`, `12 px`). When a plugin is off, its detail options remain
 visible with their stored/default values, every control is disabled, and the

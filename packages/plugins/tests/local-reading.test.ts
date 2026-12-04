@@ -719,4 +719,69 @@ describe("Ghost reading and archive integration", () => {
         expect(f.scroller.scrollTop).toBe(1400);
         expect(f.row.querySelector(".wf-local-count")?.getAttribute("data-kind")).toBe("held");
     });
+
+    it("suppresses markPlayed/sendReadStatus/markStatusRead, honors Wid in scope, and requires msg.local for markOnSend", async () => {
+        const { inScope } = await import("../../core/src/plugins/scope");
+        expect(inScope({ _serialized: "120363@g.us" }, { scopeChats: "direct" })).toBe(false);
+        expect(inScope({ _serialized: "120363@g.us" }, { scopeChats: "groups" })).toBe(true);
+
+        const markPlayed = vi.fn();
+        const markPlayedMod = { markPlayed };
+        const sendReadStatus = vi.fn();
+        const statusBridgeMod = { sendReadStatus };
+        const markStatusRead = vi.fn();
+        const readReceiptJobMod = { markStatusRead };
+        const sendSeen = vi.fn().mockResolvedValue(undefined);
+        const listeners: Array<(m: Record<string, unknown>) => void> = [];
+        const targetChat = { id: "peer@c.us", unreadCount: 1 };
+
+        const h = domContext(ghost, {
+            manualReadReceipts: true,
+            markOnSend: true,
+            scopeChats: "all",
+            skipMuted: false
+        });
+        const origAlias = h.ctx.alias;
+        h.ctx.alias = (name: string) => {
+            if (name === "unreadActions") return { sendSeen, sendSeenDebounced: vi.fn() };
+            if (name === "chats")
+                return {
+                    ChatCollection: { get: (id: string) => (id === "peer@c.us" ? targetChat : undefined) }
+                };
+            if (name === "markPlayedAction") return markPlayedMod;
+            if (name === "statusBridge") return statusBridgeMod;
+            if (name === "readReceiptJob") return readReceiptJobMod;
+            return origAlias(name);
+        };
+        h.ctx.onMessage = (_event: string, fn: (m: Record<string, unknown>) => void) => {
+            listeners.push(fn);
+            return () => undefined;
+        };
+        h.ctx.inScope = (subject: unknown) => inScope(subject, h.ctx.settings);
+        h.start();
+        try {
+            await markPlayedMod.markPlayed({ id: { remote: { _serialized: "peer@c.us" } } });
+            await statusBridgeMod.sendReadStatus({ _serialized: "peer@c.us" }, {});
+            await readReceiptJobMod.markStatusRead({ wid: { _serialized: "peer@c.us" } });
+            expect(markPlayed).not.toHaveBeenCalled();
+            expect(sendReadStatus).not.toHaveBeenCalled();
+            expect(markStatusRead).not.toHaveBeenCalled();
+
+            // Phone-synced fromMe without msg.local === true must NOT trigger sendSeen
+            const nowSec = Math.floor(Date.now() / 1000);
+            for (const fn of listeners) {
+                fn({ id: { fromMe: true, remote: { _serialized: "peer@c.us" } }, t: nowSec });
+            }
+            expect(sendSeen).not.toHaveBeenCalled();
+
+            // Locally authored reply (msg.local === true) triggers sendSeen cleanly
+            for (const fn of listeners) {
+                fn({ id: { fromMe: true, remote: { _serialized: "peer@c.us" } }, local: true, t: nowSec });
+            }
+            await Promise.resolve();
+            expect(sendSeen).toHaveBeenCalledTimes(1);
+        } finally {
+            h.stop();
+        }
+    });
 });

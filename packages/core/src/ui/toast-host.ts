@@ -141,14 +141,23 @@ export function mountToastHost(): () => void {
     if (typeof document === "undefined") return () => undefined;
     let style = document.getElementById(STYLE_ID) as HTMLStyleElement | null;
     if (!style) {
-        style = document.createElement("style");
-        style.id = STYLE_ID;
-        style.textContent = TOAST_CSS;
-        (document.head ?? document.documentElement).append(style);
+        const styleTarget = document.head ?? document.documentElement;
+        if (styleTarget) {
+            style = document.createElement("style");
+            style.id = STYLE_ID;
+            style.textContent = TOAST_CSS;
+            styleTarget.append(style);
+        }
     }
 
     const ensureHost = (): HTMLElement | null => {
         if (!document.body) return null;
+        if (!style && (document.head ?? document.documentElement)) {
+            style = document.createElement("style");
+            style.id = STYLE_ID;
+            style.textContent = TOAST_CSS;
+            (document.head ?? document.documentElement).append(style);
+        }
         let host = document.getElementById(HOST_ID);
         if (!host) {
             host = document.createElement("div");
@@ -163,11 +172,23 @@ export function mountToastHost(): () => void {
         if (host) renderToasts(host);
     };
 
+    let onReady: (() => void) | undefined;
+    if (!document.body && typeof document.addEventListener === "function") {
+        onReady = () => {
+            onReady = undefined;
+            sync();
+        };
+        document.addEventListener("DOMContentLoaded", onReady, { once: true });
+    }
+
     unsubscribe?.();
     unsubscribe = subscribeAlerts(sync);
     sync();
 
     return () => {
+        if (onReady && typeof document.removeEventListener === "function") {
+            document.removeEventListener("DOMContentLoaded", onReady);
+        }
         unsubscribe?.();
         unsubscribe = undefined;
         document.getElementById(HOST_ID)?.remove();

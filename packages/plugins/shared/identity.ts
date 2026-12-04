@@ -4,8 +4,29 @@ import { jidOf, safeJid } from "./safety";
 
 interface LidMigrationModule {
     toLid?: (jid: unknown) => unknown;
+    toPn?: (jid: unknown) => unknown;
+    toCommonAddressingMode?: (a: unknown, b: unknown) => [unknown, unknown];
     toPhoneNumber?: (jid: unknown) => unknown;
     getCurrentLid?: (jid: unknown) => unknown;
+}
+
+interface WidFactoryModule {
+    createWid?: (jid: string) => unknown;
+}
+
+export function asWid(ctx: PluginContext, raw: unknown): unknown {
+    if (typeof raw !== "string") return raw;
+    const factory = (ctx.alias("widFactory") ?? ctx.module?.("WAWebWidFactory")) as
+        | WidFactoryModule
+        | undefined;
+    if (typeof factory?.createWid === "function") {
+        try {
+            return factory.createWid(raw) ?? raw;
+        } catch {
+            return raw;
+        }
+    }
+    return raw;
 }
 
 /** Returns all known equivalent JID forms for a contact/user (`@c.us`, `@lid`, raw user part). */
@@ -16,10 +37,23 @@ export function equivalentJids(ctx: PluginContext, raw: unknown): Set<string> {
     out.add(base);
     const mig = ctx.alias("lidMigration") as LidMigrationModule | undefined;
     if (!mig) return out;
+    const widArg = asWid(ctx, base);
     try {
-        for (const fn of [mig.toLid, mig.toPhoneNumber, mig.getCurrentLid]) {
+        for (const fn of [mig.toLid, mig.toPn, mig.toPhoneNumber, mig.getCurrentLid]) {
             if (typeof fn !== "function") continue;
-            const mapped = jidOf(fn(base));
+            let mapped = "";
+            try {
+                mapped = jidOf(fn(widArg));
+            } catch {
+                // Ignore Wid invocation mismatch and try string fallback below.
+            }
+            if (!mapped && widArg !== base) {
+                try {
+                    mapped = jidOf(fn(base));
+                } catch {
+                    // Ignore private addressing conversion mismatches.
+                }
+            }
             if (mapped) out.add(mapped);
         }
     } catch {
@@ -59,10 +93,14 @@ export function safeChatTitle(title: string): string {
 /** Returns all known PN/LID JIDs belonging to the signed-in account. */
 export function currentUserJids(ctx: PluginContext): Set<string> {
     const ids = new Set<string>();
-    const me = ctx.module("WAWebUserPrefsMeUser") as
-        | { getMeUser?: () => unknown; getMaybeMeLidUser?: () => unknown }
+    const me = (ctx.alias("meUser") ?? ctx.module("WAWebUserPrefsMeUser")) as
+        | {
+              getMaybeMePnUser?: () => unknown;
+              getMaybeMeLidUser?: () => unknown;
+              getMeUser?: () => unknown;
+          }
         | undefined;
-    for (const candidate of [me?.getMeUser?.(), me?.getMaybeMeLidUser?.()]) {
+    for (const candidate of [me?.getMaybeMePnUser?.(), me?.getMaybeMeLidUser?.(), me?.getMeUser?.()]) {
         for (const jid of equivalentJids(ctx, candidate)) {
             ids.add(jid);
         }

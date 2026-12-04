@@ -1,4 +1,4 @@
-import type { PluginContext } from "@whatsforge/core";
+import { notifyHostStateChanged, type PluginContext } from "@whatsforge/core";
 import { chatMessages, createChatMessageIndex, lookupChatMessage } from "../shared/message-model";
 import { isMessageBubble, isSerializedMessageId, jidOf, serializeKey } from "../shared/safety";
 import { isVisibleElement, messageScroller } from "../shared/surfaces";
@@ -342,6 +342,7 @@ export class LocalReading {
                 this.storage.setItem(this.key, JSON.stringify({ version: 1, chats: [...this.chats] }));
             }
             this.dirty = false;
+            notifyHostStateChanged();
             return true;
         } catch {
             return false;

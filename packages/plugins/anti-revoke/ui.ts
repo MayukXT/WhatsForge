@@ -20,6 +20,7 @@ interface SwappedVersion {
 
 const swappedBubbles = new Map<string, SwappedVersion>();
 const swapAttachmentReleases = new WeakMap<HTMLElement, () => void>();
+const activeSwappedElements = new Set<HTMLElement>();
 let activeCard: { element: HTMLElement; badge: HTMLElement; release?: () => void } | null = null;
 let releaseDrawer: (() => void) | undefined;
 let activeDrawer: { element: HTMLElement; badge: HTMLElement } | null = null;
@@ -42,6 +43,7 @@ function messageSelectableText(bubble: HTMLElement): HTMLElement | null {
 function restoreBubbleSwapDom(bubble: HTMLElement): void {
     swapAttachmentReleases.get(bubble)?.();
     swapAttachmentReleases.delete(bubble);
+    activeSwappedElements.delete(bubble);
     for (const el of bubble.querySelectorAll<HTMLElement>(".wf-swapped-content")) el.remove();
     for (const el of bubble.querySelectorAll<HTMLElement>("[data-wf-swap-hidden]")) {
         delete el.dataset.wfSwapHidden;
@@ -50,25 +52,65 @@ function restoreBubbleSwapDom(bubble: HTMLElement): void {
     delete bubble.dataset.wfRewindDecorated;
 }
 
+function isSwappedArtifact(el: Element): boolean {
+    return (
+        el.classList.contains("wf-rewind-action") ||
+        el.classList.contains("wf-revealed-text") ||
+        el.classList.contains("wf-swapped-content") ||
+        isQuotedElement(el) ||
+        Boolean(el.querySelector?.(QUOTED_ANCESTOR_SELECTOR))
+    );
+}
+
+function findRecalledPlaceholderBlock(bubble: HTMLElement): HTMLElement | null {
+    const metas = bubble.querySelectorAll<HTMLElement>(
+        "[data-testid*='msg-meta'], [data-testid*='message-meta']"
+    );
+    for (const meta of metas) {
+        if (isQuotedElement(meta)) continue;
+        let cur: HTMLElement | null = meta;
+        while (cur?.parentElement && cur.parentElement !== bubble) {
+            const prev = cur.previousElementSibling;
+            if (
+                prev instanceof HTMLElement &&
+                !isSwappedArtifact(prev) &&
+                !prev.querySelector(
+                    ".wf-rewind-action, [data-testid*='msg-meta'], [data-testid*='message-meta']"
+                ) &&
+                (Boolean(prev.querySelector("svg")) || (prev.textContent?.trim().length ?? 0) > 0)
+            ) {
+                return prev;
+            }
+            cur = cur.parentElement;
+        }
+    }
+    const recalled = bubble.querySelector<HTMLElement>(
+        "[data-icon='recalled-msg'], [data-icon='recalled'], [data-testid='recalled-msg']"
+    );
+    return recalled && !isQuotedElement(recalled) ? recalled.parentElement : null;
+}
+
 function applyBubbleSwapDom(bubble: HTMLElement, swap: SwappedVersion): void {
     restoreBubbleSwapDom(bubble);
+    for (const el of bubble.querySelectorAll<HTMLElement>(".wf-revealed-text")) el.remove();
     const selectable = messageSelectableText(bubble);
+    const recalledBlock = selectable ? null : findRecalledPlaceholderBlock(bubble);
     const nativeTarget =
+        recalledBlock?.parentElement ??
         selectable?.closest<HTMLElement>(".native-body > div, div[role='row'] > div") ??
         selectable?.parentElement ??
-        bubble.querySelector<HTMLElement>(
-            "[data-icon='recalled-msg'], [data-icon='recalled'], [data-testid='recalled-msg']"
-        )?.parentElement ??
         rewindActionHost(bubble);
     if (!nativeTarget) return;
 
     const toHide =
-        selectable && nativeTarget.contains(selectable)
+        recalledBlock ??
+        (selectable && nativeTarget.contains(selectable)
             ? (selectable.parentElement ?? nativeTarget)
-            : nativeTarget;
+            : nativeTarget);
     if (
         toHide &&
         !toHide.querySelector(".wf-rewind-action") &&
+        !toHide.querySelector("[data-testid*='msg-meta'], [data-testid*='message-meta']") &&
         !toHide.querySelector(QUOTED_ANCESTOR_SELECTOR) &&
         !isQuotedElement(toHide)
     ) {
@@ -77,12 +119,7 @@ function applyBubbleSwapDom(bubble: HTMLElement, swap: SwappedVersion): void {
     } else if (nativeTarget) {
         for (const child of nativeTarget.children) {
             const el = child as HTMLElement;
-            if (
-                el.classList.contains("wf-rewind-action") ||
-                el.classList.contains("wf-revealed-text") ||
-                isQuotedElement(el) ||
-                el.querySelector?.(QUOTED_ANCESTOR_SELECTOR)
-            ) {
+            if (isSwappedArtifact(el)) {
                 continue;
             }
             if (
@@ -100,7 +137,10 @@ function applyBubbleSwapDom(bubble: HTMLElement, swap: SwappedVersion): void {
     box.className = "wf-swapped-content";
     if (swap.attachment) {
         const release = renderAttachment(box, swap.attachment);
-        if (release) swapAttachmentReleases.set(bubble, release);
+        if (release) {
+            swapAttachmentReleases.set(bubble, release);
+            activeSwappedElements.add(bubble);
+        }
     }
     if (swap.text) {
         const textEl = document.createElement("span");
@@ -132,6 +172,9 @@ function applyBubbleSwapDom(bubble: HTMLElement, swap: SwappedVersion): void {
 
 export function clearAllBubbleSwaps(): void {
     swappedBubbles.clear();
+    for (const detached of [...activeSwappedElements]) {
+        restoreBubbleSwapDom(detached);
+    }
     if (typeof document === "undefined") return;
     for (const el of document.querySelectorAll<HTMLElement>(".wf-swapped-content")) {
         const bubble = el.closest<HTMLElement>("div[data-id]");
@@ -511,6 +554,9 @@ export function hookBubbleDecorations(
         observedMain = main;
         try {
             mainObserver = new MutationObserver(records => {
+                const isOwnNode = (n: Node) =>
+                    n instanceof Element &&
+                    n.matches(".wf-rewind-action, .wf-rewind-badge, .wf-revealed-text, .wf-swapped-content");
                 for (const rec of records) {
                     const target = rec.target as Element | null;
                     if (
@@ -520,6 +566,8 @@ export function hookBubbleDecorations(
                     ) {
                         continue;
                     }
+                    const mutNodes = [...rec.addedNodes, ...rec.removedNodes];
+                    if (mutNodes.length > 0 && mutNodes.every(isOwnNode)) continue;
                     scheduleScan();
                     return;
                 }
@@ -531,6 +579,7 @@ export function hookBubbleDecorations(
     };
 
     const revealDeletedText = (bubble: HTMLElement, messageId: string) => {
+        if (swappedBubbles.has(messageId) || bubble.querySelector(".wf-swapped-content")) return;
         const token = `${messageId}:${generations.get(bubble) ?? 0}`;
         if (bubble.dataset.wfRevealPending === token || bubble.querySelector(".wf-revealed-text")) return;
         bubble.dataset.wfRevealPending = token;
@@ -540,6 +589,8 @@ export function hookBubbleDecorations(
             delete bubble.dataset.wfRevealPending;
             const revealed = rec?.currentText || rec?.originalText;
             if (
+                swappedBubbles.has(messageId) ||
+                bubble.querySelector(".wf-swapped-content") ||
                 bubbleLookupId(ctx, bubble, ram) !== messageId ||
                 ctx.settings.autoRevealDeleted !== true ||
                 !revealed ||
@@ -550,23 +601,31 @@ export function hookBubbleDecorations(
                 return;
             }
 
+            const host = rewindActionHost(bubble);
+            const revEl = document.createElement("div");
+            revEl.className = "wf-revealed-text";
+            revEl.textContent = revealed;
+            revEl.dataset.wfExpires = String(rec.updatedAt + retentionDays(ctx) * 86400_000);
+            if (host) {
+                const action = host.querySelector(".wf-rewind-action");
+                if (action && action.parentElement === host) host.insertBefore(revEl, action);
+                else host.appendChild(revEl);
+                return;
+            }
             const target =
                 messageSelectableText(bubble) ??
                 bubble.querySelector<HTMLElement>(
                     "[data-icon='recalled-msg'], [data-icon='recalled'], [data-testid='recalled-msg']"
                 )?.parentElement ??
-                rewindActionHost(bubble) ??
                 bubble.querySelector<HTMLElement>("div[role='row'] > div");
-            if (!target) return;
-            const revEl = document.createElement("div");
-            revEl.className = "wf-revealed-text";
-            revEl.textContent = revealed;
-            revEl.dataset.wfExpires = String(rec.updatedAt + retentionDays(ctx) * 86400_000);
-            target.parentElement?.appendChild(revEl);
+            target?.parentElement?.appendChild(revEl);
         });
     };
 
     const scan = () => {
+        for (const swappedEl of [...activeSwappedElements]) {
+            if (!swappedEl.isConnected) restoreBubbleSwapDom(swappedEl);
+        }
         const main = typeof document !== "undefined" ? document.querySelector("#main") : null;
         if (!main) return;
         ensureMainObserver(main);
@@ -619,14 +678,16 @@ export function hookBubbleDecorations(
                 )) {
                     stale.remove();
                 }
-                if (!isSwapped) restoreBubbleSwapDom(bubble);
+                restoreBubbleSwapDom(bubble);
                 delete bubble.dataset.wfRewindDecorated;
                 delete bubble.dataset.wfRevealPending;
                 generations.set(bubble, (generations.get(bubble) ?? 0) + 1);
             }
 
             if (bubble.dataset.wfRewindDecorated === decorationKey) {
-                if (isDeleted && ctx.settings.autoRevealDeleted === true) {
+                if (isSwapped) {
+                    for (const staleRev of bubble.querySelectorAll(".wf-revealed-text")) staleRev.remove();
+                } else if (isDeleted && ctx.settings.autoRevealDeleted === true) {
                     revealDeletedText(bubble, messageId);
                 }
                 continue;
@@ -726,7 +787,7 @@ export function hookBubbleDecorations(
             action.append(badge);
             host.append(action);
 
-            if (isDeleted && ctx.settings.autoRevealDeleted === true) {
+            if (isDeleted && !isSwapped && ctx.settings.autoRevealDeleted === true) {
                 revealDeletedText(bubble, messageId);
             }
         }
@@ -845,7 +906,7 @@ export function injectStyles(ctx: PluginContext): void {
     .wf-rewind-popover { animation: none !important; }
 }
 .wf-revealed-text {
-    margin-top: 4px;
+    margin: 4px 6px 2px;
     padding: 6px 10px;
     border-radius: 6px;
     background: color-mix(in srgb, var(--wds-cool-gray-negative, #ea4335) 12%, transparent);

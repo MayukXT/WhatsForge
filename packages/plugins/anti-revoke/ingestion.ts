@@ -1,4 +1,5 @@
 import type { PluginContext } from "@whatsforge/core";
+import { asWid } from "../shared/identity";
 import { type ChatMessageIndex, canonicalMessageId, findMessage } from "../shared/message-model";
 import { isSerializedMessageId, jidOf, serializeKey } from "../shared/safety";
 import {
@@ -44,6 +45,41 @@ export function alternateId(ctx: PluginContext, id: string): string | undefined 
     }
 }
 
+function editTimestampOf(msg: Record<string, unknown>): number {
+    const rawTs = Number(msg.latestEditSenderTimestampMs ?? msg.t ?? 0);
+    return Number.isFinite(rawTs) && rawTs > 0 ? rawTs : 0;
+}
+
+function pushEditRevision(
+    record: {
+        isEdited: boolean;
+        updatedAt: number;
+        originalText: string;
+        currentText: string;
+        revisions: { text: string; timestamp: number }[];
+    },
+    text: string,
+    editTs: number
+): void {
+    record.isEdited = true;
+    record.updatedAt = Math.max(record.updatedAt, editTs);
+    record.revisions.push({ text, timestamp: editTs });
+    if (record.revisions.length > 2) {
+        const [orig, ...rest] = record.revisions;
+        if (rest.every(r => r.timestamp > 0)) {
+            rest.sort((a, b) => a.timestamp - b.timestamp);
+            const ordered = [orig!];
+            for (const rev of rest) {
+                if (ordered.at(-1)!.text !== rev.text) ordered.push(rev);
+            }
+            record.revisions = ordered;
+        }
+    }
+    trimRevisions(record.revisions);
+    record.originalText = record.revisions[0]!.text;
+    record.currentText = record.revisions.at(-1)!.text;
+}
+
 export function sameLogicalChat(a: string, b: string, ctx: PluginContext): boolean {
     if (a === b) return true;
     try {
@@ -51,8 +87,21 @@ export function sameLogicalChat(a: string, b: string, ctx: PluginContext): boole
             | { toCommonAddressingMode?: (x: unknown, y: unknown) => [unknown, unknown] }
             | undefined;
         if (typeof lidUtils?.toCommonAddressingMode === "function") {
-            const [left, right] = lidUtils.toCommonAddressingMode(a, b);
-            return String(left) === String(right);
+            const leftWid = asWid(ctx, a);
+            const rightWid = asWid(ctx, b);
+            let pair: [unknown, unknown] | undefined;
+            try {
+                pair = lidUtils.toCommonAddressingMode(leftWid, rightWid);
+            } catch {
+                if (leftWid !== a || rightWid !== b) {
+                    pair = lidUtils.toCommonAddressingMode(a, b);
+                }
+            }
+            if (Array.isArray(pair)) {
+                const l = jidOf(pair[0]) || String(pair[0]);
+                const r = jidOf(pair[1]) || String(pair[1]);
+                return Boolean(l && l === r);
+            }
         }
     } catch {
         // Ignore private addressing conversion mismatches.
@@ -175,11 +224,7 @@ export function captureMessages(
                     }
                 }
                 if (edited && existing.currentText !== text) {
-                    existing.isEdited = true;
-                    existing.currentText = text;
-                    existing.updatedAt = Math.max(existing.updatedAt, editTs);
-                    existing.revisions.push({ text, timestamp: editTs });
-                    trimRevisions(existing.revisions);
+                    pushEditRevision(existing, text, editTs);
                     changed = true;
                     recordedNewEdit = true;
                 } else if (edited && !existing.isEdited) {
@@ -318,7 +363,6 @@ function createBatchHelpers(
         const targetId = serializeKey(msg.protocolMessageKey);
         if (!isSerializedMessageId(targetId)) return;
         const nextText = messageText(msg);
-        if (!nextText) return;
         const rawTs = Number(msg.latestEditSenderTimestampMs);
         const ts = Number.isFinite(rawTs) && rawTs > 0 ? rawTs : Date.now();
         let recorded = false;
@@ -326,12 +370,9 @@ function createBatchHelpers(
             targetId,
             existing => {
                 if (!existing || existing.isDeleted) return undefined;
+                if (!nextText && !existing.attachment && !attachmentOf(msg)) return undefined;
                 if (existing.currentText === nextText) return undefined;
-                existing.isEdited = true;
-                existing.currentText = nextText;
-                existing.updatedAt = Math.max(existing.updatedAt, ts);
-                existing.revisions.push({ text: nextText, timestamp: ts });
-                trimRevisions(existing.revisions);
+                pushEditRevision(existing, nextText, ts);
                 recorded = true;
                 return existing;
             },
@@ -378,7 +419,10 @@ function createBatchHelpers(
             }
             capture(msg, { source });
         }
-        // Apply edits and revokes in the same batch only after all originals are captured.
+        // Apply edits chronologically and revokes only after all originals are captured.
+        if (deferredEdits.length > 1) {
+            deferredEdits.sort((a, b) => editTimestampOf(a) - editTimestampOf(b));
+        }
         for (const edit of deferredEdits) recordEditProtocol(edit);
         for (const revoke of deferredRevokes) triggerRevokeForKey(revoke.protocolMessageKey, revoke);
     };
@@ -763,6 +807,10 @@ function bindNativeDbHooks(
                             editMsgs.push(rec);
                             if (rec.protocolMessageKey != null) rawKeys.push(rec.protocolMessageKey);
                         }
+                    }
+
+                    if (editMsgs.length > 1) {
+                        editMsgs.sort((a, b) => editTimestampOf(a) - editTimestampOf(b));
                     }
 
                     const missing = helpers.collectMissingKeys(rawKeys);

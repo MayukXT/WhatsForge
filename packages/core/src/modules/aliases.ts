@@ -19,6 +19,7 @@ export const ALIASES: Readonly<Record<string, string>> = {
     stream: "WAWebStreamModel",
     cmd: "WAWebCmd",
     wid: "WAWebWid",
+    widFactory: "WAWebWidFactory",
 
     // Chats
     chats: "WAWebChatCollection",
@@ -69,6 +70,11 @@ export const ALIASES: Readonly<Record<string, string>> = {
     // Read receipts. Not on `sendMessage`, which is where the obvious guess puts
     // them — sendSeen / sendSeenDebounced / markSeen / markUnread all live here.
     unreadActions: "WAWebUpdateUnreadChatAction",
+    markPlayedAction: "WAWebMarkPlayedMsgAction",
+    playedReceiptJob: "WAWebSendPlayedReceiptJob",
+    statusBridge: "WAWebContactStatusBridge",
+    readReceiptJob: "WAWebSendReadReceiptJob",
+    exportChatGating: "WAWebExportChatGatingUtils",
 
     // UI. WhatsApp's own React and the design-system components core renders
     // with; see packages/core/src/ui/. These may export the component directly

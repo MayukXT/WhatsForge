@@ -9,10 +9,14 @@ import discovered from "virtual:whatsforge-plugins";
 import { log } from "../log";
 import { settingsStore } from "../state/settings";
 import { initDiskPlugins, isDiskPluginsManaged } from "./disk";
-import { all, isEnabled, optionsChanged, register, start, stop, stopAll } from "./manager";
+import { all, isEnabled, isRunning, optionsChanged, register, start, stop, stopAll } from "./manager";
+import type { PluginDef } from "./types";
 
 let subscribed = false;
-let previous = new Map<string, { enabled: boolean; options: Record<string, unknown> }>();
+let previous = new Map<
+    string,
+    { enabled: boolean; wasRunning: boolean; options: Record<string, unknown>; def: PluginDef }
+>();
 
 function reconcile(): void {
     const master = settingsStore.getGeneral().enabled;
@@ -21,6 +25,8 @@ function reconcile(): void {
             def.id,
             {
                 enabled: master && isEnabled(def.id),
+                wasRunning: isRunning(def.id),
+                def,
                 options: JSON.parse(JSON.stringify(settingsStore.getPluginOptions(def.id))) as Record<
                     string,
                     unknown
@@ -40,7 +46,7 @@ function reconcile(): void {
     for (const [id, state] of next) {
         if (!state.enabled) continue;
         const old = before.get(id);
-        if (!old?.enabled) start(id);
+        if (!old?.enabled || old.def !== state.def || (old.wasRunning && !isRunning(id))) start(id);
         else {
             const keys = new Set([...Object.keys(old.options), ...Object.keys(state.options)]);
             const changed = [...keys].filter(

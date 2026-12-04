@@ -74,7 +74,7 @@ enum Wake {
     Step(&'static str, &'static str, String),
     Failed(String),
     Installed { restart: Restart },
-    Removed,
+    Removed(install::DeferredCleanup),
     Restarted(Result<(), String>),
     /// Start/quit/restart driven from the manage page, which stays on the page.
     WaDone(Result<(), String>),
@@ -108,6 +108,7 @@ struct App {
     /// Set while a start/quit/restart from the manage page is in flight, so the
     /// row can say so instead of looking like nothing happened.
     wa_busy: Option<&'static str>,
+    pending_cleanup: Option<install::DeferredCleanup>,
 }
 
 impl App {
@@ -142,6 +143,7 @@ impl App {
             installed,
             wa,
             wa_busy: None,
+            pending_cleanup: None,
         }
     }
 
@@ -404,6 +406,9 @@ fn show(start: Start) -> anyhow::Result<()> {
                 }
             }
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                if let Some(cleanup) = app.pending_cleanup.take() {
+                    install::schedule_deferred_cleanup(cleanup);
+                }
                 *control_flow = ControlFlow::Exit;
             }
             Event::UserEvent(Wake::Action(action, value)) => {
@@ -434,7 +439,12 @@ fn show(start: Start) -> anyhow::Result<()> {
                         let _ = webview.evaluate_script(&format!("window.wfLogo('{LOGO}')"));
                         push(&app);
                     }
-                    "close" => *control_flow = ControlFlow::Exit,
+                    "close" => {
+                        if let Some(cleanup) = app.pending_cleanup.take() {
+                            install::schedule_deferred_cleanup(cleanup);
+                        }
+                        *control_flow = ControlFlow::Exit;
+                    }
                     "drag" => {
                         let _ = window.drag_window();
                     }
@@ -588,12 +598,8 @@ fn show(start: Start) -> anyhow::Result<()> {
                     "Where should WhatsForge go?",
                     &app.dir,
                 );
-                if let Some(mut dir) = picked {
-                    // Picking "Programs" should not scatter our files across it.
-                    if dir.file_name().is_some_and(|n| n != "WhatsForge") {
-                        dir = dir.join("WhatsForge");
-                    }
-                    app.dir = dir;
+                if let Some(dir) = picked {
+                    app.dir = normalize_picked_dir(dir);
                     push(&app);
                 }
             }
@@ -661,7 +667,8 @@ fn show(start: Start) -> anyhow::Result<()> {
                 };
                 push(&app);
             }
-            Event::UserEvent(Wake::Removed) => {
+            Event::UserEvent(Wake::Removed(cleanup)) => {
+                app.pending_cleanup = Some(cleanup);
                 app.refresh();
                 app.done_title = "WhatsForge has been removed".into();
                 app.done_lede = "Restart WhatsApp once to drop the last of it.".into();
@@ -729,13 +736,23 @@ fn spawn_install(
             let exe = paths::exe_in(&dir);
             match win::run_elevated(&exe, "--apply-hook") {
                 Elevation::Done => step("hook", "ok", "granted"),
-                Elevation::Cancelled => fail!(
-                    "hook",
-                    "Windows did not allow the change. WhatsForge needs your permission once so \
-                     WhatsApp will accept plugins — nothing else uses it."
-                        .to_string()
-                ),
-                Elevation::Failed(why) => fail!("hook", why),
+                Elevation::Cancelled => {
+                    if paths::installed_dir().as_deref() == Some(dir.as_path()) && paths::exe_in(&dir).is_file() {
+                        let _ = install::start_loader(&dir);
+                    }
+                    fail!(
+                        "hook",
+                        "Windows did not allow the change. WhatsForge needs your permission once so \
+                         WhatsApp will accept plugins — nothing else uses it."
+                            .to_string()
+                    );
+                }
+                Elevation::Failed(why) => {
+                    if paths::installed_dir().as_deref() == Some(dir.as_path()) && paths::exe_in(&dir).is_file() {
+                        let _ = install::start_loader(&dir);
+                    }
+                    fail!("hook", why);
+                }
             }
         }
 
@@ -798,18 +815,56 @@ fn spawn_remove(proxy: EventLoopProxy<Wake>, dir: PathBuf) {
             }
             Elevation::Failed(why) => {
                 step("hook", "bad", "");
+                if paths::exe_in(&dir).is_file() {
+                    let _ = install::start_loader(&dir);
+                }
                 let _ = proxy.send_event(Wake::Failed(why));
                 return;
             }
         }
 
         step("files", "busy", "");
-        if let Err(err) = install::uninstall(&dir, false) {
-            step("files", "bad", "");
-            let _ = proxy.send_event(Wake::Failed(format!("{err:#}")));
-            return;
+        match install::uninstall_deferred(&dir, false) {
+            Ok(deferred) => {
+                step("files", "ok", "");
+                let _ = proxy.send_event(Wake::Removed(deferred));
+            }
+            Err(err) => {
+                step("files", "bad", "");
+                if paths::exe_in(&dir).is_file() {
+                    let _ = install::start_loader(&dir);
+                }
+                let _ = proxy.send_event(Wake::Failed(format!("{err:#}")));
+            }
         }
-        step("files", "ok", "");
-        let _ = proxy.send_event(Wake::Removed);
     });
+}
+
+fn normalize_picked_dir(mut dir: std::path::PathBuf) -> std::path::PathBuf {
+    if dir.file_name() != Some(std::ffi::OsStr::new("WhatsForge")) {
+        dir = dir.join("WhatsForge");
+    }
+    dir
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_picked_dir;
+    use std::path::PathBuf;
+
+    #[test]
+    fn normalize_picked_dir_handles_drive_roots_and_named_dirs() {
+        assert_eq!(
+            normalize_picked_dir(PathBuf::from(r"D:\")),
+            PathBuf::from(r"D:\WhatsForge")
+        );
+        assert_eq!(
+            normalize_picked_dir(PathBuf::from(r"D:\Programs")),
+            PathBuf::from(r"D:\Programs\WhatsForge")
+        );
+        assert_eq!(
+            normalize_picked_dir(PathBuf::from(r"D:\Programs\WhatsForge")),
+            PathBuf::from(r"D:\Programs\WhatsForge")
+        );
+    }
 }

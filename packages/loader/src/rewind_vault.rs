@@ -18,6 +18,10 @@ use serde_json::{json, Value};
 
 use crate::{sha256, state};
 
+const MAX_ARCHIVE_JSONL_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_ARCHIVE_MEDIA_FILES: u32 = 100_000;
+const MAX_ARCHIVE_MEDIA_BYTES: u64 = 512 * 1024 * 1024;
+
 pub const DEFAULT_LIMIT_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8 GB
 pub const DEFAULT_NORMAL_MEDIA_DAYS: u64 = 3;
 const ARCHIVE_MAGIC_FULL: &[u8] = b"WFRW0001\n";
@@ -244,11 +248,42 @@ fn rev_text(v: &Value) -> &str {
     v.get("text").and_then(Value::as_str).unwrap_or("")
 }
 
+fn rev_ts(v: &Value) -> u64 {
+    v.get("timestamp").and_then(Value::as_u64).unwrap_or(0)
+}
+
+fn is_ordered_subsequence(haystack: &[Value], needle: &[Value]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    let mut hi = 0usize;
+    for n in needle {
+        let nt = rev_text(n);
+        let nts = rev_ts(n);
+        let mut found = false;
+        while hi < haystack.len() {
+            let h = &haystack[hi];
+            hi += 1;
+            if rev_text(h) == nt && (nts == 0 || rev_ts(h) == 0 || rev_ts(h) == nts) {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
 fn merge_revision_arrays(existing: &[Value], incoming: &[Value], incoming_edited: bool) -> Vec<Value> {
     if existing.is_empty() {
         return incoming.to_vec();
     }
-    if incoming.is_empty() {
+    if incoming.is_empty() || is_ordered_subsequence(existing, incoming) {
         return existing.to_vec();
     }
     let mut overlap = 0;
@@ -272,6 +307,19 @@ fn merge_revision_arrays(existing: &[Value], incoming: &[Value], incoming_edited
         if merged.last().is_none_or(|last| rev_text(last) != rev_text(rev)) {
             merged.push(rev.clone());
         }
+    }
+    if merged.len() > 2 && merged[1..].iter().all(|r| rev_ts(r) > 0) {
+        merged[1..].sort_by_key(rev_ts);
+        let mut deduped: Vec<Value> = Vec::with_capacity(merged.len());
+        for rev in merged {
+            if deduped
+                .last()
+                .is_none_or(|last| rev_text(last) != rev_text(&rev))
+            {
+                deduped.push(rev);
+            }
+        }
+        return deduped;
     }
     merged
 }
@@ -422,6 +470,63 @@ impl RewindVault {
         }
     }
 
+    fn count_media_refs(inner: &VaultInner) -> HashMap<String, usize> {
+        let mut refs = HashMap::new();
+        for r in inner.records.values() {
+            if let Some(h) = record_media_hash(r) {
+                *refs.entry(h.to_string()).or_insert(0) += 1;
+            }
+        }
+        refs
+    }
+
+    fn strip_media_until_limit(
+        &self,
+        inner: &mut VaultInner,
+        limit: u64,
+        include_protected: bool,
+    ) -> Result<()> {
+        let mut hash_refs = Self::count_media_refs(inner);
+        let mut est_used = self.compute_stats_locked(inner).used_bytes;
+        let mut media_ids: Vec<(u64, String)> = inner
+            .records
+            .iter()
+            .filter(|(_, r)| (include_protected || !is_protected(r)) && record_media_hash(r).is_some())
+            .map(|(id, r)| (r.get("updatedAt").and_then(Value::as_u64).unwrap_or(0), id.clone()))
+            .collect();
+        media_ids.sort_by_key(|a| a.0);
+
+        let mut modified = false;
+        for (_, id) in media_ids {
+            if est_used <= limit {
+                break;
+            }
+            let Some(rec) = inner.records.get_mut(&id) else {
+                continue;
+            };
+            let hash_opt = record_media_hash(rec).map(str::to_string);
+            if clear_media_hash(rec) {
+                modified = true;
+                if let Some(hash) = hash_opt {
+                    if let Some(count) = hash_refs.get_mut(&hash) {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            let blob_bytes = fs::metadata(self.media_dir().join(&hash))
+                                .map(|m| m.len())
+                                .unwrap_or(0);
+                            est_used = est_used.saturating_sub(blob_bytes);
+                        }
+                    }
+                }
+            }
+        }
+        if modified {
+            self.rewrite_records(inner)?;
+            self.prune_unreferenced_media(inner);
+        }
+        Ok(())
+    }
+
     fn run_cleanup(&self, inner: &mut VaultInner, now: u64) -> Result<()> {
         inner.last_cleanup_ms = now;
         let mut modified = false;
@@ -446,33 +551,12 @@ impl RewindVault {
         }
 
         let limit = inner.config.limit_bytes;
-        if limit == 0 {
-            return Ok(());
-        }
-        if self.compute_stats_locked(inner).used_bytes <= limit {
+        if limit == 0 || self.compute_stats_locked(inner).used_bytes <= limit {
             return Ok(());
         }
 
         // Tier 2: Drop remaining non-protected media (oldest first), then non-protected rows.
-        let mut normal_media_ids: Vec<(u64, String)> = inner
-            .records
-            .iter()
-            .filter(|(_, r)| !is_protected(r) && record_media_hash(r).is_some())
-            .map(|(id, r)| (r.get("updatedAt").and_then(Value::as_u64).unwrap_or(0), id.clone()))
-            .collect();
-        normal_media_ids.sort_by_key(|a| a.0);
-
-        for (_, id) in normal_media_ids {
-            if let Some(rec) = inner.records.get_mut(&id) {
-                if clear_media_hash(rec) {
-                    modified = true;
-                }
-            }
-        }
-        if modified {
-            self.rewrite_records(inner)?;
-            self.prune_unreferenced_media(inner);
-        }
+        self.strip_media_until_limit(inner, limit, false)?;
         if self.compute_stats_locked(inner).used_bytes <= limit {
             return Ok(());
         }
@@ -484,17 +568,20 @@ impl RewindVault {
             .map(|(id, r)| (r.get("updatedAt").and_then(Value::as_u64).unwrap_or(0), id.clone()))
             .collect();
         normal_ids.sort_by_key(|a| a.0);
+        let mut rows_modified = false;
         for (_, id) in normal_ids {
             inner.records.remove(&id);
-            modified = true;
+            rows_modified = true;
             if inner.records.len().is_multiple_of(16) {
                 self.rewrite_records(inner)?;
+                rows_modified = false;
                 if self.compute_stats_locked(inner).used_bytes <= limit {
+                    self.prune_unreferenced_media(inner);
                     return Ok(());
                 }
             }
         }
-        if modified {
+        if rows_modified {
             self.rewrite_records(inner)?;
             self.prune_unreferenced_media(inner);
         }
@@ -502,14 +589,51 @@ impl RewindVault {
             return Ok(());
         }
 
-        // Only if the user explicitly turned OFF protection: trim oldest protected media, then rows.
+        // Only if the user explicitly turned OFF protection: trim oldest protected media first, then rows.
+        self.strip_media_until_limit(inner, limit, true)?;
+        if self.compute_stats_locked(inner).used_bytes <= limit {
+            return Ok(());
+        }
+
+        let mut prot_hash_refs = Self::count_media_refs(inner);
         let mut protected_ids: Vec<(u64, String)> = inner
             .records
             .iter()
             .map(|(id, r)| (r.get("updatedAt").and_then(Value::as_u64).unwrap_or(0), id.clone()))
             .collect();
         protected_ids.sort_by_key(|a| a.0);
-        for (_, id) in protected_ids {
+        let mut row_est_used = self.compute_stats_locked(inner).used_bytes;
+        let mut dropped_any = false;
+        let mut remaining_after_batch = Vec::new();
+        for (ts, id) in protected_ids {
+            if row_est_used <= limit {
+                remaining_after_batch.push((ts, id));
+                continue;
+            }
+            if let Some(removed) = inner.records.remove(&id) {
+                dropped_any = true;
+                let line_len = serde_json::to_string(&removed)
+                    .map(|s| s.len() as u64 + 1)
+                    .unwrap_or(0);
+                row_est_used = row_est_used.saturating_sub(line_len);
+                if let Some(hash) = record_media_hash(&removed) {
+                    if let Some(count) = prot_hash_refs.get_mut(hash) {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            let blob_bytes = fs::metadata(self.media_dir().join(hash))
+                                .map(|m| m.len())
+                                .unwrap_or(0);
+                            row_est_used = row_est_used.saturating_sub(blob_bytes);
+                        }
+                    }
+                }
+            }
+        }
+        if dropped_any {
+            self.rewrite_records(inner)?;
+            self.prune_unreferenced_media(inner);
+        }
+        for (_, id) in remaining_after_batch {
             if self.compute_stats_locked(inner).used_bytes <= limit {
                 break;
             }
@@ -586,33 +710,58 @@ impl RewindVault {
             return Ok(self.compute_stats_locked(&inner));
         }
 
-        let mut lines = String::new();
-        let mut written = 0usize;
-        for payload in items {
-            if payload.get("id").and_then(Value::as_str).is_none() {
-                continue;
+        let prev_appended_lines = inner.appended_lines;
+        let mut undo: Vec<(String, Option<Value>)> = Vec::new();
+        let mut touched: HashSet<String> = HashSet::new();
+
+        let result: Result<VaultStats> = (|| {
+            let mut lines = String::new();
+            let mut written = 0usize;
+            for payload in items {
+                let Some(id) = payload.get("id").and_then(Value::as_str).map(str::to_string) else {
+                    continue;
+                };
+                if touched.insert(id.clone()) {
+                    let prev = inner.records.get(&id).cloned();
+                    undo.push((id, prev));
+                }
+                let merged = self.insert_payload_locked(&mut inner, payload)?;
+                if let Ok(line) = serde_json::to_string(&merged) {
+                    lines.push_str(&line);
+                    lines.push('\n');
+                    written += 1;
+                }
             }
-            let merged = self.insert_payload_locked(&mut inner, payload)?;
-            if let Ok(line) = serde_json::to_string(&merged) {
-                lines.push_str(&line);
-                lines.push('\n');
-                written += 1;
+            if written > 0 {
+                inner.appended_lines += written;
+                if inner.appended_lines > inner.records.len().saturating_add(500).max(1000) {
+                    self.rewrite_records(&mut inner)?;
+                } else {
+                    let mut file = OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(self.records_path())?;
+                    file.write_all(lines.as_bytes())?;
+                }
             }
+            self.run_cleanup(&mut inner, now_ms())?;
+            Ok(self.compute_stats_locked(&inner))
+        })();
+
+        if result.is_err() {
+            for (id, prev) in undo.into_iter().rev() {
+                match prev {
+                    Some(v) => {
+                        inner.records.insert(id, v);
+                    }
+                    None => {
+                        inner.records.remove(&id);
+                    }
+                }
+            }
+            inner.appended_lines = prev_appended_lines;
         }
-        if written > 0 {
-            inner.appended_lines += written;
-            if inner.appended_lines > inner.records.len().saturating_add(500).max(1000) {
-                self.rewrite_records(&mut inner)?;
-            } else {
-                let mut file = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(self.records_path())?;
-                file.write_all(lines.as_bytes())?;
-            }
-        }
-        self.run_cleanup(&mut inner, now_ms())?;
-        Ok(self.compute_stats_locked(&inner))
+        result
     }
 
     pub fn list_protected(&self) -> Result<Vec<Value>> {
@@ -685,67 +834,93 @@ impl RewindVault {
     pub fn export_archive(&self, dest: &Path, include_media: bool) -> Result<Value> {
         let mut inner = self.inner.lock().unwrap();
         self.ensure_loaded(&mut inner)?;
+        let tmp_dest = state::unique_temp_path(dest);
         let mut writer = BufWriter::new(
-            File::create(dest).with_context(|| format!("could not create {}", dest.display()))?,
+            File::create(&tmp_dest)
+                .with_context(|| format!("could not create {}", tmp_dest.display()))?,
         );
 
-        let mut jsonl = Vec::new();
-        for rec in inner.records.values() {
-            let mut copy = rec.clone();
-            if !include_media {
-                clear_media_hash(&mut copy);
+        let write_result: Result<Value> = (|| {
+            let mut jsonl = Vec::new();
+            for rec in inner.records.values() {
+                let mut copy = rec.clone();
+                if !include_media {
+                    clear_media_hash(&mut copy);
+                }
+                serde_json::to_writer(&mut jsonl, &copy)?;
+                jsonl.push(b'\n');
             }
-            serde_json::to_writer(&mut jsonl, &copy)?;
-            jsonl.push(b'\n');
-        }
 
-        if !include_media {
-            writer.write_all(ARCHIVE_MAGIC_TEXT)?;
+            if !include_media {
+                writer.write_all(ARCHIVE_MAGIC_TEXT)?;
+                writer.write_all(&jsonl)?;
+                writer.flush()?;
+                let file = writer
+                    .into_inner()
+                    .map_err(|e| anyhow::anyhow!("flush failed: {}", e.error()))?;
+                file.sync_all()?;
+                return Ok(json!({
+                    "messages": inner.records.len(),
+                    "mediaFiles": 0
+                }));
+            }
+
+            let hashes: Vec<String> = inner
+                .records
+                .values()
+                .filter_map(record_media_hash)
+                .map(str::to_string)
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .filter(|h| self.media_dir().join(h).is_file())
+                .collect();
+
+            writer.write_all(ARCHIVE_MAGIC_FULL)?;
+            writer.write_all(&(jsonl.len() as u64).to_le_bytes())?;
             writer.write_all(&jsonl)?;
+            writer.write_all(&(hashes.len() as u32).to_le_bytes())?;
+
+            for hash in &hashes {
+                let path = self.media_dir().join(hash);
+                let size = fs::metadata(&path)?.len();
+                let h_bytes = hash.as_bytes();
+                writer.write_all(&(h_bytes.len() as u32).to_le_bytes())?;
+                writer.write_all(h_bytes)?;
+                writer.write_all(&size.to_le_bytes())?;
+                std::io::copy(&mut File::open(path)?, &mut writer)?;
+            }
             writer.flush()?;
-            return Ok(json!({
+            let file = writer
+                .into_inner()
+                .map_err(|e| anyhow::anyhow!("flush failed: {}", e.error()))?;
+            file.sync_all()?;
+            Ok(json!({
                 "messages": inner.records.len(),
-                "mediaFiles": 0
-            }));
+                "mediaFiles": hashes.len()
+            }))
+        })();
+
+        match write_result {
+            Ok(summary) => {
+                if let Err(err) = state::replace_file(&tmp_dest, dest) {
+                    let _ = fs::remove_file(&tmp_dest);
+                    return Err(err);
+                }
+                Ok(summary)
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_dest);
+                Err(err)
+            }
         }
-
-        let hashes: Vec<String> = inner
-            .records
-            .values()
-            .filter_map(record_media_hash)
-            .map(str::to_string)
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .filter(|h| self.media_dir().join(h).is_file())
-            .collect();
-
-        writer.write_all(ARCHIVE_MAGIC_FULL)?;
-        writer.write_all(&(jsonl.len() as u64).to_le_bytes())?;
-        writer.write_all(&jsonl)?;
-        writer.write_all(&(hashes.len() as u32).to_le_bytes())?;
-
-        for hash in &hashes {
-            let path = self.media_dir().join(hash);
-            let size = fs::metadata(&path)?.len();
-            let h_bytes = hash.as_bytes();
-            writer.write_all(&(h_bytes.len() as u32).to_le_bytes())?;
-            writer.write_all(h_bytes)?;
-            writer.write_all(&size.to_le_bytes())?;
-            std::io::copy(&mut File::open(path)?, &mut writer)?;
-        }
-        writer.flush()?;
-        Ok(json!({
-            "messages": inner.records.len(),
-            "mediaFiles": hashes.len()
-        }))
     }
 
     pub fn import_archive(&self, src: &Path) -> Result<Value> {
         let mut inner = self.inner.lock().unwrap();
         self.ensure_loaded(&mut inner)?;
-        let mut reader = BufReader::new(
-            File::open(src).with_context(|| format!("could not open {}", src.display()))?,
-        );
+        let file = File::open(src).with_context(|| format!("could not open {}", src.display()))?;
+        let file_len = file.metadata().map(|m| m.len()).unwrap_or(u64::MAX);
+        let mut reader = BufReader::new(file);
 
         let mut head = [0u8; 9];
         reader.read_exact(&mut head).context("backup file is empty or invalid")?;
@@ -755,26 +930,39 @@ impl RewindVault {
         let jsonl_bytes = if &head == ARCHIVE_MAGIC_FULL {
             let mut len_buf = [0u8; 8];
             reader.read_exact(&mut len_buf)?;
-            let jsonl_len = u64::from_le_bytes(len_buf) as usize;
+            let raw_jsonl_len = u64::from_le_bytes(len_buf);
+            if raw_jsonl_len > MAX_ARCHIVE_JSONL_BYTES || raw_jsonl_len > file_len {
+                bail!("backup header claims invalid text size ({raw_jsonl_len} bytes)");
+            }
+            let jsonl_len = usize::try_from(raw_jsonl_len).context("backup text size overflows usize")?;
             let mut data = vec![0u8; jsonl_len];
             reader.read_exact(&mut data)?;
 
             let mut count_buf = [0u8; 4];
             reader.read_exact(&mut count_buf)?;
             let count = u32::from_le_bytes(count_buf);
+            if count > MAX_ARCHIVE_MEDIA_FILES {
+                bail!("backup header claims too many media files ({count})");
+            }
             for _ in 0..count {
                 let mut hlen_buf = [0u8; 4];
                 reader.read_exact(&mut hlen_buf)?;
                 let hlen = u32::from_le_bytes(hlen_buf) as usize;
+                if hlen != 64 {
+                    bail!("invalid media hash length ({hlen}) in backup");
+                }
                 let mut hbytes = vec![0u8; hlen];
                 reader.read_exact(&mut hbytes)?;
                 let hash = String::from_utf8(hbytes).context("invalid media name in backup")?;
                 let mut sz_buf = [0u8; 8];
                 reader.read_exact(&mut sz_buf)?;
                 let size = u64::from_le_bytes(sz_buf);
-
-                let mut media_bytes = Vec::with_capacity(size.min(64 * 1024 * 1024) as usize);
-                reader.by_ref().take(size).read_to_end(&mut media_bytes)?;
+                if size > MAX_ARCHIVE_MEDIA_BYTES || size > file_len {
+                    bail!("backup media blob size ({size} bytes) exceeds allowed bounds");
+                }
+                let size_usize = usize::try_from(size).context("media blob size overflows usize")?;
+                let mut media_bytes = vec![0u8; size_usize];
+                reader.read_exact(&mut media_bytes)?;
                 if is_valid_hash(&hash) && sha256::sha256_hex(&media_bytes) == hash {
                     let target = self.media_dir().join(&hash);
                     if !target.is_file() {
@@ -1165,6 +1353,131 @@ mod tests {
             decode_base64(full["record"]["attachment"]["blobBase64"].as_str().unwrap()).unwrap(),
             b"img"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tier2_stops_early_and_tier3_strips_protected_media_before_rows() {
+        let dir = temp_vault_dir("tier23");
+        let vault = RewindVault::new(dir.clone());
+        let now = now_ms();
+
+        // Insert two large normal records with unique media (only oldest needs dropping)
+        // plus two protected deleted records with media.
+        let blob1 = encode_base64(&vec![0x11u8; 2400]);
+        let blob2 = encode_base64(&vec![0x22u8; 2400]);
+        let blob3 = encode_base64(&vec![0x33u8; 2000]);
+        vault
+            .save_batch(&[
+                json!({
+                    "id": "false_a@c.us_3EB0NORM1",
+                    "originalText": "n1",
+                    "currentText": "n1",
+                    "isDeleted": false,
+                    "isEdited": false,
+                    "updatedAt": now - 1000,
+                    "revisions": [{ "text": "n1", "timestamp": 1 }],
+                    "attachment": { "kind": "image", "blobBase64": blob1 }
+                }),
+                json!({
+                    "id": "false_a@c.us_3EB0NORM2",
+                    "originalText": "n2",
+                    "currentText": "n2",
+                    "isDeleted": false,
+                    "isEdited": false,
+                    "updatedAt": now,
+                    "revisions": [{ "text": "n2", "timestamp": 2 }],
+                    "attachment": { "kind": "image", "blobBase64": blob2 }
+                }),
+                json!({
+                    "id": "false_a@c.us_3EB0PROT1",
+                    "originalText": "p1",
+                    "currentText": "p1",
+                    "isDeleted": true,
+                    "isEdited": false,
+                    "updatedAt": now - 500,
+                    "revisions": [{ "text": "p1", "timestamp": 3 }],
+                    "attachment": { "kind": "image", "blobBase64": blob3 }
+                }),
+            ])
+            .unwrap();
+
+        // Set limit so dropping the oldest normal media fits without wiping NORM2 media.
+        vault.update_config(&json!({ "limitBytes": 5600 })).unwrap();
+        let n1 = vault.read_record("false_a@c.us_3EB0NORM1").unwrap().unwrap();
+        let n2 = vault.read_record("false_a@c.us_3EB0NORM2").unwrap().unwrap();
+        assert!(n1["attachment"].get("mediaHash").is_none(), "oldest normal media dropped");
+        assert!(n2["attachment"].get("mediaHash").is_some(), "newer normal media preserved");
+
+        // Now turn off protection with a tight limit that fits rows once PROT1 media is dropped.
+        vault
+            .update_config(&json!({ "neverAutoDeleteProtected": false, "limitBytes": 1800 }))
+            .unwrap();
+        let p1 = vault.read_record("false_a@c.us_3EB0PROT1").unwrap().expect("protected row preserved after stripping its media");
+        assert!(p1["attachment"].get("mediaHash").is_none(), "protected media stripped before protected row");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_revisions_prevents_subsequence_dups_and_orders_timestamps() {
+        let existing = vec![
+            json!({ "text": "v1", "timestamp": 10 }),
+            json!({ "text": "v3", "timestamp": 30 }),
+        ];
+        // Ordered subsequence should not duplicate.
+        let sub = merge_revision_arrays(&existing, &[json!({ "text": "v1", "timestamp": 10 })], true);
+        assert_eq!(sub.len(), 2);
+
+        // Out-of-order revision sorts chronologically by timestamp.
+        let ordered = merge_revision_arrays(
+            &existing,
+            &[json!({ "text": "v2", "timestamp": 20 })],
+            true,
+        );
+        let texts: Vec<&str> = ordered.iter().filter_map(|v| v["text"].as_str()).collect();
+        assert_eq!(texts, vec!["v1", "v2", "v3"]);
+    }
+
+    #[test]
+    fn import_archive_rejects_oversized_wfrw_headers_and_export_writes_atomically() {
+        let dir = temp_vault_dir("archive-bounds");
+        let vault = RewindVault::new(dir.clone());
+        vault
+            .save_record(&json!({
+                "id": "false_a@c.us_3EB0EXPORT1",
+                "originalText": "keep",
+                "currentText": "keep",
+                "isDeleted": true,
+                "isEdited": false,
+                "updatedAt": now_ms(),
+                "revisions": [{ "text": "keep", "timestamp": 1 }],
+                "attachment": { "kind": "image", "blobBase64": encode_base64(b"hello") }
+            }))
+            .unwrap();
+
+        let export_path = dir.join("backup.wfrw");
+        vault.export_archive(&export_path, true).unwrap();
+        assert!(export_path.is_file());
+
+        // Corrupt header claiming 500 MB text in a tiny file.
+        let bad_path = dir.join("corrupt.wfrw");
+        let mut raw = Vec::new();
+        raw.extend_from_slice(ARCHIVE_MAGIC_FULL);
+        raw.extend_from_slice(&(100_000_000u64).to_le_bytes());
+        fs::write(&bad_path, raw).unwrap();
+        assert!(vault.import_archive(&bad_path).is_err());
+
+        // Invalid hash length (not 64).
+        let bad_hash = dir.join("bad-hash.wfrw");
+        let mut raw2 = Vec::new();
+        raw2.extend_from_slice(ARCHIVE_MAGIC_FULL);
+        raw2.extend_from_slice(&0u64.to_le_bytes());
+        raw2.extend_from_slice(&1u32.to_le_bytes());
+        raw2.extend_from_slice(&5u32.to_le_bytes());
+        fs::write(&bad_hash, raw2).unwrap();
+        assert!(vault.import_archive(&bad_hash).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

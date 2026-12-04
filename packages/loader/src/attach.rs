@@ -123,6 +123,8 @@ pub async fn run(
     let mut fast_until = boot_burst.then(|| tokio::time::Instant::now() + Duration::from_secs(30));
     let mut was_running = false;
     let mut running_since: Option<tokio::time::Instant> = None;
+    let rewind = Arc::new(rewind_vault::RewindVault::new(paths::rewind_dir()));
+    let discord = Arc::new(discord_rpc::DiscordPresenceClient::new());
 
     loop {
         if !whatsapp::running() {
@@ -159,11 +161,12 @@ pub async fn run(
         };
 
         announce(Status::Attaching, &mut last);
-        match attach(port, &install_dir, &mut reloads).await {
-            Ok((build, session, closed, discord)) => {
+        match attach(port, &install_dir, &mut reloads, rewind.clone(), discord.clone()).await {
+            Ok((build, session, closed, ota_handle)) => {
                 announce(Status::Attached { build }, &mut last);
                 // Held open until WhatsApp goes away or reloads out from under us.
                 let _ = closed.await;
+                ota_handle.abort();
                 discord.clear();
                 drop(session);
                 log::info("attach", "debugger session ended");
@@ -195,11 +198,13 @@ async fn attach(
     port: u16,
     install_dir: &Path,
     reloads: &mut ReloadBudget,
+    rewind: Arc<rewind_vault::RewindVault>,
+    discord: Arc<discord_rpc::DiscordPresenceClient>,
 ) -> Result<(
     String,
     Arc<Session>,
     tokio::task::JoinHandle<()>,
-    Arc<discord_rpc::DiscordPresenceClient>,
+    tokio::task::JoinHandle<()>,
 )> {
     let targets = cdp::targets(port).await?;
     let (page, pre_navigation) = if let Some(page) = targets
@@ -223,10 +228,10 @@ async fn attach(
         core_id: None,
         core_source: source,
     }));
-    let rewind = Arc::new(rewind_vault::RewindVault::new(paths::rewind_dir()));
-    let discord = Arc::new(discord_rpc::DiscordPresenceClient::new());
     let latest_release: Arc<tokio::sync::Mutex<Option<ota::ReleaseManifest>>> =
         Arc::new(tokio::sync::Mutex::new(None));
+    let state_io = Arc::new(tokio::sync::Mutex::new(()));
+    let ota_in_flight = Arc::new(tokio::sync::Mutex::new(()));
 
     let (session, closed) = Session::open(&page.ws_url).await?;
     session.call("Page.enable", json!({})).await?;
@@ -238,11 +243,16 @@ async fn attach(
         rewind.clone(),
         discord.clone(),
         latest_release.clone(),
+        state_io.clone(),
+        ota_in_flight.clone(),
     )
     .await;
 
     if pre_navigation {
-        register_document_scripts(&session, &scripts, true).await?;
+        {
+            let _io = state_io.lock().await;
+            register_document_scripts(&session, &scripts, true).await?;
+        }
         wait_for_navigation(&session, port, &page.ws_url).await?;
         let marker_expr = "String(window[Symbol.for('whatsforge.core')] ?? '')";
         let settled = wait_for_page_for(
@@ -264,25 +274,46 @@ async fn attach(
         install_core(&session, &scripts, &build, &page.ws_url, reloads).await?;
     }
 
-    let bridge_session = session.clone();
+    let weak_bridge = Arc::downgrade(&session);
     let bg_release = latest_release.clone();
-    tokio::spawn(async move {
+    let startup_io = state_io.clone();
+    let ota_handle = tokio::spawn(async move {
         // A reload leaves the old execution context around briefly. Publishing
         // after the new document starts avoids racing that transition.
         tokio::time::sleep(Duration::from_millis(250)).await;
-        publish_host_state(&bridge_session, &paths::state_dir()).await;
-        publish_themes(&bridge_session, &paths::themes_dir()).await;
-        publish_plugins(&bridge_session, &paths::plugins_dir(), &paths::state_dir()).await;
-        publish_startup(&bridge_session, None).await;
+        if let Some(bridge_session) = weak_bridge.upgrade() {
+            publish_host_state(&bridge_session, &paths::state_dir()).await;
+            publish_themes(&bridge_session, &paths::themes_dir()).await;
+            {
+                let _io = startup_io.lock().await;
+                publish_plugins(&bridge_session, &paths::plugins_dir(), &paths::state_dir()).await;
+            }
+            publish_startup(&bridge_session, None).await;
+            if let Some(ota_err) = ota::take_pending_error() {
+                push_page_alert(
+                    &bridge_session,
+                    "ota-rollback",
+                    "Update could not be installed",
+                    &ota_err,
+                )
+                .await;
+            }
+        } else {
+            return;
+        }
 
         // Background OTA update check (15s after connect, then every 4 hours).
         tokio::time::sleep(Duration::from_secs(15)).await;
         loop {
+            let Some(bridge_session) = weak_bridge.upgrade() else {
+                break;
+            };
             run_ota_check(&bridge_session, &bg_release).await;
+            drop(bridge_session);
             tokio::time::sleep(Duration::from_secs(4 * 3600)).await;
         }
     });
-    Ok((build, session, closed, discord))
+    Ok((build, session, closed, ota_handle))
 }
 
 /// Lets the injected panel ask the resident loader to hand a JSON snapshot to
@@ -295,10 +326,11 @@ async fn install_native_bridge(
     rewind: Arc<rewind_vault::RewindVault>,
     discord: Arc<discord_rpc::DiscordPresenceClient>,
     latest_release: Arc<tokio::sync::Mutex<Option<ota::ReleaseManifest>>>,
+    state_io: Arc<tokio::sync::Mutex<()>>,
+    ota_in_flight: Arc<tokio::sync::Mutex<()>>,
 ) {
     let path = paths::config_preview_path();
     let bridge_dir = install_dir.to_path_buf();
-    let state_io = Arc::new(tokio::sync::Mutex::new(()));
     let theme_session = Arc::downgrade(session);
     session.on_event(move |method, event| {
         if method == "Page.loadEventFired" {
@@ -497,7 +529,9 @@ async fn install_native_bridge(
                 .and_then(|p| p.get("reqId")?.as_u64());
             let Some(session) = theme_session.upgrade() else { return };
             let scripts = scripts.clone();
+            let state_io = state_io.clone();
             tokio::spawn(async move {
+                let _io = state_io.lock().await;
                 let dir = paths::plugins_dir();
                 let state_dir = paths::state_dir();
                 if let Err(err) = plugins::ensure_seeded(&dir, &state_dir, plugins::PRELOADED_PLUGINS) {
@@ -581,7 +615,11 @@ async fn install_native_bridge(
             let Some(session) = theme_session.upgrade() else { return };
             let latest_release = latest_release.clone();
             let dir = bridge_dir.clone();
+            let ota_in_flight = ota_in_flight.clone();
             tokio::spawn(async move {
+                let Ok(_guard) = ota_in_flight.try_lock() else {
+                    return;
+                };
                 apply_ota_from_page(&session, &latest_release, &dir).await;
             });
             return;
@@ -595,12 +633,26 @@ async fn install_native_bridge(
             else {
                 return;
             };
+            let Some(session) = theme_session.upgrade() else { return };
             let discord = discord.clone();
             tokio::spawn(async move {
                 let Ok(cmd) = serde_json::from_str::<discord_rpc::PresenceCommand>(&payload) else {
                     return;
                 };
-                let _ = tokio::task::spawn_blocking(move || discord.apply(&cmd)).await;
+                let req_id = cmd.req_id;
+                let outcome =
+                    tokio::task::spawn_blocking(move || discord.apply_with_status(&cmd)).await;
+                if let Some(id) = req_id {
+                    let val = match outcome {
+                        Ok(res) => serde_json::to_value(res).unwrap_or_else(|_| {
+                            json!({ "ok": false, "status": "error", "error": "Failed to serialize status" })
+                        }),
+                        Err(err) => {
+                            json!({ "ok": false, "status": "error", "error": format!("{err}") })
+                        }
+                    };
+                    resolve_rpc(&session, id, &val).await;
+                }
             });
             return;
         }

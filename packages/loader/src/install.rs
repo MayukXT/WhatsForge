@@ -219,7 +219,21 @@ pub fn stop_loader() {
 
 /// Removes everything, in the order that leaves the least behind if a step
 /// fails: stop the loader, drop the hook, then the registry, then the files.
+#[allow(dead_code)]
 pub fn uninstall(dir: &Path, remove_hook: bool) -> Result<()> {
+    let deferred = uninstall_deferred(dir, remove_hook)?;
+    schedule_deferred_cleanup(deferred);
+    Ok(())
+}
+
+pub struct DeferredCleanup {
+    pub install_dir: Option<std::path::PathBuf>,
+    pub webview_dir: std::path::PathBuf,
+}
+
+/// Removes registry/startup/artifacts and returns the deferred cleanup handles
+/// so GUI uninstall can wait until WebView2 actually closes on exit.
+pub fn uninstall_deferred(dir: &Path, remove_hook: bool) -> Result<DeferredCleanup> {
     stop_loader();
 
     if remove_hook {
@@ -237,30 +251,172 @@ pub fn uninstall(dir: &Path, remove_hook: bool) -> Result<()> {
     // window has open. Settings under data_dir() stay: a reinstall should not
     // lose someone's plugin configuration.
     let exe = std::env::current_exe().unwrap_or_default();
-    let mut deferred = vec![paths::webview_dir()];
-    if exe.starts_with(dir) {
-        deferred.push(dir.to_path_buf());
-    } else if dir.exists() {
-        remove_dir_all(dir)
+    let has_marker = has_whatsforge_marker(dir);
+    let can_remove_dir = dir.parent().is_some() && has_marker;
+    if !has_marker {
+        log::warn(
+            "install",
+            format!(
+                "refusing to remove {}: missing WhatsForge install marker",
+                dir.display()
+            ),
+        );
+        Ok(DeferredCleanup {
+            install_dir: None,
+            webview_dir: paths::webview_dir(),
+        })
+    } else if exe.starts_with(dir) {
+        remove_known_artifacts_except_exe(dir);
+        Ok(DeferredCleanup {
+            install_dir: can_remove_dir.then(|| dir.to_path_buf()),
+            webview_dir: paths::webview_dir(),
+        })
+    } else {
+        remove_known_artifacts(dir, can_remove_dir)
             .with_context(|| format!("could not remove {}", dir.display()))?;
+        Ok(DeferredCleanup {
+            install_dir: None,
+            webview_dir: paths::webview_dir(),
+        })
     }
-    schedule_cleanup(&deferred);
+}
 
+pub fn schedule_deferred_cleanup(deferred: DeferredCleanup) {
+    schedule_cleanup(
+        deferred.install_dir.as_deref(),
+        &deferred.webview_dir,
+        std::process::id(),
+    );
     log::info("install", "uninstalled");
+}
+
+const KNOWN_INSTALL_FILES: &[&str] = &[
+    "whatsforge.exe",
+    "whatsforge.old",
+    "whatsforge.ico",
+    "install.json",
+];
+const KNOWN_INSTALL_DIRS: &[&str] = &["core", ".ota-rollback"];
+
+fn has_whatsforge_marker(dir: &std::path::Path) -> bool {
+    paths::exe_in(dir).exists() || paths::record_in(dir).exists()
+}
+
+fn remove_known_artifacts_except_exe(dir: &std::path::Path) {
+    for name in KNOWN_INSTALL_FILES {
+        if *name == "whatsforge.exe" {
+            continue;
+        }
+        let path = dir.join(name);
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    for sub in KNOWN_INSTALL_DIRS {
+        let path = dir.join(sub);
+        if path.exists() {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
+
+fn remove_known_artifacts(dir: &std::path::Path, remove_parent_if_empty: bool) -> Result<()> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    for name in KNOWN_INSTALL_FILES {
+        let path = dir.join(name);
+        if path.exists() {
+            std::fs::remove_file(&path)?;
+        }
+    }
+    for sub in KNOWN_INSTALL_DIRS {
+        let path = dir.join(sub);
+        if path.exists() {
+            std::fs::remove_dir_all(&path)?;
+        }
+    }
+    if remove_parent_if_empty && dir.parent().is_some() {
+        // Non-recursive removal: never delete unrelated user files inside `dir`.
+        let _ = std::fs::remove_dir(dir);
+    }
     Ok(())
 }
 
-/// A detached cmd that waits for us to exit, then removes folders we are holding
-/// open. Ugly, and the only way to delete the directory a running exe lives in.
-fn schedule_cleanup(dirs: &[PathBuf]) {
-    let removals = dirs
-        .iter()
-        .map(|dir| format!(" & rmdir /s /q \"{}\"", dir.display()))
-        .collect::<String>();
-    let _ = Command::new("cmd.exe")
-        .args(["/C", &format!("ping -n 3 127.0.0.1 >nul{removals}")])
-        .creation_flags(CREATE_NO_WINDOW | 0x0000_0008)
-        .spawn();
+/// Waits in the background for this process to exit, then removes only WhatsForge's
+/// known leftover files (plus `%LOCALAPPDATA%\WhatsForge\webview`).
+fn schedule_cleanup(install_dir: Option<&std::path::Path>, webview_dir: &std::path::Path, pid: u32) {
+    let ps_script = concat!(
+        "Wait-Process -Id ([int]$env:WF_CLEAN_PID) -Timeout 15 -ErrorAction SilentlyContinue; ",
+        "Start-Sleep -Milliseconds 250; ",
+        "$wv = $env:WF_CLEAN_WEBVIEW; ",
+        "if ($wv -and (Test-Path -LiteralPath $wv)) { Remove-Item -LiteralPath $wv -Recurse -Force -ErrorAction SilentlyContinue }; ",
+        "$inst = $env:WF_CLEAN_INSTALL_DIR; ",
+        "if ($inst -and (Test-Path -LiteralPath $inst)) { ",
+        "  foreach ($f in ($env:WF_CLEAN_FILES -split ';')) { ",
+        "    if (-not $f) { continue }; ",
+        "    $p = Join-Path $inst $f; ",
+        "    if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue } ",
+        "  }; ",
+        "  foreach ($d in ($env:WF_CLEAN_DIRS -split ';')) { ",
+        "    if (-not $d) { continue }; ",
+        "    $p = Join-Path $inst $d; ",
+        "    if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue } ",
+        "  }; ",
+        "  $parent = Split-Path -Path $inst -Parent; ",
+        "  if ($parent -and (Test-Path -LiteralPath $inst) -and -not (Get-ChildItem -LiteralPath $inst -Force -ErrorAction SilentlyContinue | Select-Object -First 1)) { ",
+        "    Remove-Item -LiteralPath $inst -Force -ErrorAction SilentlyContinue ",
+        "  } ",
+        "}"
+    );
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_script])
+        .env("WF_CLEAN_PID", pid.to_string())
+        .env("WF_CLEAN_WEBVIEW", webview_dir.as_os_str())
+        .env(
+            "WF_CLEAN_INSTALL_DIR",
+            install_dir.map(|p| p.as_os_str()).unwrap_or_default(),
+        )
+        .env("WF_CLEAN_FILES", KNOWN_INSTALL_FILES.join(";"))
+        .env("WF_CLEAN_DIRS", KNOWN_INSTALL_DIRS.join(";"))
+        .creation_flags(CREATE_NO_WINDOW | 0x0000_0008);
+    let _ = cmd.spawn();
+}
+
+#[cfg(test)]
+mod uninstall_tests {
+    use super::*;
+
+    #[test]
+    fn marker_and_artifact_cleanup_preserve_unrelated_files() {
+        let base = std::env::temp_dir().join(format!(
+            "wf-uninstall-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("core")).unwrap();
+        std::fs::create_dir_all(base.join(".ota-rollback")).unwrap();
+        std::fs::write(base.join("whatsforge.exe"), b"exe").unwrap();
+        std::fs::write(base.join("install.json"), b"{}").unwrap();
+        std::fs::write(base.join("core").join("whatsforge.js"), b"js").unwrap();
+        std::fs::write(base.join("user-notes.txt"), b"keep").unwrap();
+
+        assert!(has_whatsforge_marker(&base));
+        remove_known_artifacts(&base, true).unwrap();
+
+        assert!(!base.join("whatsforge.exe").exists());
+        assert!(!base.join("install.json").exists());
+        assert!(!base.join("core").exists());
+        assert!(!base.join(".ota-rollback").exists());
+        assert!(base.join("user-notes.txt").exists(), "unrelated files must survive");
+
+        let no_marker = base.join("unmarked");
+        std::fs::create_dir_all(&no_marker).unwrap();
+        assert!(!has_whatsforge_marker(&no_marker));
+        assert!(std::path::Path::new("C:\\").parent().is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
 
 pub fn verify(dir: &Path) -> Result<()> {

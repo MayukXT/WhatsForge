@@ -1,3 +1,5 @@
+import { jidOf, serializeKey } from "../shared/safety";
+
 export interface StoredAttachment {
     name: string;
     mime: string;
@@ -315,6 +317,14 @@ export function mediaDescriptorOf(
         mmsMediaType = defaultMmsMediaType(msg, rawType, mimetype);
     }
 
+    const msgIdObj = msg.id as { remote?: unknown } | undefined;
+    const chatJid =
+        jidOf(msgIdObj?.remote) ||
+        jidOf(msg.from) ||
+        jidOf(msg.to) ||
+        serializeKey(msg.id).split("_")[1] ||
+        "";
+
     return {
         filehash,
         encFilehash,
@@ -329,7 +339,8 @@ export function mediaDescriptorOf(
         size,
         filename: nonEmptyString(msg.filename, media?.filename, attachment?.name),
         isGif: msg.isGif === true || media?.isGif === true,
-        isNewsletter: false,
+        isNewsletter:
+            msg.isNewsletter === true || media?.isNewsletter === true || chatJid.endsWith("@newsletter"),
         isViewOnce: msg.isViewOnce === true || media?.isViewOnce === true,
         isAnimated: msg.isAnimated === true || media?.isAnimated === true || attachment?.isAnimated === true,
         isLottie: msg.isLottie === true || media?.isLottie === true || attachment?.isLottie === true,

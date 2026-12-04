@@ -8,6 +8,7 @@ import {
     FOCUS_SESSION_STORAGE_KEY,
     type FocusSessionRecord,
     flushHostStateSync,
+    HOST_SOUNDS_META_SYMBOL,
     HOST_SOUNDS_SYMBOL,
     HOST_STATE_SYMBOL,
     HOST_STATE_UPDATED_SYMBOL,
@@ -16,6 +17,7 @@ import {
     installHostStateUpdateListener,
     isHostVaultConnected,
     mirrorHostSoundAsset,
+    REQUEST_SOUNDS_BINDING,
     readHostFocusSession,
     readHostSoundAssets,
     SAVE_SOUND_BINDING,
@@ -33,12 +35,14 @@ function globals(): GlobalRecord {
 function clearHostGlobals(): void {
     const g = globals();
     delete g[HOST_STATE_SYMBOL];
+    delete g[HOST_SOUNDS_META_SYMBOL];
     delete g[HOST_SOUNDS_SYMBOL];
     delete g[HOST_VAULT_READY_SYMBOL];
     delete g[HOST_STATE_UPDATED_SYMBOL];
     delete g[SAVE_STATE_BINDING];
     delete g[SAVE_SOUND_BINDING];
     delete g[DELETE_SOUND_BINDING];
+    delete g[REQUEST_SOUNDS_BINDING];
 }
 
 function activeFocusSession(overrides: Partial<FocusSessionRecord> = {}): FocusSessionRecord {
@@ -217,15 +221,27 @@ it("clears expired Focus Lock sessions and still persists Focus Lock without pri
 
     // Expired host Focus Lock should not be restored into localStorage.
     localStorage.clear();
-    const expired = activeFocusSession({ endsAt: Date.now() - 1000 });
+    const expiredTimer = activeFocusSession({ mode: "timer", totalCycles: 1, endsAt: Date.now() - 1000 });
     const res = hydrateFromHostState({
         version: 1,
         updatedAt: Date.now(),
         settings: settingsStore.get(),
         preferences: {},
-        focusSession: expired
+        focusSession: expiredTimer
     });
     expect(res.hydrated).toBe(true);
+    expect(localStorage.getItem(FOCUS_SESSION_STORAGE_KEY)).toBeNull();
+
+    // Multi-cycle Pomodoro whose entire cycle window ended in the past is also cleared.
+    localStorage.clear();
+    const expiredPomo = activeFocusSession({ endsAt: Date.now() - 200 * 60_000 });
+    hydrateFromHostState({
+        version: 1,
+        updatedAt: Date.now() + 1,
+        settings: settingsStore.get(),
+        preferences: {},
+        focusSession: expiredPomo
+    });
     expect(localStorage.getItem(FOCUS_SESSION_STORAGE_KEY)).toBeNull();
 });
 
@@ -310,4 +326,64 @@ it("migrates legacy bypass-apc plugin settings to bypass-acp cleanly", () => {
     settingsStore.reloadFromStorage();
     expect(settingsStore.get().plugins["bypass-acp"]).toEqual({ enabled: true });
     expect(settingsStore.get().plugins["bypass-apc"]).toBeUndefined();
+});
+
+it("keeps multi-cycle Pomodoro locks across Phase 1 expiry, recovers over corrupt localStorage, and restores partial IDB sounds from meta", async () => {
+    clearHostGlobals();
+    localStorage.clear();
+    const now = Date.now();
+    // Corrupt localStorage value must NOT suppress restoring from Rust host vault.
+    localStorage.setItem("whatsforge.settings", "{not-valid-json");
+    localStorage.setItem("whatsforge.state.updated_at", String(now + 10_000));
+
+    // Pomodoro cycle 1 ended 2 minutes ago, but short break + cycle 2 remain ahead.
+    const multiCycleEndedPhase1 = activeFocusSession({
+        cycleIndex: 1,
+        totalCycles: 3,
+        phase: "focus",
+        startedAt: now - 27 * 60_000,
+        endsAt: now - 2 * 60_000,
+        focusMinutes: 25,
+        shortBreakMinutes: 5,
+        longBreakMinutes: 15
+    });
+    const res = hydrateFromHostState({
+        version: 1,
+        updatedAt: now,
+        settings: { version: 1, general: { enabled: true } },
+        preferences: {},
+        focusSession: multiCycleEndedPhase1
+    });
+    expect(res.hydrated).toBe(true);
+    expect(readHostFocusSession()?.id).toBe("focus-1");
+
+    // Partial IndexedDB sound loss (1 sound exists locally, another ID exists only in HOST_SOUNDS_META_SYMBOL)
+    vi.stubGlobal("indexedDB", new IDBFactory());
+    const library = new SoundAssets();
+    await library.put({
+        id: "asset:kept",
+        name: "kept.wav",
+        duration: 1.0,
+        bytes: new Uint8Array([1, 2, 3, 4]).buffer
+    });
+    globals()[HOST_SOUNDS_SYMBOL] = [];
+    globals()[HOST_SOUNDS_META_SYMBOL] = [
+        { id: "asset:kept", name: "kept.wav", duration: 1.0 },
+        { id: "asset:lost", name: "lost.wav", duration: 1.5 }
+    ];
+    globals()[REQUEST_SOUNDS_BINDING] = () => {
+        queueMicrotask(() => {
+            globals()[HOST_SOUNDS_SYMBOL] = [
+                { id: "asset:kept", name: "kept.wav", duration: 1.0, base64: "AQIDBA==" },
+                { id: "asset:lost", name: "lost.wav", duration: 1.5, base64: "BQYHCA==" }
+            ];
+            const notify = globals()[Symbol.for("whatsforge.host_sounds.updated")] as
+                | ((s: unknown) => void)
+                | undefined;
+            notify?.(globals()[HOST_SOUNDS_SYMBOL]);
+        });
+    };
+    const list = await library.list();
+    expect(list.map(s => s.id).sort()).toEqual(["asset:kept", "asset:lost"]);
+    library.close();
 });

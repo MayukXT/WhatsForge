@@ -1,5 +1,5 @@
 import { definePlugin, notifyHostStateChanged, type PluginContext } from "@whatsforge/core";
-import { equivalentJids, jidMatchesSet } from "../shared/identity";
+import { currentUserJids, equivalentJids, jidMatchesSet } from "../shared/identity";
 import { isMessageMenuTrigger } from "../shared/message-menu";
 import { createChatMessageIndex, findMessage } from "../shared/message-model";
 import { nativeActionButton } from "../shared/native-actions";
@@ -495,6 +495,8 @@ interface IgnoreContextTarget {
 }
 
 function contextTargetFromEvent(ctx: PluginContext, event: MouseEvent): IgnoreContextTarget | undefined {
+    const selfJids = currentUserJids(ctx);
+    const isSelf = (jid: string) => selfJids.size > 0 && jidMatchesSet(ctx, jid, selfJids);
     const path = (typeof event.composedPath === "function" ? event.composedPath() : [event.target]).filter(
         (value): value is Element => value instanceof Element
     );
@@ -513,7 +515,7 @@ function contextTargetFromEvent(ctx: PluginContext, event: MouseEvent): IgnoreCo
                 jid = safeJid(partJid) ?? "";
             }
         }
-        if (personJid(jid)) return { jid, anchor: bubble, messageId: dataId };
+        if (personJid(jid) && !isSelf(jid)) return { jid, anchor: bubble, messageId: dataId };
     }
 
     // A few desktop releases put the avatar component outside the message
@@ -526,12 +528,12 @@ function contextTargetFromEvent(ctx: PluginContext, event: MouseEvent): IgnoreCo
             continue;
         const jid = reactTargetJid(element);
         const anchor = element.closest<HTMLElement>("div[data-id]") || (element as HTMLElement);
-        if (personJid(jid) && anchor instanceof HTMLElement) return { jid, anchor };
+        if (personJid(jid) && !isSelf(jid) && anchor instanceof HTMLElement) return { jid, anchor };
     }
     for (const element of path) {
         const row = element.closest<HTMLElement>("#pane-side [role='row'], #pane-side [role='listitem']");
         const jid = row && personJid(chatJidFromRow(row));
-        if (row && jid) return { jid, anchor: row };
+        if (row && jid && !isSelf(jid)) return { jid, anchor: row };
     }
     return undefined;
 }

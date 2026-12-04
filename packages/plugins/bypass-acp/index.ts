@@ -19,10 +19,10 @@ const keepReceivedMsgs: HookWrapper = (original, ...args) => {
 const stripExportAcpFields: HookWrapper = (original, ...args) => {
     const [arg, ...rest] = args;
     if (arg !== null && typeof arg === "object" && !Array.isArray(arg)) {
-        return original(
-            { ...(arg as Record<string, unknown>), acp2Setting: undefined, limitSharing: undefined },
-            ...rest
-        );
+        const proto = Object.getPrototypeOf(arg) as object | null;
+        const clone = Object.create(proto) as Record<string, unknown>;
+        Object.assign(clone, arg, { acp2Setting: undefined, limitSharing: undefined });
+        return original(clone, ...rest);
     }
     return original(...args);
 };
@@ -51,7 +51,10 @@ const MODULE_HOOKS = {
         ["hideScheduledMsgInAcp2RestrictedChat", returnPromiseFalse],
         ["wouldHideMsgInAcp2RestrictedChat", returnPromiseFalse]
     ],
-    WAWebExportChatGatingUtils: [["canExportChatFor", stripExportAcpFields]]
+    WAWebExportChatGatingUtils: [
+        ["canExportChatFor", stripExportAcpFields],
+        ["canExportChat", stripExportAcpFields]
+    ]
 } as const satisfies Record<string, readonly HookSpec[]>;
 
 type WatchedModuleName = keyof typeof MODULE_HOOKS;
@@ -141,7 +144,10 @@ export default definePlugin({
             );
 
             const exportUiReady = installed.has("WAWebLimitSharingUIUtils.isLimitSharingReceiverEnabledFor");
-            const exportGatingReady = installed.has("WAWebExportChatGatingUtils.canExportChatFor");
+            const exportGatingReady = hasAny(installed, "WAWebExportChatGatingUtils", [
+                "canExportChatFor",
+                "canExportChat"
+            ]);
             ctx.reportFeature(
                 "Export chat",
                 exportUiReady || exportGatingReady ? "ready" : "waiting",

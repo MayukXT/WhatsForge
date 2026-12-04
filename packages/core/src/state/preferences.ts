@@ -1,13 +1,22 @@
 /** Portable preferences. Captured history, audio bytes and local reading stay device-local. */
 import { RETIRED_PREFERENCE_KEYS } from "./retired";
 
-const KEYS = ["whatsforge.custom_sounds", "whatsforge.ignored_users", "whatsforge.focus_schedules"] as const;
+const KEYS = [
+    "whatsforge.custom_sounds",
+    "whatsforge.ignored_users",
+    "whatsforge.focus_schedules",
+    "whatsforge.global_sound"
+] as const;
 export const PORTABLE_PREFERENCE_KEYS = KEYS;
 type Key = (typeof KEYS)[number];
 export type PreferenceBackup = { version: 1; values: Partial<Record<Key, unknown>>; warnings?: string[] };
 const jid = /^[A-Za-z0-9._:-]+@[A-Za-z0-9._:-]+$/;
+const SOUND_VALUE_RE = /^(whatsapp-default|marimba|pop|bell|pulse|harp|asset:[A-Za-z0-9:_-]{1,58})$/;
 
 function valid(key: Key, value: unknown): boolean {
+    if (key === "whatsforge.global_sound") {
+        return typeof value === "string" && SOUND_VALUE_RE.test(value);
+    }
     if (key === "whatsforge.focus_schedules") {
         return Array.isArray(value) && value.length <= 200;
     }
@@ -22,10 +31,7 @@ function valid(key: Key, value: unknown): boolean {
     return (
         entries.length <= 5000 &&
         entries.every(
-            ([id, setting]) =>
-                jid.test(id) &&
-                typeof setting === "string" &&
-                /^(whatsapp-default|marimba|pop|bell|pulse|harp|asset:[A-Za-z0-9:_-]{1,58})$/.test(setting)
+            ([id, setting]) => jid.test(id) && typeof setting === "string" && SOUND_VALUE_RE.test(setting)
         )
     );
 }
@@ -38,7 +44,16 @@ export function preferenceBackup(): PreferenceBackup {
         try {
             const raw = localStorage.getItem(key);
             if (raw === null) continue;
-            const value: unknown = JSON.parse(raw);
+            let value: unknown;
+            if (key === "whatsforge.global_sound") {
+                try {
+                    value = JSON.parse(raw);
+                } catch {
+                    value = raw;
+                }
+            } else {
+                value = JSON.parse(raw);
+            }
             if (!valid(key, value))
                 throw Error("A stored chat preference is invalid; backup was not created.");
             values[key] = value;
@@ -65,7 +80,7 @@ export function preferenceWrites(backup: unknown): Map<string, string | null> {
         }
         const value = data.values[key];
         if (!valid(key, value)) throw Error("Invalid preference value");
-        writes.set(key, JSON.stringify(value));
+        writes.set(key, key === "whatsforge.global_sound" ? String(value) : JSON.stringify(value));
     }
     return writes;
 }

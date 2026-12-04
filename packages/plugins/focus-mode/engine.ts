@@ -92,6 +92,7 @@ export interface FocusEngine {
     removeSchedule: (id: string) => boolean;
     skipScheduleToday: (scheduleId: string) => void;
     refreshSettings: () => void;
+    reloadSchedules: () => void;
     tick: (now?: number) => void;
 }
 
@@ -764,6 +765,17 @@ export function createFocusEngine(ctx: PluginContext): FocusEngine {
         notify(nowMs);
     };
 
+    const reloadSchedules = () => {
+        if (disposed) return;
+        const nowMs = Date.now();
+        schedules = loadSchedulesFromStorage();
+        skippedOccurrences.clear();
+        for (const key of loadSkippedFromStorage(nowMs)) skippedOccurrences.add(key);
+        evaluateSchedules(nowMs);
+        ensureTimers(nowMs);
+        notify(nowMs);
+    };
+
     return {
         init,
         dispose,
@@ -787,6 +799,7 @@ export function createFocusEngine(ctx: PluginContext): FocusEngine {
         removeSchedule,
         skipScheduleToday,
         refreshSettings,
+        reloadSchedules,
         tick
     };
 }

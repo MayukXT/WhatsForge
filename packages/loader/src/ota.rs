@@ -23,6 +23,101 @@ use windows::Win32::Networking::WinHttp::{
 
 use crate::{install, log, paths, reg, sha256, state, whatsapp, win};
 
+const OTA_ERROR_MAX_BYTES: u64 = 64 * 1024;
+
+pub fn cleanup_stale_ota() {
+    let ota_dir = paths::ota_dir();
+    if ota_dir.is_dir() {
+        let _ = fs::remove_dir_all(&ota_dir);
+    }
+}
+
+pub fn take_pending_error() -> Option<String> {
+    let path = paths::ota_error_path();
+    let meta = fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > OTA_ERROR_MAX_BYTES {
+        let _ = fs::remove_file(&path);
+        return None;
+    }
+    let raw = fs::read_to_string(&path).ok();
+    let _ = fs::remove_file(&path);
+    let raw = raw?;
+    serde_json::from_str::<serde_json::Value>(&raw)
+        .ok()
+        .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
+}
+
+fn write_ota_error(msg: &str) {
+    let path = paths::ota_error_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(bytes) = serde_json::to_vec(&serde_json::json!({
+        "error": msg,
+        "at": win::timestamp(),
+    })) {
+        let _ = state::write_atomic_bytes(&path, &bytes);
+    }
+}
+
+fn copy_dir_files(src: &Path, dst: &Path) -> Result<()> {
+    if !src.is_dir() {
+        return Ok(());
+    }
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_file() {
+            fs::copy(&path, dst.join(entry.file_name()))?;
+        }
+    }
+    Ok(())
+}
+
+fn rollback_ota(install_dir: &Path, rollback_dir: &Path) {
+    let target_exe = paths::exe_in(install_dir);
+    let bak_exe = rollback_dir.join("whatsforge.exe");
+    if bak_exe.is_file() {
+        let _ = fs::copy(&bak_exe, &target_exe);
+    }
+    let bak_core = rollback_dir.join("core");
+    if bak_core.is_dir() {
+        let dst_core = install_dir.join("core");
+        let _ = copy_dir_files(&bak_core, &dst_core);
+    }
+    let bak_record = rollback_dir.join("install.json");
+    if bak_record.is_file() {
+        let _ = fs::copy(&bak_record, paths::record_in(install_dir));
+    }
+}
+
+fn write_updated_install_record(install_dir: &Path) {
+    let prev = paths::read_record(install_dir);
+    let autostart = prev
+        .as_ref()
+        .map_or_else(install::autostart_enabled, |r| r.autostart);
+    let manage_wa = prev
+        .as_ref()
+        .map(|r| r.manage_whatsapp_startup)
+        .unwrap_or(false);
+    let installed_at = prev
+        .map(|r| r.installed_at)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(win::timestamp);
+    let updated = paths::Record {
+        version: env!("CARGO_PKG_VERSION").into(),
+        installed_at,
+        dir: install_dir.display().to_string(),
+        core_build_id: install::core_build_id().to_string(),
+        autostart,
+        manage_whatsapp_startup: manage_wa,
+    };
+    if let Ok(bytes) = serde_json::to_vec_pretty(&updated) {
+        let _ = state::write_atomic_bytes(&paths::record_in(install_dir), &bytes);
+    }
+}
+
 pub const VERSION_URL: &str = "https://raw.githubusercontent.com/MayukXT/WhatsForge/main/version.json";
 const ALLOWED_HOSTS: &[&str] = &[
     "raw.githubusercontent.com",
@@ -340,7 +435,16 @@ pub fn apply_ota(install_dir: &Path, staged_exe: &Path, old_pid: u32) -> Result<
         }
         std::thread::sleep(std::time::Duration::from_millis(125));
     }
-    if old_pid > 0 {
+    if win::is_claimed(paths::LOADER_MUTEX) && old_pid > 0 {
+        log::warn("ota", format!("old loader pid {old_pid} held mutex; terminating"));
+        win::terminate_pid(old_pid);
+        for _ in 0..20 {
+            if !win::is_claimed(paths::LOADER_MUTEX) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    } else if old_pid > 0 {
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
 
@@ -350,6 +454,11 @@ pub fn apply_ota(install_dir: &Path, staged_exe: &Path, old_pid: u32) -> Result<
     let target_exe = paths::exe_in(install_dir);
     if target_exe.is_file() {
         let _ = fs::copy(&target_exe, rollback_dir.join("whatsforge.exe"));
+    }
+    let _ = copy_dir_files(&install_dir.join("core"), &rollback_dir.join("core"));
+    let rec_path = paths::record_in(install_dir);
+    if rec_path.is_file() {
+        let _ = fs::copy(&rec_path, rollback_dir.join("install.json"));
     }
 
     let mut last_err = None;
@@ -367,12 +476,14 @@ pub fn apply_ota(install_dir: &Path, staged_exe: &Path, old_pid: u32) -> Result<
     }
 
     if let Some(err) = last_err {
-        let _ = fs::copy(rollback_dir.join("whatsforge.exe"), &target_exe);
+        rollback_ota(install_dir, &rollback_dir);
         let _ = install::start_loader(install_dir);
-        let _ = fs::write(paths::ota_error_path(), format!("{{\"error\":\"{err}\"}}"));
+        write_ota_error(&format!("{err:#}"));
+        let _ = fs::remove_dir_all(&rollback_dir);
         return Err(err);
     }
 
+    write_updated_install_record(install_dir);
     if let Ok(key) = reg::Key::create(paths::UNINSTALL_KEY) {
         let _ = key.set_string("DisplayVersion", env!("CARGO_PKG_VERSION"));
     }
@@ -382,10 +493,29 @@ pub fn apply_ota(install_dir: &Path, staged_exe: &Path, old_pid: u32) -> Result<
     }
 
     if let Err(err) = install::start_loader(install_dir) {
-        let _ = fs::copy(rollback_dir.join("whatsforge.exe"), &target_exe);
+        rollback_ota(install_dir, &rollback_dir);
         let _ = install::start_loader(install_dir);
+        write_ota_error(&format!("{err:#}"));
+        let _ = fs::remove_dir_all(&rollback_dir);
         return Err(err);
     }
+
+    let mut new_claimed = false;
+    for _ in 0..40 {
+        if win::is_claimed(paths::LOADER_MUTEX) {
+            new_claimed = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(125));
+    }
+    if !new_claimed {
+        rollback_ota(install_dir, &rollback_dir);
+        let _ = install::start_loader(install_dir);
+        write_ota_error("Updated WhatsForge loader did not start cleanly; rolled back to previous version.");
+        let _ = fs::remove_dir_all(&rollback_dir);
+        bail!("updated loader failed to claim mutex; rolled back");
+    }
+
     let _ = whatsapp::restart();
     let _ = fs::remove_dir_all(&rollback_dir);
     let _ = fs::remove_file(staged_exe);
@@ -417,5 +547,30 @@ mod tests {
         assert!(verify_downloaded_installer(&p, data.len() as u64, &hash).is_ok());
         assert!(verify_downloaded_installer(&p, data.len() as u64, &"0".repeat(64)).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_ota_restores_exe_core_and_install_record() {
+        let root = std::env::temp_dir().join(format!("whatsforge-ota-rb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let rollback = root.join(".ota-rollback");
+        fs::create_dir_all(root.join("core")).unwrap();
+        fs::create_dir_all(rollback.join("core")).unwrap();
+
+        fs::write(rollback.join("whatsforge.exe"), b"old-exe").unwrap();
+        fs::write(rollback.join("core").join("whatsforge.js"), b"old-core").unwrap();
+        fs::write(rollback.join("install.json"), br#"{"version":"0.1.8"}"#).unwrap();
+
+        fs::write(paths::exe_in(&root), b"new-broken-exe").unwrap();
+        fs::write(paths::core_js_in(&root), b"new-broken-core").unwrap();
+        fs::write(paths::record_in(&root), br#"{"version":"0.1.9"}"#).unwrap();
+
+        rollback_ota(&root, &rollback);
+
+        assert_eq!(fs::read(paths::exe_in(&root)).unwrap(), b"old-exe");
+        assert_eq!(fs::read(paths::core_js_in(&root)).unwrap(), b"old-core");
+        assert_eq!(fs::read(paths::record_in(&root)).unwrap(), br#"{"version":"0.1.8"}"#);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

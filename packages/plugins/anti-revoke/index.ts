@@ -1,4 +1,10 @@
-import { definePlugin, getRewindStats, isRewindVaultAvailable } from "@whatsforge/core";
+import {
+    definePlugin,
+    getRewindStats,
+    isRewindVaultAvailable,
+    subscribeRewindRestored
+} from "@whatsforge/core";
+import type { StoredAttachment } from "./history";
 import { alternateId, captureMessages, hookEarlyIngestion, hookRevokes } from "./ingestion";
 import { mediaCapture } from "./media";
 import { createRamStore, historyPolicies, initDb, pruneExpiredHistory, retentionDays } from "./store";
@@ -93,12 +99,14 @@ export default definePlugin({
 
         const triggerRefresh = () => refreshBubbleDecorations?.();
         const recentHistoryIds = new Set<string>();
+        let retryMissingMedia: ((id: string, attachment: StoredAttachment) => void) | undefined;
         const ram = createRamStore(
             ctx,
             () => stopped,
             dbReady,
             id => alternateId(ctx, id),
-            triggerRefresh
+            triggerRefresh,
+            (id, attachment) => retryMissingMedia?.(id, attachment)
         );
         const media = mediaCapture(ctx, (id, attachment) => {
             ram.upsert(
@@ -114,6 +122,10 @@ export default definePlugin({
                 "live"
             );
             ram.schedulePrune(false);
+        });
+        retryMissingMedia = (id, attachment) => media.retryFromDescriptor(id, attachment);
+        const unsubRestored = subscribeRewindRestored(() => {
+            if (!stopped) void ram.rehydrateFromVault();
         });
 
         const capture = captureMessages(ctx, ram, media, recentHistoryIds, triggerRefresh, showRevokeToast);
@@ -131,6 +143,7 @@ export default definePlugin({
 
         ctx.dispose(() => {
             stopped = true;
+            unsubRestored();
             resolveDbReady(null);
             ram.dispose();
             store?.close();

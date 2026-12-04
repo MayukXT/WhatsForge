@@ -6,31 +6,58 @@ import {
     exportRewindHistory,
     formatStorageBytes,
     getCachedRewindStats,
-    getRewindStats,
+    getRewindStatsResult,
     importRewindHistory,
     isRewindVaultAvailable,
     REWIND_LIMIT_OPTIONS,
+    type RewindConfigPatch,
     type RewindMediaMode,
     type RewindVaultStats,
-    updateRewindConfig
+    updateRewindConfigResult
 } from "../../../state/rewind-bridge";
 import { h, type Node } from "../../host";
+import { SelectControl } from "./SelectControl";
 
 let statsInFlight = false;
+let statsAttempted = false;
+let statsError: string | undefined;
+let actionInFlight = false;
 let busyStatus: string | undefined;
+let busyIsError = false;
+
+export function resetRewindStorageUiState(): void {
+    statsInFlight = false;
+    statsAttempted = false;
+    statsError = undefined;
+    actionInFlight = false;
+    busyStatus = undefined;
+    busyIsError = false;
+}
 
 export function RewindStorageSection(onUpdate?: () => void): Node {
     if (!isRewindVaultAvailable()) return null;
 
-    const stats: RewindVaultStats | null = getCachedRewindStats();
-    if (!stats && !statsInFlight) {
+    const loadStats = () => {
+        if (statsInFlight) return;
         statsInFlight = true;
-        void getRewindStats()
-            .catch(() => null)
+        statsAttempted = true;
+        statsError = undefined;
+        void getRewindStatsResult()
+            .then(res => {
+                if (!res.ok) statsError = res.error ?? "Could not load Rewind storage details.";
+            })
+            .catch(() => {
+                statsError = "Could not load Rewind storage details.";
+            })
             .finally(() => {
                 statsInFlight = false;
                 onUpdate?.();
             });
+    };
+
+    const stats: RewindVaultStats | null = getCachedRewindStats();
+    if (!stats && !statsInFlight && !statsAttempted) {
+        loadStats();
     }
 
     const usedText = stats ? formatStorageBytes(stats.usedBytes) : "Calculating…";
@@ -48,30 +75,90 @@ export function RewindStorageSection(onUpdate?: () => void): Node {
         ? stats.limitBytes === 0
             ? `${usedText} used (Unlimited) · ${stats.messageCount} messages · ${stats.protectedCount} deleted/edited saved`
             : `${usedText} of ${limitText} used · ${stats.messageCount} messages · ${stats.protectedCount} deleted/edited saved`
-        : "Checking your saved Rewind storage…";
+        : statsError
+          ? statsError
+          : "Checking your saved Rewind storage…";
 
     const currentLimit = stats ? String(stats.limitBytes) : REWIND_LIMIT_OPTIONS[3]!.value;
     const currentMode: RewindMediaMode = stats?.mediaMode ?? "smart";
     const protectSaved = stats?.neverAutoDeleteProtected !== false;
+    const isBusy = actionInFlight;
 
     const runAction = async (label: string, work: () => Promise<{ ok: boolean; error?: string }>) => {
+        if (actionInFlight) return;
+        actionInFlight = true;
         busyStatus = label;
+        busyIsError = false;
         onUpdate?.();
         try {
             const res = await work();
-            if (!res.ok && res.error) busyStatus = res.error;
-            else busyStatus = undefined;
+            if (!res.ok && res.error) {
+                busyStatus = res.error;
+                busyIsError = true;
+            } else {
+                busyStatus = undefined;
+                busyIsError = false;
+            }
         } finally {
+            actionInFlight = false;
             if (busyStatus === label) busyStatus = undefined;
             onUpdate?.();
         }
+    };
+
+    const applyConfigPatch = (patch: RewindConfigPatch) => {
+        if (actionInFlight) return;
+        actionInFlight = true;
+        busyStatus = undefined;
+        busyIsError = false;
+        onUpdate?.();
+        void updateRewindConfigResult(patch)
+            .then(res => {
+                if (!res.ok) {
+                    busyStatus = res.error ?? "Could not save storage settings.";
+                    busyIsError = true;
+                }
+            })
+            .catch(() => {
+                busyStatus = "Could not save storage settings.";
+                busyIsError = true;
+            })
+            .finally(() => {
+                actionInFlight = false;
+                onUpdate?.();
+            });
     };
 
     return h(
         "div",
         { className: "wf-rewind-storage-card" },
         h("h4", { className: "wf-rewind-storage-heading" }, "Saved history storage & backup"),
-        h("p", { className: "wf-rewind-storage-summary" }, summaryLine),
+        h(
+            "p",
+            {
+                className: `wf-rewind-storage-summary${statsError && !stats ? " wf-transfer-feedback is-error" : ""}`
+            },
+            summaryLine
+        ),
+        !stats && statsError
+            ? h(
+                  "div",
+                  { className: "wf-rewind-backup-actions" },
+                  h(
+                      "button",
+                      {
+                          type: "button",
+                          className: "wf-btn-secondary",
+                          disabled: statsInFlight,
+                          onClick: () => {
+                              loadStats();
+                              onUpdate?.();
+                          }
+                      },
+                      statsInFlight ? "Retrying…" : "Retry"
+                  )
+              )
+            : null,
         stats && stats.limitBytes > 0
             ? h(
                   "div",
@@ -108,22 +195,19 @@ export function RewindStorageSection(onUpdate?: () => void): Node {
                 h(
                     "div",
                     { className: "wf-opt-control" },
-                    h(
-                        "select",
-                        {
-                            id: "wf-rw-limit",
-                            className: "wf-opt-select",
-                            value: currentLimit,
-                            onChange: (e: { target: { value: string } }) => {
-                                void updateRewindConfig({ limitBytes: Number(e.target.value) }).then(() =>
-                                    onUpdate?.()
-                                );
-                            }
-                        },
-                        REWIND_LIMIT_OPTIONS.map(opt =>
-                            h("option", { key: opt.value, value: opt.value }, opt.label)
-                        )
-                    )
+                    h(SelectControl, {
+                        id: "wf-rw-limit",
+                        ariaLabel: "Storage limit",
+                        value: currentLimit,
+                        disabled: isBusy,
+                        choices: REWIND_LIMIT_OPTIONS.map(opt => ({
+                            value: String(opt.value),
+                            label: opt.label
+                        })),
+                        onChange: (next: string) => {
+                            applyConfigPatch({ limitBytes: Number(next) });
+                        }
+                    })
                 )
             ),
             h(
@@ -146,20 +230,20 @@ export function RewindStorageSection(onUpdate?: () => void): Node {
                 h(
                     "div",
                     { className: "wf-opt-control" },
-                    h(
-                        "select",
-                        {
-                            id: "wf-rw-media-mode",
-                            className: "wf-opt-select",
-                            value: currentMode,
-                            onChange: (e: { target: { value: string } }) => {
-                                const mode = e.target.value === "full" ? "full" : "smart";
-                                void updateRewindConfig({ mediaMode: mode }).then(() => onUpdate?.());
-                            }
-                        },
-                        h("option", { value: "smart" }, "Smart (Recommended)"),
-                        h("option", { value: "full" }, "Full local copy")
-                    )
+                    h(SelectControl, {
+                        id: "wf-rw-media-mode",
+                        ariaLabel: "Media saving mode",
+                        value: currentMode,
+                        disabled: isBusy,
+                        choices: [
+                            { value: "smart", label: "Smart (Recommended)" },
+                            { value: "full", label: "Full local copy" }
+                        ],
+                        onChange: (next: string) => {
+                            const mode = next === "full" ? "full" : "smart";
+                            applyConfigPatch({ mediaMode: mode });
+                        }
+                    })
                 )
             ),
             h(
@@ -189,10 +273,11 @@ export function RewindStorageSection(onUpdate?: () => void): Node {
                             id: "wf-rw-protect",
                             type: "checkbox",
                             checked: protectSaved,
+                            disabled: isBusy,
                             onChange: (e: { target: { checked: boolean } }) => {
-                                void updateRewindConfig({
+                                applyConfigPatch({
                                     neverAutoDeleteProtected: e.target.checked
-                                }).then(() => onUpdate?.());
+                                });
                             }
                         }),
                         h("span", { className: "wf-slider" })
@@ -201,7 +286,16 @@ export function RewindStorageSection(onUpdate?: () => void): Node {
             )
         ),
 
-        busyStatus ? h("p", { className: "wf-setting-note" }, busyStatus) : null,
+        busyStatus
+            ? h(
+                  "p",
+                  {
+                      role: "status",
+                      className: busyIsError ? "wf-transfer-feedback is-error" : "wf-setting-note"
+                  },
+                  busyStatus
+              )
+            : null,
 
         h(
             "div",
@@ -211,6 +305,7 @@ export function RewindStorageSection(onUpdate?: () => void): Node {
                 {
                     type: "button",
                     className: "wf-btn-secondary",
+                    disabled: isBusy,
                     onClick: () => runAction("Saving messages backup…", () => exportRewindHistory(false))
                 },
                 "Back up messages only"
@@ -220,6 +315,7 @@ export function RewindStorageSection(onUpdate?: () => void): Node {
                 {
                     type: "button",
                     className: "wf-btn-secondary",
+                    disabled: isBusy,
                     onClick: () => runAction("Saving full backup…", () => exportRewindHistory(true))
                 },
                 "Back up with media"
@@ -229,6 +325,7 @@ export function RewindStorageSection(onUpdate?: () => void): Node {
                 {
                     type: "button",
                     className: "wf-btn-secondary",
+                    disabled: isBusy,
                     onClick: () => runAction("Restoring backup…", () => importRewindHistory())
                 },
                 "Restore backup"

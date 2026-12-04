@@ -10,6 +10,21 @@
 import type { PluginOption, SettingsSchema, SettingsValues } from "../../../plugins/types";
 import { settingsStore } from "../../../state/settings";
 import { h, type Node } from "../../host";
+import { SelectControl } from "./SelectControl";
+
+const stringDrafts = new Map<string, { raw: string; error: string }>();
+let draftEpoch = 0;
+let draftResetHooked = false;
+
+function ensureDraftResetHook(): void {
+    if (draftResetHooked || typeof window === "undefined" || typeof window.addEventListener !== "function")
+        return;
+    draftResetHooked = true;
+    window.addEventListener("whatsforge:preferences-changed", () => {
+        stringDrafts.clear();
+        draftEpoch += 1;
+    });
+}
 
 /** Stored value if the user has set one, schema default otherwise. */
 function valuesFor(schema: SettingsSchema, pluginId: string): SettingsValues {
@@ -39,7 +54,7 @@ export function OptionRows(
             // `when` is evaluated against the values as they are right now, so a
             // sub-option appears the moment its parent toggle is switched on.
             .filter(([, option]) => option.when?.(values) !== false)
-            .map(([key, option]) => row(pluginId, key, option, values[key], commit, enabled))
+            .map(([key, option]) => row(pluginId, key, option, values[key], commit, enabled, onUpdate))
     );
 }
 
@@ -49,7 +64,8 @@ function row(
     option: PluginOption,
     value: unknown,
     commit: (key: string, value: unknown) => void,
-    enabled: boolean
+    enabled: boolean,
+    onUpdate?: () => void
 ): Node {
     const id = `wf-opt-${pluginId}-${key}`;
     const label = h(
@@ -71,7 +87,7 @@ function row(
         h(
             "div",
             { className: "wf-opt-control" },
-            control(id, option, value, next => commit(key, next), !enabled)
+            control(id, option, value, next => commit(key, next), !enabled, onUpdate)
         )
     );
 }
@@ -81,7 +97,8 @@ function control(
     option: PluginOption,
     value: unknown,
     set: (value: unknown) => void,
-    disabled: boolean
+    disabled: boolean,
+    onUpdate?: () => void
 ): Node {
     switch (option.type) {
         case "boolean":
@@ -102,27 +119,27 @@ function control(
             );
 
         case "select":
-            return h(
-                "select",
-                {
-                    id,
-                    className: "wf-opt-select",
-                    "aria-label": option.label,
-                    value: String(value ?? option.default),
-                    disabled,
-                    onChange: (e: { target: { value: string } }) => set(e.target.value)
-                },
-                option.choices.map(choice =>
-                    h("option", { key: choice.value, value: choice.value }, choice.label)
-                )
-            );
+            return h(SelectControl, {
+                id,
+                ariaLabel: option.label,
+                value: String(value ?? option.default),
+                choices: option.choices.map(choice => ({
+                    value: String(choice.value),
+                    label: choice.label
+                })),
+                disabled,
+                onChange: set
+            });
 
         case "string": {
-            const problem = option.validate?.(String(value ?? ""));
+            ensureDraftResetHook();
+            const draft = stringDrafts.get(id);
+            const problem = draft?.error ?? option.validate?.(String(value ?? ""));
             return h(
                 "div",
                 { className: "wf-opt-field" },
                 h(option.multiline ? "textarea" : "input", {
+                    key: `${id}:${draftEpoch}`,
                     id,
                     className: `wf-opt-input${typeof problem === "string" ? " invalid" : ""}`,
                     "aria-label": option.label,
@@ -132,9 +149,15 @@ function control(
                     disabled,
                     // Uncontrolled: a controlled input re-rendered on every
                     // keystroke loses the caret position mid-word.
-                    defaultValue: String(value ?? ""),
+                    defaultValue: draft ? draft.raw : String(value ?? ""),
                     onBlur: (e: { target: { value: string } }) => {
-                        if (typeof option.validate?.(e.target.value) === "string") return;
+                        const err = option.validate?.(e.target.value);
+                        if (typeof err === "string") {
+                            stringDrafts.set(id, { raw: e.target.value, error: err });
+                            onUpdate?.();
+                            return;
+                        }
+                        stringDrafts.delete(id);
                         set(e.target.value);
                     }
                 }),

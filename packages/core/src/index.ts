@@ -11,7 +11,6 @@ import { describe, type Find, lazy, resolve } from "./modules/find";
 import { allRecords, install, isInstalled, moduleCount, onDefine } from "./modules/registry";
 import { initAlertBridge } from "./notifications";
 import { all, get, initPlugins, isRunning, riskOf, toggle } from "./plugins";
-import { flushHostStateSync, hydrateFromHostState } from "./state/host-bridge";
 import { settingsStore } from "./state/settings";
 import { react, reactDom } from "./ui/host";
 import { mount, mounted, syncPanelMount, unmount } from "./ui/rail";
@@ -48,9 +47,7 @@ function boot(): void {
     // Hydrate from the native host vault before plugins or themes boot so
     // post-logout restores and strict Focus Lock engage prior to first paint.
     try {
-        const res = hydrateFromHostState();
-        if (res.hydrated) settingsStore.reloadFromStorage();
-        else if (res.needsInitialUpload) flushHostStateSync(settingsStore.get());
+        settingsStore.flushPendingInitialUpload();
     } catch (err) {
         log.error("core.hostHydrate", err);
     }

@@ -124,6 +124,7 @@ function unwrapStoredBuffer(value: unknown, fallbackMime: string): Blob | undefi
 
 function hasImmutableCredentials(desc: MediaDescriptor | undefined): boolean {
     if (!desc) return false;
+    if (desc.isNewsletter) return Boolean(desc.directPath || desc.staticUrl || desc.filehash);
     return Boolean(desc.filehash && (desc.directPath || desc.staticUrl) && desc.mediaKey && desc.encFilehash);
 }
 

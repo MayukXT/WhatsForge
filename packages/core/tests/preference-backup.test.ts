@@ -107,3 +107,17 @@ it("rolls back a partial storage failure and keeps the running configuration", (
     expect(settingsStore.getGeneral().developerMode).toBe(true);
     expect(localStorage.getItem(sound)).toContain("bell");
 });
+
+it("exports, restores, and factory-resets global sound and focus session keys without quoting global sound", () => {
+    localStorage.setItem("whatsforge.global_sound", "pulse");
+    localStorage.setItem("whatsforge.focus_skipped", "skip-1");
+    const backup = settingsStore.exportJson();
+    expect(JSON.parse(backup).preferences.values["whatsforge.global_sound"]).toBe("pulse");
+
+    expect(settingsStore.reset()).toBe(true);
+    expect(localStorage.getItem("whatsforge.global_sound")).toBeNull();
+    expect(localStorage.getItem("whatsforge.focus_skipped")).toBeNull();
+
+    expect(settingsStore.importJson(backup)).toBe(true);
+    expect(localStorage.getItem("whatsforge.global_sound")).toBe("pulse");
+});

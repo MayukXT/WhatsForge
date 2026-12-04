@@ -1563,3 +1563,193 @@ it("backfills pre-existing IndexedDB records to Windows Vault via batched RPC on
     ram.dispose();
     db.close();
 });
+
+it("snapshots vaultBatch blobs before RAM eviction, retries IDB delete descriptors, and avoids poisoning failed Vault reads", async () => {
+    vi.stubGlobal("indexedDB", new IDBFactory());
+    vi.stubGlobal("IDBKeyRange", IDBKeyRange);
+    const { createRamStore, initDb, RAM_PERSISTED_BLOB_BYTES } = await import("../anti-revoke/store");
+    const retried: string[] = [];
+    const resolveRpc = (id: number, response: Record<string, unknown>) => {
+        const fn = (globalThis as Record<PropertyKey, unknown>)[Symbol.for("whatsforge.rpc.resolve")] as
+            | ((reqId: number, res: Record<string, unknown>) => void)
+            | undefined;
+        fn?.(id, response);
+    };
+
+    const savedPayloads: Record<string, unknown>[] = [];
+    let failReadCount = 1;
+    let readAttempts = 0;
+    vi.stubGlobal("__whatsforge_rewind_rpc", (raw: string) => {
+        const parsed = JSON.parse(raw) as { reqId: number; op: string; [k: string]: unknown };
+        queueMicrotask(() => {
+            if (parsed.op === "listProtected") {
+                resolveRpc(parsed.reqId, { ok: true, records: [] });
+                return;
+            }
+            if (parsed.op === "saveRecord") {
+                const rec = parsed.record as Record<string, unknown>;
+                savedPayloads.push(rec);
+                resolveRpc(parsed.reqId, {
+                    ok: true,
+                    stats: {
+                        usedBytes: 0,
+                        limitBytes: 0,
+                        messageCount: savedPayloads.length,
+                        protectedCount: 0,
+                        mediaCount: savedPayloads.length,
+                        mediaMode: "smart",
+                        neverAutoDeleteProtected: true,
+                        normalMediaDays: 3,
+                        warningLevel: "none"
+                    }
+                });
+                return;
+            }
+            if (parsed.op === "saveBatch") {
+                savedPayloads.push(...((parsed.records as Record<string, unknown>[]) ?? []));
+                resolveRpc(parsed.reqId, {
+                    ok: true,
+                    stats: {
+                        usedBytes: 0,
+                        limitBytes: 0,
+                        messageCount: savedPayloads.length,
+                        protectedCount: 0,
+                        mediaCount: savedPayloads.length,
+                        mediaMode: "smart",
+                        neverAutoDeleteProtected: true,
+                        normalMediaDays: 3,
+                        warningLevel: "none"
+                    }
+                });
+                return;
+            }
+            if (parsed.op === "readRecord") {
+                readAttempts += 1;
+                if (failReadCount > 0) {
+                    failReadCount -= 1;
+                    resolveRpc(parsed.reqId, { ok: false, error: "transient ipc error" });
+                    return;
+                }
+                resolveRpc(parsed.reqId, {
+                    ok: true,
+                    record: {
+                        id: "false_peer@c.us_3EB0RETRYVAULT",
+                        chatId: "peer@c.us",
+                        sender: "peer@c.us",
+                        originalText: "recovered after retry",
+                        currentText: "recovered after retry",
+                        isDeleted: true,
+                        isEdited: false,
+                        createdAt: 1000,
+                        updatedAt: 2000,
+                        revisions: [{ text: "recovered after retry", timestamp: 1000 }]
+                    }
+                });
+                return;
+            }
+            resolveRpc(parsed.reqId, { ok: true });
+        });
+    });
+
+    const ctx = {
+        settings: { retentionDays: 30 },
+        log: { debug: vi.fn(), warn: vi.fn(), error: vi.fn() }
+    } as unknown as PluginContext;
+    const db = (await initDb(ctx))!;
+    const now = Date.now();
+    // Seed an unopened IDB record that only has a descriptor (no blob yet)
+    await new Promise<void>(resolve => {
+        const tx = db.transaction("messages", "readwrite");
+        tx.objectStore("messages").put({
+            id: "false_peer@c.us_3EB0IDBDESC",
+            chatId: "peer@c.us",
+            sender: "peer@c.us",
+            originalText: "",
+            currentText: "",
+            isDeleted: false,
+            isEdited: false,
+            createdAt: now - 1000,
+            updatedAt: now - 1000,
+            revisions: [{ text: "", timestamp: now - 1000 }],
+            attachment: {
+                kind: "image",
+                mime: "image/jpeg",
+                name: "pic.jpg",
+                size: 1024,
+                descriptor: {
+                    filehash: "abc",
+                    encFilehash: "def",
+                    directPath: "/v/pic",
+                    mediaKey: "k",
+                    mmsMediaType: "image",
+                    mimetype: "image/jpeg",
+                    isGif: false,
+                    isNewsletter: false,
+                    isViewOnce: false,
+                    isAnimated: false,
+                    isLottie: false
+                }
+            }
+        });
+        tx.oncomplete = () => resolve();
+    });
+
+    const ram = createRamStore(
+        ctx,
+        () => false,
+        Promise.resolve(db),
+        () => undefined,
+        undefined,
+        id => retried.push(id)
+    );
+    ram.attachDb(db);
+
+    // Push a > RAM_PERSISTED_BLOB_BYTES blob so tx.oncomplete immediately triggers evictIfNeeded().
+    const hugeBlob = new Blob(["vault-media-bytes"], {
+        type: "application/octet-stream"
+    });
+    Object.defineProperty(hugeBlob, "size", { value: RAM_PERSISTED_BLOB_BYTES + 1024 });
+    ram.upsert(
+        "false_peer@c.us_3EB0HUGE1",
+        () => ({
+            id: "false_peer@c.us_3EB0HUGE1",
+            chatId: "peer@c.us",
+            sender: "peer@c.us",
+            originalText: "big file",
+            currentText: "big file",
+            isDeleted: false,
+            isEdited: false,
+            createdAt: now,
+            updatedAt: now,
+            revisions: [{ text: "big file", timestamp: now }],
+            attachment: {
+                kind: "document",
+                mime: "application/octet-stream",
+                name: "huge.bin",
+                size: RAM_PERSISTED_BLOB_BYTES + 1024,
+                blob: hugeBlob
+            }
+        }),
+        "live"
+    );
+
+    await vi.waitFor(() => {
+        const sent = savedPayloads.find(p => p.id === "false_peer@c.us_3EB0HUGE1");
+        expect(sent).toBeDefined();
+        expect((sent?.attachment as { blobBase64?: string } | undefined)?.blobBase64).toBeTruthy();
+    });
+
+    ram.markDeleted("false_peer@c.us_3EB0IDBDESC");
+    await vi.waitFor(() => {
+        expect(retried).toContain("false_peer@c.us_3EB0IDBDESC");
+    });
+
+    const first = await ram.read(db, "false_peer@c.us_3EB0RETRYVAULT");
+    expect(first).toBeNull();
+    const second = await ram.read(db, "false_peer@c.us_3EB0RETRYVAULT");
+    expect(readAttempts).toBe(2);
+    expect(second?.originalText).toBe("recovered after retry");
+
+    ram.dispose();
+    db.close();
+});

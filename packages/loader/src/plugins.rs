@@ -129,7 +129,7 @@ pub fn ensure_seeded(
 
     let readme = plugins_dir.join("README.md");
     if !readme.exists() {
-        let _ = std::fs::write(&readme, PLUGINS_README);
+        let _ = write_atomic(&readme, PLUGINS_README.as_bytes());
     }
 
     let registry_path = state_dir.join(SEEDED_FILE);
@@ -151,9 +151,9 @@ pub fn ensure_seeded(
         if !was_seeded && !target.exists() {
             std::fs::create_dir_all(&target)
                 .with_context(|| format!("could not create {}", target.display()))?;
-            std::fs::write(target.join("index.js"), item.code_js)
+            write_atomic(&target.join("index.js"), item.code_js.as_bytes())
                 .with_context(|| format!("could not write {}/index.js", item.folder))?;
-            std::fs::write(target.join("plugin.json"), item.manifest_json)
+            write_atomic(&target.join("plugin.json"), item.manifest_json.as_bytes())
                 .with_context(|| format!("could not write {}/plugin.json", item.folder))?;
             seeded.insert(item.folder.to_string());
             registry_dirty = true;
@@ -174,11 +174,11 @@ pub fn ensure_seeded(
                     let same_manifest = std::fs::read_to_string(&manifest_path)
                         .is_ok_and(|cur| cur == item.manifest_json);
                     if !same_code {
-                        std::fs::write(&index_path, item.code_js)
+                        write_atomic(&index_path, item.code_js.as_bytes())
                             .with_context(|| format!("could not update {}/index.js", item.folder))?;
                     }
                     if !same_manifest {
-                        std::fs::write(&manifest_path, item.manifest_json)
+                        write_atomic(&manifest_path, item.manifest_json.as_bytes())
                             .with_context(|| format!("could not update {}/plugin.json", item.folder))?;
                     }
                 }
@@ -494,6 +494,11 @@ pub fn discover_plugins(plugins_dir: &Path) -> Vec<DiskPluginPayload> {
         });
     }
 
+    payloads.sort_by(|a, b| {
+        (a.origin != "builtin")
+            .cmp(&(b.origin != "builtin"))
+            .then_with(|| a.folder.cmp(&b.folder))
+    });
     payloads
 }
 
@@ -684,5 +689,26 @@ mod tests {
         let output = normalize_custom_js(input);
         assert!(output.contains("const { definePlugin, h: createEl } = require(\"@whatsforge/core\");"));
         assert!(output.contains("module.exports = definePlugin({ id: 'x' });"));
+    }
+
+    #[test]
+    fn sorts_builtin_plugins_before_custom_plugins() {
+        let root = temp_dir("order");
+        let custom = root.join("00-custom-first");
+        let builtin = root.join("zz-builtin-last");
+        std::fs::create_dir_all(&custom).unwrap();
+        std::fs::create_dir_all(&builtin).unwrap();
+        std::fs::write(custom.join("index.js"), "module.exports = { id: 'c' };").unwrap();
+        std::fs::write(builtin.join("plugin.json"), r#"{"builtin":true}"#).unwrap();
+        std::fs::write(builtin.join("index.js"), "module.exports = { id: 'b' };").unwrap();
+
+        let discovered = discover_plugins(&root);
+        assert_eq!(discovered.len(), 2);
+        assert_eq!(discovered[0].origin, "builtin");
+        assert_eq!(discovered[0].folder, "zz-builtin-last");
+        assert_eq!(discovered[1].origin, "custom");
+        assert_eq!(discovered[1].folder, "00-custom-first");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

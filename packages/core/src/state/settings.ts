@@ -5,7 +5,9 @@
  */
 import { log } from "../log";
 import {
+    FOCUS_SESSION_STORAGE_KEY,
     flushHostStateSync,
+    HOST_PREFERENCE_KEYS,
     hydrateFromHostState,
     installHostStateUpdateListener,
     notifyHostStateChanged
@@ -171,13 +173,15 @@ class SettingsStore {
     private listeners: Set<Listener> = new Set();
     private activeTab: string = "plugins";
     private isPanelOpen: boolean = false;
+    private initialUploadPending: boolean = false;
 
     constructor() {
         const hydration = hydrateFromHostState();
         this.state = this.load();
         if (hydration.needsInitialUpload) {
+            this.initialUploadPending = true;
             queueMicrotask(() => {
-                flushHostStateSync(this.state);
+                this.flushPendingInitialUpload();
             });
         }
         installHostStateUpdateListener(() => {
@@ -186,11 +190,20 @@ class SettingsStore {
         });
     }
 
+    public flushPendingInitialUpload(): void {
+        if (!this.initialUploadPending) return;
+        this.initialUploadPending = false;
+        flushHostStateSync(this.state);
+    }
+
     public reloadFromStorage(): void {
         const hydration = hydrateFromHostState();
         this.state = this.load();
         if (hydration.needsInitialUpload) {
+            this.initialUploadPending = false;
             flushHostStateSync(this.state);
+        } else if (hydration.hydrated) {
+            this.initialUploadPending = false;
         }
         this.notify();
     }
@@ -231,6 +244,8 @@ class SettingsStore {
     }
 
     private save(): void {
+        this.initialUploadPending = false;
+        let wroteLocal = false;
         try {
             if (typeof window !== "undefined" && window.localStorage) {
                 const previous = localStorage.getItem(STORAGE_KEY);
@@ -239,14 +254,17 @@ class SettingsStore {
                 }
                 const serialized = JSON.stringify(this.state);
                 localStorage.setItem(STORAGE_KEY, serialized);
+                wroteLocal = true;
                 if (!parseStoredSettings(localStorage.getItem(BACKUP_STORAGE_KEY))) {
                     localStorage.setItem(BACKUP_STORAGE_KEY, serialized);
                 }
+            } else {
+                wroteLocal = true;
             }
         } catch (err) {
             log.error("settings", "failed to save settings to localStorage", err);
         }
-        notifyHostStateChanged(false, this.state);
+        if (wroteLocal) notifyHostStateChanged(false, this.state);
         this.notify();
     }
 
@@ -362,6 +380,8 @@ class SettingsStore {
     public reset(): boolean {
         const next = defaultSettings();
         const writes = preferenceWrites({ version: 1, values: {} });
+        for (const key of HOST_PREFERENCE_KEYS) writes.set(key, null);
+        writes.set(FOCUS_SESSION_STORAGE_KEY, null);
         writes.set(STORAGE_KEY, JSON.stringify(next));
         writes.set(BACKUP_STORAGE_KEY, JSON.stringify(next));
         try {
@@ -370,6 +390,7 @@ class SettingsStore {
             log.error("settings", "reset failed; existing preferences retained", error);
             return false;
         }
+        this.initialUploadPending = false;
         this.state = next;
         if (typeof window !== "undefined" && typeof window.dispatchEvent === "function")
             window.dispatchEvent(new Event("whatsforge:preferences-changed"));

@@ -535,7 +535,7 @@ function installGlobalListeners(): void {
         const target = event.target as HTMLElement | null;
         if (!target?.closest) return;
 
-        const mine = target.closest('[aria-label="WhatsForge"], .wf-rail-icon');
+        const mine = target.closest('[aria-label^="WhatsForge"], .wf-rail-mark-wrap, .wf-rail-icon');
         if (mine) {
             railActivated(event);
             return;

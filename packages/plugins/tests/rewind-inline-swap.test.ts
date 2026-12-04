@@ -134,8 +134,8 @@ it("places deleted text inside multiple concurrent bubbles for screenshots and r
         hydrateMissingBlobs: () => undefined
     };
 
-    const stopDecorations = hookBubbleDecorations(h.ctx, () => null, ram, media);
-    cleanup.push(stopDecorations);
+    cleanup.push(h.stop);
+    hookBubbleDecorations(h.ctx, () => null, ram, media);
 
     // Swap first bubble via popover upward-left arrow button.
     const badge1 = b1.querySelector<HTMLButtonElement>(".wf-rewind-badge")!;
@@ -261,8 +261,8 @@ it("swaps reply body instead of quoted preview text on quoted-reply bubbles and 
         retryFromDescriptor: () => undefined,
         hydrateMissingBlobs: () => undefined
     };
-    const stopDecorations = hookBubbleDecorations(h.ctx, () => null, ram, media);
-    cleanup.push(stopDecorations);
+    cleanup.push(h.stop);
+    hookBubbleDecorations(h.ctx, () => null, ram, media);
 
     bubble.querySelector<HTMLButtonElement>(".wf-rewind-badge")!.click();
     await vi.waitFor(() =>
@@ -282,4 +282,180 @@ it("swaps reply body instead of quoted preview text on quoted-reply bubbles and 
     expect(bubble.querySelector(".wf-swapped-content")).toBeNull();
     expect(quote.textContent).toContain("Quoted original message");
     expect(bubble.textContent).toContain("Current edited reply body");
+});
+
+it("sets isNewsletter accurately for channel media descriptors and resets swapped DOM across recycled bubble keys", async () => {
+    const { mediaDescriptorOf } = await import("../anti-revoke/history");
+    const desc = mediaDescriptorOf({
+        id: "false_12345@newsletter_3EB0CHAN1",
+        type: "image",
+        filehash: "chanhash",
+        directPath: "/v/chan",
+        mimetype: "image/jpeg"
+    });
+    expect(desc?.isNewsletter).toBe(true);
+
+    // Verify swapped bubble DOM restores cleanly even when bubble is recycled to another swapped message
+    const h = domContext(antiRevoke, { showDeletedInChat: true, showEditedInChat: true });
+    h.start();
+    cleanup.push(h.stop);
+
+    const bubble = document.createElement("div");
+    bubble.setAttribute("data-id", "false_a@c.us_EDIT_A");
+    bubble.innerHTML = `<div class="native-body"><div><span class="selectable-text">msg A v2</span><div data-testid="msg-meta"><span data-testid="msg-edited">Edited</span></div></div></div>`;
+    const main = document.createElement("div");
+    main.id = "main";
+    main.append(bubble);
+    document.body.append(main);
+
+    const ram = createRamStore(
+        h.ctx,
+        () => false,
+        Promise.resolve(null),
+        id => id
+    );
+    cleanup.push(() => ram.dispose());
+    for (const [id, orig, cur] of [
+        ["false_a@c.us_EDIT_A", "msg A v1", "msg A v2"],
+        ["false_a@c.us_EDIT_B", "msg B v1", "msg B v2"]
+    ] as const) {
+        ram.upsert(
+            id,
+            () => ({
+                id,
+                chatId: "a@c.us",
+                sender: "a@c.us",
+                originalText: orig,
+                currentText: cur,
+                isDeleted: false,
+                isEdited: true,
+                createdAt: 1000,
+                updatedAt: 2000,
+                revisions: [
+                    { text: orig, timestamp: 1000 },
+                    { text: cur, timestamp: 2000 }
+                ]
+            }),
+            "live"
+        );
+    }
+
+    const media = {
+        captureFromMessage: () => undefined,
+        getProgress: () => undefined,
+        subscribeProgress: () => () => undefined,
+        retryFromDescriptor: () => undefined,
+        hydrateMissingBlobs: () => undefined
+    };
+    const rescan = hookBubbleDecorations(h.ctx, () => null, ram, media);
+
+    // Swap msg A inline
+    bubble.querySelector<HTMLButtonElement>(".wf-rewind-badge")!.click();
+    await vi.waitFor(() =>
+        expect(document.querySelector<HTMLButtonElement>(".wf-rewind-place-btn")?.hidden).toBe(false)
+    );
+    document.querySelector<HTMLButtonElement>(".wf-rewind-place-btn")!.click();
+    expect(bubble.querySelector(".wf-swapped-text")?.textContent).toBe("msg A v1");
+
+    // Recycle same DOM element to msg B without prior un-rewind -> previous swap DOM for A must be replaced cleanly!
+    bubble.setAttribute("data-id", "false_a@c.us_EDIT_B");
+    bubble.querySelector(".selectable-text:not(.wf-swapped-text)")!.textContent = "msg B v2";
+    rescan();
+    expect(bubble.querySelector(".wf-swapped-content")).toBeNull();
+    expect(bubble.querySelector(".wf-rewind-badge")?.textContent).toContain("Rewind");
+});
+
+it("hides Desktop recalled placeholder without selectable-text or data-icon, keeps msg-meta, and suppresses duplicate auto-reveal box during inline swap", async () => {
+    const h = domContext(antiRevoke, {
+        showDeletedInChat: true,
+        autoRevealDeleted: true
+    });
+    cleanup.push(h.stop);
+    h.ctx.messageId = m => {
+        const raw = (m as { id?: string | { _serialized?: string } }).id;
+        return typeof raw === "string" ? raw : (raw?._serialized ?? "");
+    };
+
+    const bubble = document.createElement("div");
+    bubble.setAttribute("data-id", "true_peer@c.us_3EB0DELRECALLED");
+    bubble.innerHTML = `
+        <div data-testid="msg-container">
+            <span data-testid="tail-out"></span>
+            <div class="painted-body">
+                <div>
+                    <div class="msg-row-wrap">
+                        <div class="recalled-placeholder"><svg><title>recalled</title></svg><span>You deleted this message</span></div>
+                        <div class="meta-wrap"><div data-testid="msg-meta">4:08 am</div></div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    `;
+    const main = document.createElement("div");
+    main.id = "main";
+    main.append(bubble);
+    document.body.append(main);
+
+    const ram = createRamStore(
+        h.ctx,
+        () => false,
+        Promise.resolve(null),
+        id => id
+    );
+    cleanup.push(() => ram.dispose());
+    const now = Date.now();
+    ram.upsert(
+        "true_peer@c.us_3EB0DELRECALLED",
+        () => ({
+            id: "true_peer@c.us_3EB0DELRECALLED",
+            chatId: "peer@c.us",
+            sender: "me@c.us",
+            originalText: "hi",
+            currentText: "hi",
+            isDeleted: true,
+            isEdited: false,
+            createdAt: now - 1000,
+            updatedAt: now,
+            revisions: [{ text: "hi", timestamp: now - 1000 }]
+        }),
+        "live"
+    );
+
+    const media = {
+        captureFromMessage: () => undefined,
+        getProgress: () => undefined,
+        subscribeProgress: () => () => undefined,
+        retryFromDescriptor: () => undefined,
+        hydrateMissingBlobs: () => undefined
+    };
+    hookBubbleDecorations(h.ctx, () => null, ram, media);
+
+    await vi.waitFor(() => {
+        const rev = bubble.querySelector(".wf-revealed-text");
+        expect(rev?.textContent).toBe("hi");
+        // Revealed card must sit inside painted-body, never outside under msg-container!
+        expect(rev?.parentElement?.className).toBe("painted-body");
+    });
+
+    // Click Rewind -> click inline place (↖)
+    bubble.querySelector<HTMLButtonElement>(".wf-rewind-badge")!.click();
+    await vi.waitFor(() =>
+        expect(document.querySelector<HTMLButtonElement>(".wf-rewind-place-btn")?.hidden).toBe(false)
+    );
+    document.querySelector<HTMLButtonElement>(".wf-rewind-place-btn")!.click();
+
+    await vi.waitFor(() => {
+        expect(bubble.querySelector(".wf-swapped-text")?.textContent).toBe("hi");
+    });
+    expect(bubble.querySelector(".recalled-placeholder")?.getAttribute("data-wf-swap-hidden")).toBe("true");
+    expect(bubble.querySelector("[data-testid='msg-meta']")?.getAttribute("data-wf-swap-hidden")).toBeNull();
+    expect(bubble.querySelector(".wf-revealed-text")).toBeNull();
+
+    // Un-rewind restores native placeholder cleanly and re-renders auto-reveal box
+    bubble.querySelector<HTMLButtonElement>(".wf-rewind-badge")!.click();
+    expect(bubble.querySelector(".wf-swapped-content")).toBeNull();
+    expect(bubble.querySelector(".recalled-placeholder")?.getAttribute("data-wf-swap-hidden")).toBeNull();
+    await vi.waitFor(() => {
+        expect(bubble.querySelector(".wf-revealed-text")?.textContent).toBe("hi");
+    });
 });

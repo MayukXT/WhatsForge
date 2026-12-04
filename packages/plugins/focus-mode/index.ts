@@ -209,7 +209,18 @@ export default definePlugin({
         };
         activeRuntime = runtime;
 
+        const onPrefsChanged = () => {
+            engine.reloadSchedules();
+            syncAll();
+        };
+        if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+            window.addEventListener("whatsforge:preferences-changed", onPrefsChanged);
+        }
+
         ctx.dispose(() => {
+            if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+                window.removeEventListener("whatsforge:preferences-changed", onPrefsChanged);
+            }
             unsubscribe();
             picker.dispose();
             blackout.dispose();

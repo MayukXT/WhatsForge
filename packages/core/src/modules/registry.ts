@@ -45,10 +45,17 @@ function notifyModule(name: string, value: unknown): void {
 
 let realDefine: DefineFn | undefined;
 let installed = false;
+let lateInjected = false;
 let seen = 0;
 let defining = 0;
 
-function makeRecord(name: string, deps: unknown, factory: Factory, priority?: number): ModuleRecord {
+function makeRecord(
+    name: string,
+    deps: unknown,
+    factory: Factory,
+    priority?: number,
+    sourceFactory: Factory = factory
+): ModuleRecord {
     let source: string | undefined;
     return {
         name,
@@ -60,7 +67,7 @@ function makeRecord(name: string, deps: unknown, factory: Factory, priority?: nu
         get source() {
             if (source === undefined) {
                 try {
-                    source = String(factory);
+                    source = String(sourceFactory);
                 } catch {
                     source = "";
                 }
@@ -116,7 +123,7 @@ function interceptDefine(
     priority?: number
 ): unknown {
     let effective = factory;
-    let record = makeRecord(name, deps, factory, priority);
+    let record = makeRecord(name, deps, factory, priority, factory);
 
     if (transforms.length > 0 && typeof factory === "function") {
         for (const { owner, transform } of transforms) {
@@ -124,7 +131,7 @@ function interceptDefine(
                 const next = transform(record, effective);
                 if (typeof next === "function" && next !== effective) {
                     effective = matchArity(next, factory);
-                    record = makeRecord(name, deps, effective, priority);
+                    record = makeRecord(name, deps, effective, priority, factory);
                 }
             } catch (err) {
                 log.error("registry.transform", `${owner} on ${name}`, err);
@@ -172,6 +179,7 @@ export function install(): void {
         // Late injection. Everything defined before now is invisible to us and
         // only reachable through require(), which is worth knowing about.
         realDefine = existing;
+        lateInjected = true;
         log.warn("registry", "__d already existed — injected late, early modules will not be recorded");
     }
 
@@ -249,6 +257,10 @@ export function moduleCount(): number {
 
 export function isInstalled(): boolean {
     return installed;
+}
+
+export function isLateInjected(): boolean {
+    return lateInjected;
 }
 
 export function onDefine(listener: (record: ModuleRecord) => void): () => void {

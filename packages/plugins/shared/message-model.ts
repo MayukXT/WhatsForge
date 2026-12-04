@@ -60,7 +60,9 @@ export function findMessage(
     index?: ChatMessageIndex
 ): Model | undefined {
     if (isSerializedMessageId(id)) {
-        return (ctx.alias("messages") as Model | undefined)?.MsgCollection?.get?.(id);
+        const fromCollection = (ctx.alias("messages") as Model | undefined)?.MsgCollection?.get?.(id);
+        if (fromCollection) return fromCollection;
+        if (index) return lookupChatMessage(index, id);
     }
     if (index) return lookupChatMessage(index, id);
     const current = chat ?? (ctx.alias("chats") as Model | undefined)?.ChatCollection?.getActive?.();

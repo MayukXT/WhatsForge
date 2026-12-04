@@ -3,6 +3,7 @@ import {
     deleteHostSoundAsset,
     mirrorHostSoundAsset,
     readHostSoundAssets,
+    readHostSoundMeta,
     requestHostSoundAssets
 } from "@whatsforge/core";
 
@@ -49,9 +50,18 @@ export class SoundAssets {
         });
 
         let hostRecords = readHostSoundAssets();
+        const metaRecords = readHostSoundMeta();
         const seenIds = new Set(existing.map(item => item.id));
-        if (hostRecords.some(record => !seenIds.has(record.id)) || existing.length === 0) {
-            const hydrated = await requestHostSoundAssets().catch(() => hostRecords);
+        const hostRecordIds = new Set(hostRecords.map(record => record.id));
+        const missingFromHostAssets = metaRecords.some(
+            record => !seenIds.has(record.id) && !hostRecordIds.has(record.id)
+        );
+        if (
+            missingFromHostAssets ||
+            hostRecords.some(record => !seenIds.has(record.id)) ||
+            existing.length === 0
+        ) {
+            const hydrated = await requestHostSoundAssets(missingFromHostAssets).catch(() => hostRecords);
             if (hydrated.length > 0) hostRecords = hydrated;
         }
         const missingRecords = hostRecords.filter(record => !seenIds.has(record.id));

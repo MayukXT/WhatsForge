@@ -1,12 +1,12 @@
-import { definePlugin, type PluginContext, readHostBinding } from "@whatsforge/core";
+import { definePlugin, type PluginContext, readHostBinding, requestHost } from "@whatsforge/core";
 import { safeChatTitle } from "../shared/identity";
 
 /**
- * Default WhatsForge public Discord Application ID (replace once with the
- * registered "WhatsApp" Discord app ID before publishing public releases).
- * Regular users never need to configure this unless they want a custom icon.
+ * Default WhatsForge public Discord Application ID is compiled securely into
+ * the Windows loader from a private build-time value rather than stored as
+ * plaintext in extracted JS plugin files. When `customAppId` is empty (`""`),
+ * the loader fills in the compiled built-in ID automatically.
  */
-export const DEFAULT_DISCORD_APP_ID = "1313825792000000000";
 const DISCORD_PRESENCE_BINDING = "__whatsforge_discord_presence";
 
 interface ActiveChatSummary {
@@ -33,14 +33,19 @@ function getActiveChatSummary(ctx: PluginContext): ActiveChatSummary | null {
     };
 }
 
-function sendPresenceCommand(payload: Record<string, unknown>): boolean {
+interface PresenceOutcome {
+    ok?: boolean;
+    status?: string;
+    error?: string;
+}
+
+function sendPresenceCommand(payload: Record<string, unknown>): Promise<PresenceOutcome> | null {
     const fn = readHostBinding(DISCORD_PRESENCE_BINDING);
-    if (!fn) return false;
+    if (!fn) return null;
     try {
-        fn(JSON.stringify(payload));
-        return true;
+        return requestHost(fn, payload, 5_000, "Discord IPC timed out") as Promise<PresenceOutcome>;
     } catch {
-        return false;
+        return null;
     }
 }
 
@@ -129,12 +134,35 @@ export default definePlugin({
         let pushTimer: ReturnType<typeof setTimeout> | undefined;
         let lastSentSignature = "";
 
-        const clientId = () => String(ctx.settings.customAppId || "").trim() || DEFAULT_DISCORD_APP_ID;
+        const clientId = () => String(ctx.settings.customAppId || "").trim();
+
+        const reportOutcome = (res: PresenceOutcome) => {
+            if (stopped) return;
+            if (res.ok) {
+                ctx.reportFeature("Discord IPC", "ready", "Connected to Discord desktop Rich Presence.");
+                return;
+            }
+            if (res.status === "not-running") {
+                ctx.reportFeature(
+                    "Discord IPC",
+                    "waiting",
+                    "Discord desktop app is not running. Waiting to connect…"
+                );
+            } else if (res.status === "invalid-client-id" || res.status === "missing-client-id") {
+                ctx.reportFeature(
+                    "Discord IPC",
+                    "degraded",
+                    res.error || "Invalid or missing Discord Application ID."
+                );
+            } else if (res.error && res.error !== "Discord IPC timed out") {
+                ctx.reportFeature("Discord IPC", "degraded", res.error);
+            }
+        };
 
         const clearPresence = () => {
             if (lastSentSignature === "cleared") return;
             lastSentSignature = "cleared";
-            sendPresenceCommand({ action: "clear", clientId: clientId() });
+            void sendPresenceCommand({ action: "clear", clientId: clientId() });
         };
 
         const syncNow = () => {
@@ -171,7 +199,23 @@ export default definePlugin({
             const sig = JSON.stringify(payload);
             if (sig === lastSentSignature) return;
             lastSentSignature = sig;
-            sendPresenceCommand(payload);
+            const pending = sendPresenceCommand(payload);
+            if (!pending) {
+                lastSentSignature = "";
+                ctx.reportFeature(
+                    "Discord IPC",
+                    "waiting",
+                    "Waiting for the WhatsForge tray bridge to connect."
+                );
+                return;
+            }
+            void pending.then(res => {
+                if (stopped) return;
+                if (res && res.ok === false && res.error !== "Discord IPC timed out") {
+                    if (lastSentSignature === sig) lastSentSignature = "";
+                }
+                reportOutcome(res);
+            });
         };
 
         const scheduleSync = (delayMs = 800) => {

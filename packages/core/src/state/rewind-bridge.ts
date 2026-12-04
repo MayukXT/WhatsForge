@@ -41,6 +41,7 @@ export const REWIND_LIMIT_OPTIONS: readonly { value: string; label: string; byte
 ];
 
 const statsListeners = new Set<(stats: RewindVaultStats | null) => void>();
+const restoredListeners = new Set<() => void>();
 let lastStats: RewindVaultStats | null = null;
 
 function callVault(body: Record<string, unknown>, timeoutMs = 60_000): Promise<Record<string, unknown>> {
@@ -121,16 +122,38 @@ export function subscribeRewindStats(listener: (stats: RewindVaultStats | null) 
     };
 }
 
-export async function getRewindStats(): Promise<RewindVaultStats | null> {
+export function subscribeRewindRestored(listener: () => void): () => void {
+    restoredListeners.add(listener);
+    return () => {
+        restoredListeners.delete(listener);
+    };
+}
+
+export async function getRewindStatsResult(): Promise<{
+    ok: boolean;
+    stats: RewindVaultStats | null;
+    error?: string;
+}> {
     const res = await callVault({ op: "stats" }, 10_000);
-    if (!res.ok || !res.stats) return null;
+    if (!res.ok || !res.stats) {
+        return {
+            ok: false,
+            stats: null,
+            error: typeof res.error === "string" ? res.error : "Could not load Rewind storage details."
+        };
+    }
     const stats = res.stats as RewindVaultStats;
     reportRewindVaultStats(stats);
-    return stats;
+    return { ok: true, stats };
+}
+
+export async function getRewindStats(): Promise<RewindVaultStats | null> {
+    const res = await getRewindStatsResult();
+    return res.stats;
 }
 
 export async function saveRewindRecord(record: Record<string, unknown>): Promise<RewindVaultStats | null> {
-    const res = await callVault({ op: "saveRecord", record }, 15_000);
+    const res = await callVault({ op: "saveRecord", record }, 45_000);
     if (!res.ok || !res.stats) return null;
     const stats = res.stats as RewindVaultStats;
     reportRewindVaultStats(stats);
@@ -156,18 +179,42 @@ export async function listProtectedRewindRecords(): Promise<Record<string, unkno
     );
 }
 
+export async function readRewindRecordStatus(id: string): Promise<{
+    ok: boolean;
+    record: Record<string, unknown> | null;
+}> {
+    const res = await callVault({ op: "readRecord", id }, 20_000);
+    if (!res.ok) return { ok: false, record: null };
+    const rec = res.record && typeof res.record === "object" ? (res.record as Record<string, unknown>) : null;
+    return { ok: true, record: rec };
+}
+
 export async function readRewindRecord(id: string): Promise<Record<string, unknown> | null> {
-    const res = await callVault({ op: "readRecord", id }, 10_000);
-    if (!res.ok || !res.record || typeof res.record !== "object") return null;
-    return res.record as Record<string, unknown>;
+    const res = await readRewindRecordStatus(id);
+    return res.record;
+}
+
+export async function updateRewindConfigResult(patch: RewindConfigPatch): Promise<{
+    ok: boolean;
+    stats: RewindVaultStats | null;
+    error?: string;
+}> {
+    const res = await callVault({ op: "updateConfig", config: patch }, 30_000);
+    if (!res.ok || !res.stats) {
+        return {
+            ok: false,
+            stats: null,
+            error: typeof res.error === "string" ? res.error : "Could not save storage settings."
+        };
+    }
+    const stats = res.stats as RewindVaultStats;
+    reportRewindVaultStats(stats);
+    return { ok: true, stats };
 }
 
 export async function updateRewindConfig(patch: RewindConfigPatch): Promise<RewindVaultStats | null> {
-    const res = await callVault({ op: "updateConfig", config: patch }, 30_000);
-    if (!res.ok || !res.stats) return null;
-    const stats = res.stats as RewindVaultStats;
-    reportRewindVaultStats(stats);
-    return stats;
+    const res = await updateRewindConfigResult(patch);
+    return res.stats;
 }
 
 export async function exportRewindHistory(includeMedia: boolean): Promise<{
@@ -221,6 +268,13 @@ export async function importRewindHistory(): Promise<{
             stats?: RewindVaultStats;
         }) ?? {};
     if (summary.stats) reportRewindVaultStats(summary.stats);
+    for (const listener of [...restoredListeners]) {
+        try {
+            listener();
+        } catch {
+            // Isolated UI/plugin subscriber.
+        }
+    }
     pushAlert({
         id: "rewind-restore-done",
         severity: "info",

@@ -11,6 +11,15 @@ const root = resolvePath(import.meta.dirname, "..");
 const pnpmBin = process.platform === "win32" ? "pnpm.cmd" : "pnpm";
 const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
 const version = String(pkg.version || "0.0.0").trim();
+const cargoToml = readFileSync(join(root, "packages/loader/Cargo.toml"), "utf8");
+const cargoVersionMatch = cargoToml.match(/^version\s*=\s*"([^"]+)"/m);
+const cargoVersion = cargoVersionMatch?.[1]?.trim();
+if (!cargoVersion || cargoVersion !== version) {
+    console.error(
+        `Version mismatch: package.json=${version}, packages/loader/Cargo.toml=${cargoVersion ?? "unknown"}`
+    );
+    process.exit(1);
+}
 
 console.log(`Building WhatsForge v${version} release...`);
 execFileSync(pnpmBin, ["build"], {

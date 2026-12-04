@@ -17,7 +17,7 @@ use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 use crate::attach::{self, Status};
-use crate::{install, log, paths, startup, whatsapp, win};
+use crate::{install, log, ota, paths, startup, whatsapp, win};
 
 const TRAY_RGBA: &[u8] = include_bytes!(env!("WF_TRAY_RGBA"));
 const TRAY_SIZE: u32 = 32;
@@ -72,6 +72,7 @@ pub fn run(boot_mode: bool) -> Result<()> {
     install::verify(&dir)?;
 
     log::to_file(paths::log_path());
+    ota::cleanup_stale_ota();
     log::info(
         "loader",
         format!("starting {} from {}", env!("CARGO_PKG_VERSION"), dir.display()),

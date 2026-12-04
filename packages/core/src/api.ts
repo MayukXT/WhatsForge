@@ -60,9 +60,11 @@ export {
     readHostBinding,
     readHostFocusSession,
     readHostSoundAssets,
+    readHostSoundMeta,
     requestHostSoundAssets,
     saveHostFocusSession
 } from "./state/host-bridge";
+export { requestHost } from "./state/host-rpc";
 export {
     exportRewindHistory,
     formatStorageBytes,
@@ -75,9 +77,11 @@ export {
     type RewindMediaMode,
     type RewindVaultStats,
     readRewindRecord,
+    readRewindRecordStatus,
     reportRewindVaultStats,
     saveRewindBatch,
     saveRewindRecord,
+    subscribeRewindRestored,
     subscribeRewindStats,
     updateRewindConfig
 } from "./state/rewind-bridge";

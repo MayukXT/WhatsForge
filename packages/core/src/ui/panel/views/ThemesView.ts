@@ -261,11 +261,33 @@ export function ThemesView(props?: ThemesViewProps): Node {
                 const css = e.target.value;
                 settingsStore.getThemes().customCss = css;
                 applyTheme();
+                pendingCss = css;
+                ensureCssFlushHook();
                 clearTimeout(cssDebounce);
-                cssDebounce = setTimeout(() => settingsStore.updateThemes({ customCss: css }), 300);
-            }
+                cssDebounce = setTimeout(flushPendingCss, 300);
+            },
+            onBlur: () => flushPendingCss()
         })
     );
 }
 
 let cssDebounce: ReturnType<typeof setTimeout> | undefined;
+let pendingCss: string | undefined;
+let cssFlushHooked = false;
+
+function flushPendingCss(): void {
+    clearTimeout(cssDebounce);
+    cssDebounce = undefined;
+    if (pendingCss === undefined) return;
+    const css = pendingCss;
+    pendingCss = undefined;
+    settingsStore.updateThemes({ customCss: css });
+}
+
+function ensureCssFlushHook(): void {
+    if (cssFlushHooked || typeof window === "undefined" || typeof window.addEventListener !== "function")
+        return;
+    cssFlushHooked = true;
+    window.addEventListener("pagehide", flushPendingCss);
+    window.addEventListener("beforeunload", flushPendingCss);
+}
