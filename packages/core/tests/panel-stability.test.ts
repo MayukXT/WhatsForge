@@ -177,6 +177,14 @@ describe("panel navigation geometry", () => {
         });
         const openBridge = vi.fn();
         const refreshBridge = vi.fn();
+        const reply = async (bridge: typeof openBridge, ok = true) => {
+            const { reqId } = JSON.parse(bridge.mock.lastCall![0]);
+            const receive = (globalThis as Record<symbol, (id: number, data: unknown) => void>)[
+                Symbol.for("whatsforge.rpc.resolve")
+            ]!;
+            receive(reqId, { ok });
+            await Promise.resolve();
+        };
         vi.stubGlobal("window", {
             localStorage: globalThis.localStorage,
             __whatsforge_open_plugins: openBridge,
@@ -242,18 +250,28 @@ describe("panel navigation geometry", () => {
         expect(emptyCta).toBeDefined();
         emptyCta!.props.onClick();
         expect(openBridge).toHaveBeenCalledTimes(1);
+        await reply(openBridge);
 
         const addBtn = emptyCustomTree.find(
             el => el.type === "button" && String(el.props?.className).includes("wf-plugins-folder-btn")
         );
         addBtn!.props.onClick();
         expect(openBridge).toHaveBeenCalledTimes(2);
+        await reply(openBridge);
 
         const refreshBtn = emptyCustomTree.find(
             el => el.type === "button" && String(el.props?.className).includes("wf-plugins-refresh-btn")
         );
         refreshBtn!.props.onClick();
+        refreshBtn!.props.onClick();
         expect(refreshBridge).toHaveBeenCalledTimes(1);
+        const { getFolderFeedback } = await import("../src/ui/panel/plugin-folder-actions");
+        expect(getFolderFeedback().phase).toBe("pending");
+        await reply(refreshBridge, false);
+        expect(getFolderFeedback().phase).toBe("error");
+        refreshBtn!.props.onClick();
+        await reply(refreshBridge);
+        expect(getFolderFeedback().phase).toBe("success");
 
         // 2. With 1 custom plugin, Custom chip reads "Custom · 1" and filters strictly to custom rows with Custom badge
         register(customDef, { origin: "custom", folder: "custom-a" });

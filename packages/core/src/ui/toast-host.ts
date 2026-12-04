@@ -73,6 +73,11 @@ const TOAST_CSS = `
     from { opacity: 0; transform: translateY(8px); }
     to { opacity: 1; transform: translateY(0); }
 }
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+    .wf-toast-card button { transition: transform 120ms cubic-bezier(0.23, 1, 0.32, 1); }
+    .wf-toast-card button:not(:focus-visible):active { transform: scale(0.97); transition-duration: 75ms; }
+}
+@media (prefers-reduced-motion: reduce) { .wf-toast-card { animation: none; } }
 `;
 
 let unsubscribe: (() => void) | undefined;

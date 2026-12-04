@@ -29,6 +29,7 @@ import {
     ThemeIcon,
     WhatsForgeAssetLogo
 } from "../icons";
+import { subscribeFolderFeedback } from "./plugin-folder-actions";
 import { injectPanelStyles } from "./styles";
 import { AboutView } from "./views/AboutView";
 import { BackupView } from "./views/BackupView";
@@ -145,6 +146,7 @@ export function WhatsForgePanel(props?: WhatsForgePanelProps): Node {
     if (host?.useEffect) {
         host.useEffect(() => subscribeAlerts(update), []);
         host.useEffect(() => subscribeUpdates(update), []);
+        host.useEffect(() => subscribeFolderFeedback(update), []);
     }
 
     const versionNode = updateInfo.updateAvailable
@@ -236,29 +238,43 @@ export function WhatsForgePanel(props?: WhatsForgePanelProps): Node {
             h(
                 "div",
                 { className: "wf-categories-list" },
-                TABS.map(tab =>
-                    h(
-                        "button",
-                        {
-                            key: tab.id,
-                            type: "button",
-                            className: `wf-nav-item ${activeTab === tab.id ? "active" : ""}`,
-                            "aria-label": tab.label,
-                            "aria-current": activeTab === tab.id ? "page" : undefined,
-                            onClick: () => {
-                                settingsStore.setActiveTab(tab.id);
-                                update();
-                            }
-                        },
+                h(
+                    "div",
+                    { className: "wf-nav-track" },
+                    h("span", {
+                        className: "wf-nav-indicator",
+                        "aria-hidden": true,
+                        style: {
+                            "--wf-nav-index": Math.max(
+                                0,
+                                TABS.findIndex(tab => tab.id === activeTab)
+                            )
+                        }
+                    }),
+                    TABS.map(tab =>
                         h(
-                            "div",
-                            { className: "wf-nav-item-left" },
-                            tab.icon({ size: 18 }),
-                            h("span", null, tab.label)
-                        ),
-                        tab.id === "plugins"
-                            ? h("span", { className: "wf-nav-count" }, String(entries.length))
-                            : null
+                            "button",
+                            {
+                                key: tab.id,
+                                type: "button",
+                                className: `wf-nav-item ${activeTab === tab.id ? "active" : ""}`,
+                                "aria-label": tab.label,
+                                "aria-current": activeTab === tab.id ? "page" : undefined,
+                                onClick: () => {
+                                    settingsStore.setActiveTab(tab.id);
+                                    update();
+                                }
+                            },
+                            h(
+                                "div",
+                                { className: "wf-nav-item-left" },
+                                tab.icon({ size: 18 }),
+                                h("span", null, tab.label)
+                            ),
+                            tab.id === "plugins"
+                                ? h("span", { className: "wf-nav-count" }, String(entries.length))
+                                : null
+                        )
                     )
                 )
             ),

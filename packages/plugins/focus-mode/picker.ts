@@ -1,10 +1,13 @@
-import type { PluginContext } from "@whatsforge/core";
+import { type PluginContext, railButtonTarget } from "@whatsforge/core";
 import { formatCountdown } from "./blackout";
 import type { FocusEngine, FocusEngineSnapshot, FocusSchedule } from "./engine";
+import { createPickerMotion } from "./picker-motion";
 import { createFocusUiStyles, PICKER_ID } from "./styles";
 
 export { createFocusUiStyles, PICKER_ID };
 export type PickerTab = "timer" | "pomodoro" | "schedule";
+export const FOCUS_RAIL = { id: "focus-mode", title: "Focus mode", testid: "wf-focus-navbar-item" };
+const TABS = ["timer", "pomodoro", "schedule"] as const;
 
 const DAY_LETTERS = ["S", "M", "T", "W", "T", "F", "S"] as const;
 const DAY_SHORT = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
@@ -64,7 +67,11 @@ function buildToggleRow(
     sw.setAttribute("aria-checked", checked ? "true" : "false");
     sw.setAttribute("aria-label", title);
     sw.dataset.testid = testId;
-    sw.addEventListener("click", () => onToggle(!checked));
+    sw.addEventListener("click", () => {
+        const next = sw.getAttribute("aria-checked") !== "true";
+        sw.setAttribute("aria-checked", String(next));
+        onToggle(next);
+    });
 
     row.append(copy, sw);
     return row;
@@ -85,6 +92,7 @@ function buildNumberField(
     const input = document.createElement("input");
     input.type = "number";
     input.className = "wf-fp-input";
+    input.setAttribute("aria-label", label);
     input.min = String(min);
     input.max = String(max);
     input.value = String(val);
@@ -177,7 +185,6 @@ function renderTimerTab(
     body: HTMLElement,
     draft: PickerDraftState,
     engine: FocusEngine,
-    renderSheet: () => void,
     close: () => void
 ): void {
     const durWrap = document.createElement("div");
@@ -195,7 +202,10 @@ function renderTimerTab(
         chip.setAttribute("aria-pressed", draft.timerMinutes === mins ? "true" : "false");
         chip.addEventListener("click", () => {
             draft.timerMinutes = mins;
-            renderSheet();
+            customInput.value = String(mins);
+            draft.timerError = "";
+            errEl.hidden = true;
+            syncPreset();
         });
         presets.append(chip);
     }
@@ -219,11 +229,17 @@ function renderTimerTab(
     errEl.style.color = "var(--wf-danger-ink, #ffb9b2)";
     errEl.hidden = !draft.timerError;
     errEl.textContent = draft.timerError;
+    function syncPreset() {
+        for (const chip of presets.children) {
+            chip.setAttribute("aria-pressed", String(chip.textContent === `${draft.timerMinutes}m`));
+        }
+    }
 
     customInput.addEventListener("input", () => {
         const val = Number(customInput.value);
         if (Number.isFinite(val) && val >= 1 && val <= 480) {
             draft.timerMinutes = Math.round(val);
+            syncPreset();
             draft.timerError = "";
             errEl.hidden = true;
             errEl.textContent = "";
@@ -240,6 +256,7 @@ function renderTimerTab(
             : draft.timerMinutes;
         customInput.value = String(clamped);
         draft.timerMinutes = clamped;
+        syncPreset();
         draft.timerError = "";
         errEl.hidden = true;
     });
@@ -252,6 +269,7 @@ function renderTimerTab(
     goalLbl.textContent = "Session goal";
     const goalInput = document.createElement("input");
     goalInput.type = "text";
+    goalInput.setAttribute("aria-label", "Session goal");
     goalInput.className = "wf-fp-input";
     goalInput.placeholder = "What are you focusing on? (optional)";
     goalInput.value = draft.timerGoal;
@@ -268,7 +286,6 @@ function renderTimerTab(
         "wf-focus-timer-strict",
         next => {
             draft.timerStrict = next;
-            renderSheet();
         }
     );
 
@@ -293,7 +310,6 @@ function renderPomodoroTab(
     body: HTMLElement,
     draft: PickerDraftState,
     engine: FocusEngine,
-    renderSheet: () => void,
     close: () => void
 ): void {
     const presetsWrap = document.createElement("div");
@@ -321,7 +337,12 @@ function renderPomodoroTab(
             draft.pomoShort = preset.short;
             draft.pomoLong = preset.long;
             draft.pomoCycles = preset.cycles;
-            renderSheet();
+            const values = [preset.focus, preset.short, preset.long, preset.cycles];
+            grid.querySelectorAll("input").forEach((input, i) => {
+                input.value = String(values[i]);
+            });
+            for (const item of presets.children) item.setAttribute("aria-pressed", String(item === chip));
+            setPomoError("");
         });
         presets.append(chip);
     }
@@ -391,6 +412,7 @@ function renderPomodoroTab(
     goalInput.type = "text";
     goalInput.className = "wf-fp-input";
     goalInput.placeholder = "What are you studying? (optional)";
+    goalInput.setAttribute("aria-label", "Session goal");
     goalInput.value = draft.pomoGoal;
     goalInput.maxLength = 120;
     goalInput.addEventListener("input", () => {
@@ -405,7 +427,6 @@ function renderPomodoroTab(
         "wf-focus-pomo-strict",
         next => {
             draft.pomoStrict = next;
-            renderSheet();
         }
     );
 
@@ -467,6 +488,7 @@ function renderScheduleTab(
     labelInput.type = "text";
     labelInput.className = "wf-fp-input";
     labelInput.placeholder = "Schedule name (e.g. Morning study)";
+    labelInput.setAttribute("aria-label", "Schedule name");
     labelInput.value = draft.schedLabel;
     labelInput.addEventListener("input", () => {
         draft.schedLabel = labelInput.value;
@@ -485,13 +507,14 @@ function renderScheduleTab(
             draft.schedDays = draft.schedDays.includes(idx)
                 ? draft.schedDays.filter(d => d !== idx)
                 : [...draft.schedDays, idx].sort((a, b) => a - b);
-            renderSheet();
+            btn.setAttribute("aria-pressed", String(draft.schedDays.includes(idx)));
         });
         daysRow.append(btn);
     });
 
     const times = document.createElement("div");
     times.className = "wf-fp-grid2";
+    const timeFields: HTMLInputElement[] = [];
     const makeTimeField = (label: string, value: string, onChange: (val: string) => void) => {
         const wrap = document.createElement("div");
         const lbl = document.createElement("label");
@@ -500,8 +523,11 @@ function renderScheduleTab(
         const input = document.createElement("input");
         input.type = "time";
         input.className = "wf-fp-input";
-        input.value = value;
+        input.setAttribute("aria-label", label);
+        input.value = value === "24:00" ? "00:00" : value;
+        input.disabled = draft.schedAllDay;
         input.addEventListener("input", () => onChange(input.value));
+        timeFields.push(input);
         wrap.append(lbl, input);
         return wrap;
     };
@@ -529,7 +555,9 @@ function renderScheduleTab(
             } else if (draft.schedEnd === "24:00") {
                 draft.schedEnd = "12:00";
             }
-            renderSheet();
+            for (const input of timeFields) input.disabled = next;
+            timeFields[0]!.value = draft.schedStart;
+            timeFields[1]!.value = next ? "00:00" : draft.schedEnd;
         }
     );
 
@@ -540,7 +568,6 @@ function renderScheduleTab(
         "wf-focus-sched-strict",
         next => {
             draft.schedStrict = next;
-            renderSheet();
         }
     );
 
@@ -604,7 +631,7 @@ export interface FocusPickerController {
     isOpen: () => boolean;
     open: (tab?: PickerTab) => void;
     close: () => void;
-    toggle: () => void;
+    toggle: (event?: MouseEvent) => void;
     sync: (snapshot: FocusEngineSnapshot) => void;
     dispose: () => void;
 }
@@ -652,67 +679,23 @@ export function createFocusPicker(
     };
 
     let openState = false;
-    let root: HTMLElement | null = null;
-    let latestSnapshot: FocusEngineSnapshot = engine.getSnapshot();
-    let listenersAttached = false;
+    let pointerMotion = false;
+    let trigger: HTMLElement | undefined;
+    let sheet: ReturnType<typeof buildSheet> | undefined;
+    let body: HTMLElement | undefined;
+    let latestSnapshot = engine.getSnapshot();
     let lastStructureKey = "";
 
-    const onDocPointerDown = (event: Event) => {
-        if (!openState) return;
-        const target = event.target as HTMLElement | null;
-        if (!target) return;
-        if (root?.contains(target)) return;
-        if (target.closest?.('[data-testid="wf-focus-navbar-item"]')) return;
-        close();
-    };
-
-    const onKeyDown = (event: Event) => {
-        if (!openState) return;
-        const ke = event as KeyboardEvent;
-        if (ke.key === "Escape") {
-            ke.preventDefault();
-            ke.stopPropagation();
-            close();
-        }
-    };
-
-    const attachDismissListeners = () => {
-        if (listenersAttached) return;
-        listenersAttached = true;
-        document.addEventListener("pointerdown", onDocPointerDown, true);
-        if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
-            window.addEventListener("keydown", onKeyDown, true);
-        }
-    };
-
-    const detachDismissListeners = () => {
-        if (!listenersAttached) return;
-        listenersAttached = false;
-        document.removeEventListener("pointerdown", onDocPointerDown, true);
-        if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
-            window.removeEventListener("keydown", onKeyDown, true);
-        }
-    };
-
-    const renderSheet = () => {
-        lastStructureKey = structureSignature(latestSnapshot);
-        if (!openState || latestSnapshot.blackoutActive) {
-            root?.remove();
-            root = null;
-            return;
-        }
-
-        if (!root?.isConnected) {
-            document.getElementById(PICKER_ID)?.remove();
-            root = document.createElement("div");
-            root.id = PICKER_ID;
-            root.setAttribute("role", "dialog");
-            root.setAttribute("aria-label", "Focus mode setup");
-            (document.body ?? document.documentElement)?.append(root);
-        }
-
-        root.replaceChildren();
-
+    function buildSheet() {
+        const root = document.createElement("div");
+        root.id = PICKER_ID;
+        root.setAttribute("role", "dialog");
+        root.setAttribute("aria-label", "Focus mode setup");
+        const surface = document.createElement("div");
+        surface.className = "wf-fp-surface";
+        surface.setAttribute("aria-hidden", "true");
+        const scroll = document.createElement("div");
+        scroll.className = "wf-fp-scroll";
         const header = document.createElement("div");
         header.className = "wf-fp-header";
         const title = document.createElement("h2");
@@ -722,83 +705,196 @@ export function createFocusPicker(
         closeBtn.type = "button";
         closeBtn.className = "wf-fp-close";
         closeBtn.setAttribute("aria-label", "Close Focus setup");
-        closeBtn.textContent = "×";
-        closeBtn.addEventListener("click", () => close());
+        closeBtn.addEventListener("click", event => close(event.detail > 0));
         header.append(title, closeBtn);
-        root.append(header);
 
-        if (latestSnapshot.sessionRunning && !latestSnapshot.blackoutActive && latestSnapshot.session) {
-            const banner = document.createElement("div");
-            banner.className = "wf-fp-banner";
-            const info = document.createElement("span");
-            info.className = "wf-fp-banner-text";
-            info.textContent = `Break · ${formatCountdown(latestSnapshot.remainingMs)}`;
-            const relockBtn = document.createElement("button");
-            relockBtn.type = "button";
-            relockBtn.className = "wf-fp-secondary";
-            relockBtn.textContent = "Re-lock";
-            relockBtn.addEventListener("click", () => {
-                close();
-                engine.relockBreak();
-            });
-            banner.append(info, relockBtn);
-            root.append(banner);
-        }
+        const banner = document.createElement("div");
+        banner.className = "wf-fp-banner";
+        const bannerText = document.createElement("span");
+        bannerText.className = "wf-fp-banner-text";
+        const relock = document.createElement("button");
+        relock.type = "button";
+        relock.className = "wf-fp-secondary";
+        relock.textContent = "Re-lock";
+        relock.addEventListener("click", () => {
+            close(false, false);
+            engine.relockBreak();
+        });
+        banner.append(bannerText, relock);
 
         const tabs = document.createElement("div");
         tabs.className = "wf-fp-tabs";
         tabs.setAttribute("role", "tablist");
-        for (const [id, label] of [
-            ["timer", "Timer"],
-            ["pomodoro", "Pomodoro"],
-            ["schedule", "Schedule"]
-        ] as const) {
-            const tab = document.createElement("button");
-            tab.type = "button";
-            tab.className = "wf-fp-tab";
-            tab.setAttribute("role", "tab");
-            tab.setAttribute("aria-selected", draft.activeTab === id ? "true" : "false");
-            tab.dataset.testid = `wf-focus-tab-${id}`;
-            tab.textContent = label;
-            tab.addEventListener("click", () => {
-                draft.activeTab = id;
-                renderSheet();
+        tabs.setAttribute("aria-label", "Session type");
+        const indicator = document.createElement("span");
+        indicator.className = "wf-fp-indicator";
+        indicator.setAttribute("aria-hidden", "true");
+        tabs.append(indicator);
+        const stage = document.createElement("div");
+        stage.className = "wf-fp-stage";
+        stage.id = "wf-focus-pane";
+        stage.setAttribute("role", "tabpanel");
+
+        const buttons = TABS.map((id, index) => {
+            const button = document.createElement("button");
+            button.type = "button";
+            button.className = "wf-fp-tab";
+            button.id = `wf-focus-tab-${id}`;
+            button.dataset.testid = button.id;
+            button.setAttribute("role", "tab");
+            button.setAttribute("aria-controls", stage.id);
+            button.textContent = ["Timer", "Pomodoro", "Schedule"][index]!;
+            button.addEventListener("click", event => selectTab(id, event.detail > 0));
+            button.addEventListener("keydown", event => {
+                const forward = tabs.matches(":dir(rtl)") ? -1 : 1;
+                const next = {
+                    ArrowLeft: index - forward,
+                    ArrowRight: index + forward,
+                    Home: 0,
+                    End: TABS.length - 1
+                }[event.key];
+                if (next === undefined) return;
+                event.preventDefault();
+                const wrapped = (next + TABS.length) % TABS.length;
+                selectTab(TABS[wrapped]!, false);
+                buttons[wrapped]?.focus();
             });
-            tabs.append(tab);
+            tabs.append(button);
+            return button;
+        });
+
+        scroll.append(header, banner, tabs, stage);
+        root.append(surface, scroll);
+        (document.body ?? document.documentElement).append(root);
+        return {
+            root,
+            surface,
+            scroll,
+            stage,
+            buttons,
+            indicator,
+            banner,
+            bannerText,
+            motion: createPickerMotion(root, surface, scroll)
+        };
+    }
+
+    function markInput(animate: boolean) {
+        pointerMotion = animate;
+        if (sheet) sheet.root.dataset.motion = animate ? "pointer" : "instant";
+    }
+
+    function onDocPointerDown(event: Event) {
+        if (!openState || !(event.target instanceof Element)) return;
+        markInput(true);
+        if (sheet?.root.contains(event.target) || railButtonTarget(event.target, FOCUS_RAIL)) return;
+        close(true, false);
+    }
+
+    function onKeyDown(event: KeyboardEvent) {
+        if (!openState) return;
+        markInput(false);
+        if (event.key === "Escape") {
+            event.preventDefault();
+            event.stopPropagation();
+            close(false);
         }
-        root.append(tabs);
+    }
 
-        const body = document.createElement("div");
+    function renderSheet(direction = 0) {
+        if (!sheet || !openState) return;
+        lastStructureKey = structureSignature(latestSnapshot);
+        const { banner, bannerText, buttons, stage, indicator, motion } = sheet;
+        const height = body ? motion.visibleHeight(pointerMotion) : 0;
+        const index = TABS.indexOf(draft.activeTab);
+        indicator.style.setProperty("--wf-tab-index", String(index));
+        buttons.forEach((button, i) => {
+            button.setAttribute("aria-selected", String(i === index));
+            button.tabIndex = i === index ? 0 : -1;
+        });
+        banner.hidden = !(
+            latestSnapshot.sessionRunning &&
+            !latestSnapshot.blackoutActive &&
+            latestSnapshot.session
+        );
+        if (!banner.hidden) bannerText.textContent = `Break · ${formatCountdown(latestSnapshot.remainingMs)}`;
+
+        const previous = body;
+        body = document.createElement("div");
         body.className = "wf-fp-body";
-        if (draft.activeTab === "timer") renderTimerTab(body, draft, engine, renderSheet, close);
-        else if (draft.activeTab === "pomodoro") renderPomodoroTab(body, draft, engine, renderSheet, close);
+        stage.setAttribute("aria-labelledby", buttons[index]!.id);
+        const startSession = () => close(false, false);
+        if (draft.activeTab === "timer") renderTimerTab(body, draft, engine, startSession);
+        else if (draft.activeTab === "pomodoro") renderPomodoroTab(body, draft, engine, startSession);
         else renderScheduleTab(body, draft, latestSnapshot, engine, renderSheet);
+        stage.append(body);
+        const forward = stage.matches(":dir(rtl)") ? -direction : direction;
+        motion.changePane(previous, body, forward, pointerMotion);
+        motion.fit(height);
+    }
 
-        root.append(body);
-    };
+    function selectTab(tab: PickerTab, animate: boolean) {
+        markInput(animate);
+        const direction = Math.sign(TABS.indexOf(tab) - TABS.indexOf(draft.activeTab));
+        if (!direction) return;
+        draft.activeTab = tab;
+        renderSheet(direction);
+    }
 
-    const open = (tab?: PickerTab) => {
+    function removeSheet() {
+        sheet?.motion.dispose();
+        sheet?.root.remove();
+        sheet = undefined;
+        body = undefined;
+    }
+
+    function open(tab?: PickerTab) {
         if (latestSnapshot.blackoutActive) return;
-        if (tab) draft.activeTab = tab;
+        if (openState) {
+            if (tab) selectTab(tab, pointerMotion);
+            return;
+        }
         openState = true;
-        attachDismissListeners();
+        if (!sheet?.root.isConnected) {
+            removeSheet();
+            sheet = buildSheet();
+        }
+        sheet.root.inert = false;
+        sheet.root.removeAttribute("aria-hidden");
+        markInput(pointerMotion);
+        if (tab) draft.activeTab = tab;
         renderSheet();
+        if (trigger) sheet.motion.setOrigin(trigger);
+        sheet.motion.show(true, pointerMotion);
+        document.addEventListener("pointerdown", onDocPointerDown, true);
+        window.addEventListener("keydown", onKeyDown, true);
+        if (!pointerMotion) sheet.buttons[TABS.indexOf(draft.activeTab)]?.focus({ preventScroll: true });
         onVisibilityChange?.(true);
-    };
+    }
 
-    const close = () => {
+    function close(animate = pointerMotion, restoreFocus = true) {
         if (!openState) return;
         openState = false;
-        detachDismissListeners();
-        root?.remove();
-        root = null;
+        document.removeEventListener("pointerdown", onDocPointerDown, true);
+        window.removeEventListener("keydown", onKeyDown, true);
         onVisibilityChange?.(false);
-    };
+        if (restoreFocus && trigger?.isConnected) trigger.focus({ preventScroll: true });
+        if (!sheet) return;
+        sheet.root.inert = true;
+        sheet.root.setAttribute("aria-hidden", "true");
+        sheet.motion.show(false, animate, removeSheet);
+    }
 
-    const toggle = () => {
+    function toggle(event?: MouseEvent) {
+        const target = event?.target;
+        if (target instanceof Element) {
+            const button = railButtonTarget(target, FOCUS_RAIL);
+            if (button instanceof HTMLElement) trigger = button;
+        }
+        markInput(Boolean(event?.detail));
         if (openState) close();
         else open();
-    };
+    }
 
     const structureSignature = (snap: FocusEngineSnapshot): string => {
         const showBanner = snap.sessionRunning && !snap.blackoutActive && Boolean(snap.session);
@@ -822,14 +918,19 @@ export function createFocusPicker(
             draft.schedStrict = nextStrict;
             strictChanged = true;
         }
-        if (snapshot.blackoutActive && openState) {
-            close();
+        if (snapshot.blackoutActive) {
+            close(false, false);
+            removeSheet();
             return;
         }
         if (!openState) return;
+        if (!sheet?.root.isConnected) {
+            close(false, false);
+            return;
+        }
         const sig = structureSignature(snapshot);
-        if (!strictChanged && sig === lastStructureKey && root?.isConnected) {
-            const bannerText = root.querySelector<HTMLElement>(".wf-fp-banner-text");
+        if (!strictChanged && sig === lastStructureKey && sheet?.root.isConnected) {
+            const bannerText = sheet.bannerText;
             if (bannerText && snapshot.sessionRunning && !snapshot.blackoutActive) {
                 bannerText.textContent = `Break · ${formatCountdown(snapshot.remainingMs)}`;
             }
@@ -840,10 +941,8 @@ export function createFocusPicker(
     };
 
     const dispose = () => {
-        openState = false;
-        detachDismissListeners();
-        root?.remove();
-        root = null;
+        close(false, false);
+        removeSheet();
     };
 
     return {

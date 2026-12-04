@@ -82,7 +82,10 @@ export function RewindStorageSection(onUpdate?: () => void): Node {
                       "aria-valuemin": 0,
                       "aria-valuemax": 100
                   },
-                  h("span", { className: "wf-storage-meter-fill", style: { width: `${pct}%` } })
+                  h("span", {
+                      className: "wf-storage-meter-fill",
+                      style: { transform: `scaleX(${pct / 100})` }
+                  })
               )
             : null,
 

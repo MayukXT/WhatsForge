@@ -9,7 +9,7 @@ import {
 } from "@whatsforge/core";
 import { createFocusBlackout } from "./blackout";
 import { createFocusEngine, type FocusEngine, type FocusEngineSnapshot } from "./engine";
-import { createFocusPicker, createFocusUiStyles, type FocusPickerController } from "./picker";
+import { createFocusPicker, createFocusUiStyles, FOCUS_RAIL, type FocusPickerController } from "./picker";
 import { createSuppressor, type FocusSuppressor } from "./suppressor";
 
 export { createFocusBlackout } from "./blackout";
@@ -88,7 +88,7 @@ export default definePlugin({
     name: "Focus mode",
     description: "Study lock, Pomodoro timer, quiet schedules, and native call and notification silencing.",
     authors: ["WhatsForge"],
-    version: "2.0.0",
+    version: "2.0.1",
     category: "productivity",
     tags: ["focus", "dnd", "pomodoro", "study", "schedule", "mute", "notifications"],
     searchTerms: [
@@ -183,14 +183,12 @@ export default definePlugin({
 
         try {
             const unregisterRail = registerRailButton({
-                id: "focus-mode",
-                title: "Focus mode",
-                testid: "wf-focus-navbar-item",
+                ...FOCUS_RAIL,
                 active: false,
                 icon: active => FocusRailMark(active),
-                onClick: () => {
+                onClick: event => {
                     closeWhatsForgePanel();
-                    picker.toggle();
+                    picker.toggle(event);
                 }
             });
             ctx.dispose(unregisterRail);

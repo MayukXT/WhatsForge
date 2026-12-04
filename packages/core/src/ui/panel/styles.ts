@@ -124,6 +124,7 @@ export const PANEL_CSS = `
   background: var(--wf-canvas);
   isolation: isolate;
 }
+#whatsforge-panel-mount[data-closing] { pointer-events: none; }
 
 .wf-panel-host,
 .wf-panel-host * {
@@ -143,7 +144,6 @@ export const PANEL_CSS = `
   font-size: 14px;
   font-weight: 400;
   line-height: 1.45;
-  animation: wf-panel-in var(--wf-t-slow) var(--wf-ease-drawer);
 }
 
 .wf-panel-host button,
@@ -191,13 +191,11 @@ export const PANEL_CSS = `
   background-clip: padding-box;
 }
 
-.wf-panel-host button:not(:disabled):active {
-  transform: scale(0.97);
-}
-
-@keyframes wf-panel-in {
-  from { opacity: 0; transform: translateX(18px); }
-  to { opacity: 1; transform: translateX(0); }
+@media (prefers-reduced-motion: no-preference) {
+  #whatsforge-panel-mount[data-motion="pointer"] button:not(:disabled):active {
+    transform: scale(0.97);
+    transition-duration: 75ms;
+  }
 }
 
 @keyframes wf-view-in {
@@ -205,10 +203,6 @@ export const PANEL_CSS = `
   to { opacity: 1; transform: translateY(0); }
 }
 
-@keyframes wf-rise {
-  from { opacity: 0; transform: translateY(7px); }
-  to { opacity: 1; transform: translateY(0); }
-}
 
 .wf-panel-host .wf-rail-icon--active {
   color: var(--wf-ink);
@@ -386,6 +380,25 @@ button.wf-version-pill,
   padding: 0 16px 24px;
   overflow-y: auto;
 }
+.wf-nav-track {
+  position: relative;
+  display: grid;
+  grid-auto-rows: 1fr;
+  gap: 8px;
+  flex: none;
+  isolation: isolate;
+}
+.wf-nav-indicator {
+  position: absolute;
+  grid-area: 1 / 1 / 2 / 2;
+  inset: 0;
+  pointer-events: none;
+  border-radius: var(--wf-radius-tile);
+  background: var(--wf-nav-surface);
+  border: 1px solid var(--wf-nav-hairline);
+  transform: translateY(calc(var(--wf-nav-index) * (100% + 8px)));
+  transition: transform 180ms var(--wf-ease-drawer);
+}
 
 .wf-nav-item {
   position: relative;
@@ -402,21 +415,23 @@ button.wf-version-pill,
   border-radius: var(--wf-radius-tile);
 }
 
-.wf-nav-item:hover {
-  color: var(--wf-nav-ink);
-  background: rgb(255 255 255 / 6%);
+@media (hover: hover) and (pointer: fine) {
+  .wf-nav-item:not(.active):hover {
+    color: var(--wf-nav-ink);
+    background: rgb(255 255 255 / 6%);
+  }
 }
 
 .wf-nav-item.active {
   color: var(--wf-nav-ink);
   font-weight: 600;
-  background: var(--wf-nav-surface);
-  border-color: var(--wf-nav-hairline);
 }
 
-.wf-nav-item.active::before {
+.wf-nav-indicator::before {
   position: absolute;
-  left: 9px;
+  inset-inline-start: 9px;
+  top: 50%;
+  transform: translateY(-50%);
   width: 7px;
   height: 7px;
   content: "";
@@ -673,6 +688,59 @@ button.wf-version-pill,
 
 .wf-plugins-refresh-btn {
   padding: 0 11px;
+}
+
+.wf-folder-action {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+}
+.wf-folder-action::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  background: color-mix(in srgb, #25d366 18%, var(--wf-canvas));
+  transform: translateX(-101%);
+  opacity: 0;
+  transition: transform 200ms var(--wf-ease-drawer), opacity 100ms;
+}
+.wf-folder-action[data-phase="success"]::before {
+  transform: translateX(0);
+  opacity: 1;
+}
+.wf-folder-icon {
+  display: inline-grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+.wf-folder-icon svg { display: block; }
+.wf-folder-action[data-phase="success"] .wf-folder-icon { color: #25d366; }
+.wf-folder-action[data-phase="error"] .wf-folder-icon, .wf-folder-error { color: var(--wf-danger-ink); }
+.wf-folder-error { margin: -8px 0 16px; font-size: 13px; }
+.wf-folder-status {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .wf-folder-action[data-phase="pending"] .wf-folder-icon { animation: wf-folder-spin 650ms linear infinite; }
+  .wf-folder-action[data-phase="success"] .wf-folder-icon svg { animation: wf-folder-tick 150ms var(--wf-ease); }
+}
+@keyframes wf-folder-spin { to { transform: rotate(1turn); } }
+@keyframes wf-folder-tick { from { opacity: 0; transform: scale(0.92); } }
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+  .wf-plugins-folder-btn[data-phase="idle"] .wf-folder-icon {
+    transition: transform 120ms var(--wf-ease);
+  }
+  .wf-plugins-folder-btn[data-phase="idle"]:not([aria-disabled="true"]):hover .wf-folder-icon {
+    transform: translate(1.5px, -1.5px);
+  }
 }
 
 .wf-filter-chip--custom.has-custom:not(.active) {
@@ -1219,10 +1287,6 @@ button.wf-version-pill,
   border-color: var(--wf-line-strong);
 }
 
-.wf-stagger > * {
-  animation: wf-rise var(--wf-t-med) var(--wf-ease) backwards;
-  animation-delay: calc(min(var(--i, 0), 8) * 28ms);
-}
 
 .wf-plugin-header {
   display: flex;
@@ -1880,8 +1944,8 @@ button.wf-version-pill,
   transition: transform var(--wf-t-fast) var(--wf-ease), color var(--wf-t-fast) ease;
 }
 
-.wf-text-link:not(:disabled):hover svg {
-  transform: translate(2px, -2px);
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+  .wf-text-link:not(:disabled):hover svg { transform: translate(2px, -2px); }
 }
 
 .wf-panel-host .wf-btn-danger {
@@ -2463,7 +2527,8 @@ button.wf-version-pill,
   height: 100%;
   background: var(--wf-green);
   border-radius: 999px;
-  transition: width 180ms ease;
+  transform-origin: left;
+  transition: transform 180ms var(--wf-ease);
 }
 
 .wf-rewind-storage-card {
@@ -2500,7 +2565,17 @@ button.wf-version-pill,
   height: 100%;
   background: var(--wf-green);
   border-radius: 999px;
-  transition: width 200ms ease;
+  transform-origin: left;
+  transition: transform 180ms var(--wf-ease);
+}
+.wf-storage-meter-fill:dir(rtl), .wf-ota-progress span:dir(rtl) { transform-origin: right; }
+
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+  :is(.wf-rail-icon, .wf-focus-rail-icon) { transition: transform 120ms var(--wf-ease); }
+  :is(button, [role="button"]):not(:focus-visible):active :is(.wf-rail-icon, .wf-focus-rail-icon) {
+    transform: scale(0.95);
+    transition-duration: 75ms;
+  }
 }
 
 .wf-storage-meter.is-warn .wf-storage-meter-fill {
@@ -2543,14 +2618,20 @@ button.wf-version-pill,
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .wf-panel-host,
   .wf-panel-host *,
   .wf-panel-host *::before,
   .wf-panel-host *::after {
-    animation-duration: 1ms !important;
-    animation-iteration-count: 1 !important;
+    animation: none !important;
     scroll-behavior: auto !important;
     transition-duration: 1ms !important;
   }
+}
+#whatsforge-panel-mount[data-motion="instant"] :is(.wf-view, .wf-plugin-card, .wf-nav-indicator, .wf-folder-icon, .wf-folder-icon svg),
+#whatsforge-panel-mount[data-motion="instant"] .wf-folder-action::before,
+#whatsforge-panel-mount[data-motion="instant"] .wf-slider::before {
+  animation: none;
+  transition-duration: 0s;
 }
 `;
 

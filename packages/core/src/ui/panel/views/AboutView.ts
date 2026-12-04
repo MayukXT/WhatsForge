@@ -125,7 +125,7 @@ export function AboutView(): Node {
                 ? h(
                       "div",
                       { className: "wf-ota-progress" },
-                      h("span", { style: { width: `${Math.max(8, info.progress)}%` } })
+                      h("span", { style: { transform: `scaleX(${Math.max(8, info.progress) / 100})` } })
                   )
                 : null,
             info.updateAvailable && (info.releaseName || info.releaseNotes)

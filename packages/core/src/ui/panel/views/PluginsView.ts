@@ -22,7 +22,16 @@ import {
 } from "../../../plugins";
 import { failureOf, featuresOf, isEnabled, isRunning } from "../../../plugins/manager";
 import { h, type Node } from "../../host";
-import { ArrowUpRightIcon, ChevronIcon, CloseIcon, PluginIcon, RefreshIcon, SearchIcon } from "../../icons";
+import {
+    ArrowUpRightIcon,
+    CheckIcon,
+    ChevronIcon,
+    CloseIcon,
+    PluginIcon,
+    RefreshIcon,
+    SearchIcon
+} from "../../icons";
+import { getFolderFeedback, runFolderAction } from "../plugin-folder-actions";
 import { OptionRows } from "./OptionRows";
 import { RewindStorageSection } from "./RewindStorageSection";
 
@@ -113,6 +122,10 @@ export function PluginsView(props: PluginsViewProps): Node {
     const canOpenPlugins = typeof openPluginsBridge === "function";
     const canRefreshPlugins = typeof refreshPluginsBridge === "function";
     const diskErrors = getDiskPluginErrors();
+    const feedback = getFolderFeedback();
+    const busy = feedback.phase === "pending";
+    const openPhase = feedback.action === "open" ? feedback.phase : "idle";
+    const scanPhase = feedback.action === "scan" ? feedback.phase : "idle";
 
     const customEntries = props.entries.filter(e => !e.def.required && e.origin === "custom");
     const customCount = customEntries.length;
@@ -249,35 +262,52 @@ export function PluginsView(props: PluginsViewProps): Node {
                     "button",
                     {
                         type: "button",
-                        className: "wf-btn-secondary wf-plugins-folder-btn",
+                        className: "wf-btn-secondary wf-plugins-folder-btn wf-folder-action",
                         disabled: !canOpenPlugins,
-                        title: canOpenPlugins
-                            ? "Open the WhatsForge plugins folder to add custom plugins or remove built-ins"
-                            : "The installed WhatsForge loader is required",
-                        onClick: () => {
-                            openPluginsBridge?.("");
-                        }
+                        "aria-disabled": !canOpenPlugins || busy,
+                        "aria-busy": openPhase === "pending",
+                        "data-phase": openPhase,
+                        title:
+                            openPhase !== "idle"
+                                ? feedback.message
+                                : canOpenPlugins
+                                  ? "Open the WhatsForge plugins folder to add custom plugins or remove built-ins"
+                                  : "The installed WhatsForge loader is required",
+                        onClick: () => void runFolderAction("open")
                     },
-                    "Add plugin",
-                    ArrowUpRightIcon({ size: 15 })
+                    h("span", null, "Add plugin"),
+                    FolderActionIcon(openPhase, ArrowUpRightIcon({ size: 15 }))
                 ),
                 h(
                     "button",
                     {
                         type: "button",
-                        className: "wf-btn-secondary wf-plugins-refresh-btn",
+                        className: "wf-btn-secondary wf-plugins-refresh-btn wf-folder-action",
                         disabled: !canRefreshPlugins,
-                        title: canRefreshPlugins
-                            ? "Rescan the plugins folder"
-                            : "The installed WhatsForge loader is required",
-                        "aria-label": "Refresh plugins",
-                        onClick: () => {
-                            refreshPluginsBridge?.("");
-                        }
+                        "aria-disabled": !canRefreshPlugins || busy,
+                        "aria-busy": scanPhase === "pending",
+                        "data-phase": scanPhase,
+                        title:
+                            scanPhase !== "idle"
+                                ? feedback.message
+                                : canRefreshPlugins
+                                  ? "Rescan the plugins folder"
+                                  : "The installed WhatsForge loader is required",
+                        "aria-label": scanPhase !== "idle" ? feedback.message : "Refresh plugins",
+                        onClick: () => void runFolderAction("scan")
                     },
-                    RefreshIcon({ size: 15 })
+                    FolderActionIcon(scanPhase, RefreshIcon({ size: 15 }))
                 )
             )
+        ),
+        h(
+            "div",
+            {
+                className: feedback.phase === "error" ? "wf-folder-error" : "wf-folder-status",
+                role: "status",
+                "aria-atomic": true
+            },
+            feedback.message
         ),
 
         diskErrors.length > 0 && (category === "all" || category === "custom")
@@ -300,7 +330,7 @@ export function PluginsView(props: PluginsViewProps): Node {
             : null,
 
         visible.length === 0
-            ? EmptyState(query, category, canOpenPlugins, () => openPluginsBridge?.(""))
+            ? EmptyState(query, category, canOpenPlugins && !busy, () => void runFolderAction("open"))
             : enabledEntries.length > 0 && disabledEntries.length > 0
               ? [
                     h(
@@ -310,8 +340,8 @@ export function PluginsView(props: PluginsViewProps): Node {
                     ),
                     h(
                         "div",
-                        { key: "enabled-list", className: "wf-plugin-list wf-stagger" },
-                        enabledEntries.map((entry, index) => PluginRow(entry, props, index))
+                        { key: "enabled-list", className: "wf-plugin-list" },
+                        enabledEntries.map(entry => PluginRow(entry, props))
                     ),
                     h(
                         "h3",
@@ -320,17 +350,29 @@ export function PluginsView(props: PluginsViewProps): Node {
                     ),
                     h(
                         "div",
-                        { key: "disabled-list", className: "wf-plugin-list wf-stagger" },
-                        disabledEntries.map((entry, index) => PluginRow(entry, props, index))
+                        { key: "disabled-list", className: "wf-plugin-list" },
+                        disabledEntries.map(entry => PluginRow(entry, props))
                     )
                 ]
               : h(
                     "div",
-                    { className: "wf-plugin-list wf-stagger" },
-                    [...enabledEntries, ...disabledEntries].map((entry, index) =>
-                        PluginRow(entry, props, index)
-                    )
+                    { className: "wf-plugin-list" },
+                    [...enabledEntries, ...disabledEntries].map(entry => PluginRow(entry, props))
                 )
+    );
+}
+
+function FolderActionIcon(phase: string, idle: Node): Node {
+    return h(
+        "span",
+        { className: "wf-folder-icon", "aria-hidden": true },
+        phase === "success"
+            ? CheckIcon({ size: 16 })
+            : phase === "error"
+              ? CloseIcon({ size: 15 })
+              : phase === "pending"
+                ? RefreshIcon({ size: 15 })
+                : idle
     );
 }
 
@@ -389,7 +431,7 @@ function EmptyState(
     );
 }
 
-function PluginRow(entry: Entry, props: PluginsViewProps, index: number): Node {
+function PluginRow(entry: Entry, props: PluginsViewProps): Node {
     const { def, risk } = entry;
     const on = isEnabled(def.id);
     const open = props.expanded === def.id;
@@ -405,8 +447,7 @@ function PluginRow(entry: Entry, props: PluginsViewProps, index: number): Node {
         "div",
         {
             key: def.id,
-            className: `wf-plugin-card${open ? " open" : ""}`,
-            style: { "--i": String(index) } as Record<string, string>
+            className: `wf-plugin-card${open ? " open" : ""}`
         },
         h(
             "div",

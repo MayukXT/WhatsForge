@@ -7,7 +7,7 @@ export interface RailButtonDef {
     testid?: string;
     active?: boolean;
     icon: (active: boolean) => Node;
-    onClick: () => void;
+    onClick: (event?: MouseEvent) => void;
 }
 
 const buttons = new Map<string, RailButtonDef>();
@@ -35,9 +35,25 @@ export function registerRailButton(def: RailButtonDef): () => void {
 
 export function updateRailButton(id: string, patch: Partial<Omit<RailButtonDef, "id">>): void {
     const existing = buttons.get(id);
-    if (!existing) return;
+    if (
+        !existing ||
+        Object.entries(patch).every(([key, value]) => existing[key as keyof RailButtonDef] === value)
+    )
+        return;
     buttons.set(id, { ...existing, ...patch });
     notify();
+}
+
+/** The host can put its test id on an icon inside the actual clickable button. */
+export function railButtonTarget(
+    target: Element,
+    def: Pick<RailButtonDef, "id" | "testid" | "title">
+): Element | null {
+    const marker = `[data-testid=${JSON.stringify(def.testid ?? `wf-rail-${def.id}`)}]`;
+    const selector = `${marker}, [aria-label=${JSON.stringify(def.title)}]`;
+    const button = target.closest('button, [role="button"], [data-navbar-item="true"]');
+    if (button?.matches(selector) || button?.querySelector(selector)) return button;
+    return target.closest(marker);
 }
 
 export function getRailButtons(): RailButtonDef[] {

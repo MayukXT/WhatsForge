@@ -6,18 +6,15 @@ export function createFocusUiStyles(): string {
     return `${BLACKOUT_CSS}
 #${PICKER_ID} {
     position: fixed;
-    left: calc(var(--wf-rail-width, 64px) + 12px);
+    inset-inline-start: calc(var(--wf-rail-width, 64px) + 12px);
     bottom: 16px;
     z-index: 2147483630;
     width: 340px;
     max-width: calc(100vw - 88px);
-    max-height: calc(100dvh - 32px);
-    overflow-y: auto;
-    background: var(--wf-surface, #1b1e20);
+    transform-origin: left bottom;
+    clip-path: inset(-100dvh -2px 0 -2px);
     color: var(--wf-ink, #f5f2ec);
-    border: 1px solid rgba(255, 255, 255, 0.09);
     border-radius: 25px;
-    padding: 20px;
     box-sizing: border-box;
     box-shadow: none;
     font-family: "WhatsApp Sans Var", "WhatsApp Sans", "Segoe UI Variable", -apple-system,
@@ -28,6 +25,30 @@ export function createFocusUiStyles(): string {
 }
 #${PICKER_ID} * {
     box-sizing: border-box;
+}
+#${PICKER_ID} .wf-fp-surface {
+    position: absolute;
+    inset: 0;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: inherit;
+    background: var(--wf-surface, #1b1e20);
+    transform-origin: center bottom;
+    pointer-events: none;
+}
+#${PICKER_ID} .wf-fp-scroll {
+    position: relative;
+    max-height: calc(100dvh - 32px);
+    overflow: auto;
+    overscroll-behavior: contain;
+    padding: 21px;
+    border-radius: inherit;
+}
+#${PICKER_ID} [hidden] { display: none !important; }
+#${PICKER_ID} .wf-fp-stage { position: relative; }
+#${PICKER_ID} .wf-fp-leaving {
+    position: absolute;
+    inset: 0 0 auto;
+    pointer-events: none;
 }
 #${PICKER_ID} .wf-fp-header {
     display: flex;
@@ -51,19 +72,33 @@ export function createFocusUiStyles(): string {
     border-radius: 9999px;
     width: 30px;
     height: 30px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
+    position: relative;
+    display: inline-grid;
+    place-items: center;
+    flex: none;
+    padding: 0;
     cursor: pointer;
     font: inherit;
     font-size: 16px;
     line-height: 1;
 }
+#${PICKER_ID} .wf-fp-close::before,
+#${PICKER_ID} .wf-fp-close::after {
+    content: "";
+    grid-area: 1 / 1;
+    width: 13px;
+    height: 1.5px;
+    border-radius: 1px;
+    background: currentColor;
+    transform: rotate(45deg);
+}
+#${PICKER_ID} .wf-fp-close::after { transform: rotate(-45deg); }
 #${PICKER_ID} .wf-fp-close:hover {
     color: var(--wf-ink, #f5f2ec);
     background: rgba(255, 255, 255, 0.06);
 }
 #${PICKER_ID} .wf-fp-tabs {
+    position: relative;
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 4px;
@@ -73,7 +108,22 @@ export function createFocusUiStyles(): string {
     border: 1px solid rgba(255, 255, 255, 0.08);
     margin-bottom: 16px;
 }
+#${PICKER_ID} .wf-fp-indicator {
+    position: absolute;
+    inset-block: 4px;
+    inset-inline-start: 4px;
+    width: calc((100% - 16px) / 3);
+    border-radius: inherit;
+    background: var(--wf-mint, #1d3b2b);
+    transform: translateX(calc(var(--wf-tab-index, 0) * (100% + 4px)));
+    transition: transform 180ms cubic-bezier(0.32, 0.72, 0, 1);
+    pointer-events: none;
+}
+#${PICKER_ID} .wf-fp-indicator:dir(rtl) {
+    transform: translateX(calc(var(--wf-tab-index, 0) * (-100% - 4px)));
+}
 #${PICKER_ID} .wf-fp-tab {
+    position: relative;
     appearance: none;
     border: none;
     background: transparent;
@@ -87,7 +137,6 @@ export function createFocusUiStyles(): string {
     text-align: center;
 }
 #${PICKER_ID} .wf-fp-tab[aria-selected="true"] {
-    background: var(--wf-mint, #1d3b2b);
     color: var(--wf-ink, #f5f2ec);
 }
 #${PICKER_ID} .wf-fp-body {
@@ -340,6 +389,20 @@ export function createFocusUiStyles(): string {
 #${PICKER_ID} :focus-visible {
     outline: 2px solid var(--wf-ink, #f5f2ec);
     outline-offset: 2px;
+}
+#${PICKER_ID} button {
+    transition: transform 120ms cubic-bezier(0.23, 1, 0.32, 1), color 100ms, background-color 100ms;
+}
+@media (prefers-reduced-motion: no-preference) {
+    #${PICKER_ID}[data-motion="pointer"] button:active:not(:disabled) {
+        transform: scale(0.97);
+        transition-duration: 75ms;
+    }
+}
+#${PICKER_ID}[data-motion="instant"] *,
+#${PICKER_ID}[data-motion="instant"] *::after { transition-duration: 0s; }
+@media (prefers-reduced-motion: reduce) {
+    #${PICKER_ID} *, #${PICKER_ID} *::after { transition-duration: 0s !important; }
 }
 `;
 }

@@ -22,6 +22,7 @@ import { returnToChats, WhatsForgePanel } from "./panel/WhatsForgePanel";
 import {
     getRailButtons,
     type RailButtonDef,
+    railButtonTarget,
     registerRailButton,
     subscribeRailButtons,
     updateRailButton
@@ -59,6 +60,9 @@ let panelObserver: MutationObserver | undefined;
 let cancelPanelRepair: (() => void) | undefined;
 let panelRailWidth: number | undefined;
 let panelRegion: HTMLElement | undefined;
+let mountedPanel: HTMLElement | undefined;
+let panelAnimation: Animation | undefined;
+let panelPointer = false;
 let removeActiveChatListener: (() => void) | undefined;
 let removeChatDefineListener: (() => void) | undefined;
 let chatAttachTimer: number | undefined;
@@ -82,6 +86,8 @@ function railWidth(region: HTMLElement): number {
 }
 
 function dropMount(): void {
+    panelAnimation?.cancel();
+    panelAnimation = undefined;
     if (panelRoot) {
         try {
             panelRoot.unmount();
@@ -90,10 +96,58 @@ function dropMount(): void {
             // re-render. Either way there is nothing left to tear down.
         }
         panelRoot = undefined;
+    } else if (mountedPanel) {
+        reactDom()?.unmountComponentAtNode?.(mountedPanel);
     }
-    document.getElementById(MOUNT_ID)?.remove();
+    mountedPanel?.remove();
+    mountedPanel = undefined;
     panelRailWidth = undefined;
     panelRegion = undefined;
+}
+
+function setPanelInput(pointer: boolean): void {
+    panelPointer = pointer;
+    const mount = document.getElementById(MOUNT_ID);
+    if (mount) mount.dataset.motion = pointer ? "pointer" : "instant";
+}
+
+function showPanelMount(mount: HTMLElement, open: boolean): void {
+    // Reversals start at the frame currently on screen. The closing surface
+    // gives pointer and keyboard access back to WhatsApp immediately.
+    const animate =
+        panelPointer &&
+        typeof mount.animate === "function" &&
+        window.matchMedia?.("(prefers-reduced-motion: no-preference)").matches;
+    const current = panelAnimation && animate ? getComputedStyle(mount) : undefined;
+    const hidden = { opacity: "0", transform: "translateX(12px)" };
+    const visible = { opacity: "1", transform: "none" };
+    const from = current
+        ? { opacity: current.opacity, transform: current.transform }
+        : open
+          ? hidden
+          : visible;
+    panelAnimation?.cancel();
+    panelAnimation = undefined;
+    mount.inert = !open;
+    mount.toggleAttribute("data-closing", !open);
+    if (!animate) {
+        if (!open) dropMount();
+        return;
+    }
+    const animation = mount.animate([from, open ? visible : hidden], {
+        duration: open ? 180 : 130,
+        easing: "cubic-bezier(0.23, 1, 0.32, 1)",
+        fill: "both"
+    });
+    panelAnimation = animation;
+    animation.onfinish = () => {
+        if (panelAnimation !== animation) return;
+        if (!open) dropMount();
+        else {
+            panelAnimation = undefined;
+            animation.cancel();
+        }
+    };
 }
 
 /** True when an open panel still belongs to the current WhatsApp main region. */
@@ -347,7 +401,9 @@ export function syncPanelMount(): void {
     if (typeof document === "undefined") return;
 
     if (!settingsStore.isOpen()) {
-        dropMount();
+        const mount = document.getElementById(MOUNT_ID);
+        if (!mount) dropMount();
+        else if (!mount.hasAttribute("data-closing")) showPanelMount(mount, false);
         return;
     }
 
@@ -369,27 +425,34 @@ export function syncPanelMount(): void {
     // Category changes re-render the panel, but they are not layout changes in
     // WhatsApp's native rail.  Keep one measurement for the open session so a
     // transient host layout read cannot make the panel's left edge move.
-    if (panelRegion !== region) {
-        panelRegion = region;
-        panelRailWidth = undefined;
-    }
-
     let mount = document.getElementById(MOUNT_ID);
     // React owns `.two`'s children, so our node can be dropped on one of its
     // re-renders. Re-attaching beats a MutationObserver: this runs on every
     // store change anyway, and a detached root renders into nothing.
     if (!mount || mount.parentElement !== region) {
         dropMount();
+        mount?.remove();
         mount = document.createElement("div");
         mount.id = MOUNT_ID;
         // Before it goes in the tree — the element's own geometry is in there, and
         // an unstyled mount is a stray block at the bottom of the region.
         injectPanelStyles();
         region.append(mount);
+        mountedPanel = mount;
+        setPanelInput(panelPointer);
+        mount.addEventListener("pointerdown", () => setPanelInput(true), true);
+        mount.addEventListener("keydown", () => setPanelInput(false), true);
+        showPanelMount(mount, true);
+    } else if (mount.hasAttribute("data-closing")) {
+        showPanelMount(mount, true);
     }
 
     // Geometry lives in the stylesheet; only the rail's measured width comes from
     // here, because it is the one part CSS cannot work out for itself.
+    if (panelRegion !== region) {
+        panelRegion = region;
+        panelRailWidth = undefined;
+    }
     panelRailWidth ??= railWidth(region);
     mount.style.setProperty("--wf-rail-width", `${panelRailWidth}px`);
 
@@ -424,6 +487,7 @@ const railActivated = guarded("ui.rail.click", (event?: Event) => {
         if (handledClicks.has(event)) return;
         handledClicks.add(event);
     }
+    setPanelInput(event instanceof MouseEvent && event.detail > 0);
     settingsStore.togglePanel();
     syncPanelMount();
 });
@@ -447,6 +511,7 @@ function installGlobalListeners(): void {
 
     const onKeyDown = (event: KeyboardEvent) => {
         if (event.key !== "Escape" || !settingsStore.isOpen()) return;
+        setPanelInput(false);
         event.preventDefault();
         event.stopPropagation();
         const active = document.activeElement as HTMLElement | null;
@@ -477,14 +542,12 @@ function installGlobalListeners(): void {
         }
 
         for (const def of getRailButtons()) {
-            const match =
-                (def.testid ? target.closest(`[data-testid="${def.testid}"]`) : null) ??
-                target.closest(`[aria-label="${def.title}"]`);
+            const match = railButtonTarget(target, def);
             if (match) {
                 if (handledClicks.has(event)) return;
                 handledClicks.add(event);
                 if (settingsStore.isOpen()) closePanel();
-                guarded(`ui.rail.${def.id}`, def.onClick)();
+                guarded(`ui.rail.${def.id}`, def.onClick)(event);
                 return;
             }
         }
@@ -641,7 +704,7 @@ export function WhatsForgeRailItem(): Node {
                 titleParts.length > 1 ? `${titleParts[0]} (${titleParts.slice(1).join(", ")})` : "WhatsForge",
             testid: "whatsforge-navbar-item",
             isActive: isOpen,
-            onClick: (event?: { nativeEvent?: Event }) => railActivated(event?.nativeEvent ?? undefined),
+            onClick: (event?: { nativeEvent?: Event }) => railActivated(event?.nativeEvent ?? window.event),
             delayTooltipMs: 0,
             tooltipPosition: "end"
         });
@@ -675,14 +738,15 @@ function PluginRailItems(): Node {
                 title: def.title,
                 testid: def.testid ?? `wf-rail-${def.id}`,
                 isActive: Boolean(def.active),
-                onClick: (event?: { nativeEvent?: Event }) => {
-                    const native = event?.nativeEvent;
+                onClick: (event?: { nativeEvent?: MouseEvent }) => {
+                    const native =
+                        event?.nativeEvent ?? (window.event instanceof MouseEvent ? window.event : undefined);
                     if (native) {
                         if (handledClicks.has(native)) return;
                         handledClicks.add(native);
                     }
                     if (settingsStore.isOpen()) closePanel();
-                    guarded(`ui.rail.${def.id}`, def.onClick)();
+                    guarded(`ui.rail.${def.id}`, def.onClick)(native);
                 },
                 delayTooltipMs: 0,
                 tooltipPosition: "end"

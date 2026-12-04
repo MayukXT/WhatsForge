@@ -354,7 +354,7 @@ same restrained visual language:
 - **Thin circular timer ring:** SVG ring with a quiet hairline track (`rgba(255, 255, 255, 0.09)`),
   single-accent progress stroke (`var(--wf-accent)`), flat stroke caps, and a
   centered `tabular-nums` countdown readout (`400` regular weight).
-- **3-tab progressive setup sheet:** a single centered `25px` tile (`#1b1e20`)
+- **3-tab progressive setup sheet:** a single rail-anchored `25px` tile (`#1b1e20`)
   presenting a 3-tab segmented pill switcher (`Timer`, `Pomodoro`, `Schedule`)
   that reveals only the controls for the active mode, using elevated `#24282a`
   pill inputs/selects, `1px solid var(--wf-line)` dividers, and zero neon glow
@@ -362,17 +362,29 @@ same restrained visual language:
 
 ## Motion and interaction
 
-- Panel entrance: `180ms cubic-bezier(0.32, 0.72, 0, 1)` using opacity and
-  translateX only.
-- View change: `180ms cubic-bezier(0.16, 1, 0.3, 1)` using opacity and a 6px
-  translateY only.
-- Pressed controls scale to `0.97` for at most `120ms`.
+- The settings panel fades and travels 12px when opened or dismissed by pointer.
+  Allow 180ms to enter and 130ms to leave. A second click can reverse the motion.
+  The selected sidebar tile glides to its row in 180ms. The destination view
+  fades in with a 6px rise, and plugin rows are immediately readable.
+- The Focus rail button toggles one setup sheet. Its charcoal surface opens from
+  the rail in 200ms and retreats in 140ms. The close mark uses two centered
+  strokes inside a 30px circle.
+- Timer, Pomodoro, and Schedule share one sliding selection pill. Incoming and
+  outgoing forms crossfade with a short horizontal movement toward the selected
+  tab. The bottom edge stays anchored while the backing tile changes size over
+  220ms. Text keeps its natural size and each tab remembers its draft.
+- Plugin folder actions show a rotating arrow while Windows handles the request.
+  Success fills the button with a quiet green tint and reveals a voltage-green
+  check (`#25d366`) for 1.8 seconds. A failed request or plugin folder shows a
+  readable error and allows an immediate retry.
+- Pointer presses on buttons settle within 120ms. Keyboard navigation selects
+  the destination immediately. Reduced motion keeps the selected color, check,
+  error message, and accessible status text.
 - Plugin detail uses an interruptible `Accordion / Collapse`: the chevron rotates
   from right to down, while the detail content uses a 180ms ease-out reveal from
   the plugin row. The inner content stays inert while collapsed so keyboard focus
   cannot enter hidden controls.
-- No ambient loops, gradients, shadows, or bounce. Under
-  `prefers-reduced-motion`, the disclosure keeps its state but drops movement.
+- A spinner only runs while its operation is pending. Idle controls are still.
 
 ## Accessibility and resilience
 

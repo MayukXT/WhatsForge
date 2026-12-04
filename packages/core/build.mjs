@@ -101,7 +101,7 @@ async function buildPreloadedPlugins(buildId) {
             platform: "browser",
             target: "chrome120",
             external: ["@whatsforge/core"],
-            legalComments: "none",
+            legalComments: "eof",
             minify: !dev,
             sourcemap: false,
             define: {

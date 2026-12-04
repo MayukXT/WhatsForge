@@ -174,6 +174,13 @@ const DIALOG_CSS = `
     border-radius: 999px;
     min-height: 32px;
 }
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+    .wf-dialog-backdrop .wf-dialog button { transition: scale 120ms cubic-bezier(0.23, 1, 0.32, 1); }
+    .wf-dialog-backdrop .wf-dialog button:not(:disabled):not(:focus-visible):active {
+        scale: 0.97;
+        transition-duration: 75ms;
+    }
+}
 .wf-dialog-backdrop .wf-dialog :is(input:not([type=radio]):not([type=file]), select) {
     border-radius: 999px;
     min-height: 32px;

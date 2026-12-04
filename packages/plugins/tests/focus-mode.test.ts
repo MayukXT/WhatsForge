@@ -66,6 +66,27 @@ function setupAppDom() {
 }
 
 describe("Focus mode overhaul", () => {
+    it("treats a press on the labelled rail button padding as the same Focus toggle", () => {
+        setupAppDom();
+        const h = domContext(focus);
+        h.start();
+        cleanup.push(h.stop);
+
+        const rail = document.createElement("button");
+        rail.setAttribute("aria-label", "Focus mode");
+        rail.innerHTML = '<span data-testid="wf-focus-navbar-item"><svg></svg></span>';
+        document.body.append(rail);
+        rail.addEventListener("click", () => railRegistry.buttons.get("focus-mode")?.onClick());
+        const tap = (target: Element) => {
+            target.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+            target.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+        };
+        tap(rail.querySelector("svg")!);
+        expect(document.getElementById("wf-focus-picker")).not.toBeNull();
+        tap(rail);
+        expect(document.getElementById("wf-focus-picker")).toBeNull();
+    });
+
     it("registers and removes the left-rail button and updates active state with picker & session", () => {
         setupAppDom();
         const h = domContext(focus);

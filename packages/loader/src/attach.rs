@@ -478,6 +478,10 @@ async fn install_native_bridge(
 
         if name == OPEN_PLUGINS_BINDING || name == REFRESH_PLUGINS_BINDING {
             let open_plugins = name == OPEN_PLUGINS_BINDING;
+            // Older panels send an empty string and still receive the catalogue update.
+            let req_id = params.get("payload").and_then(|p| p.as_str())
+                .and_then(|p| serde_json::from_str::<serde_json::Value>(p).ok())
+                .and_then(|p| p.get("reqId")?.as_u64());
             let Some(session) = theme_session.upgrade() else { return };
             let scripts = scripts.clone();
             tokio::spawn(async move {
@@ -487,7 +491,11 @@ async fn install_native_bridge(
                     log::warn("plugins", format!("could not seed plugins directory: {err:#}"));
                 }
                 if open_plugins {
-                    if let Err(err) = win::shell_open(&dir.display().to_string()) {
+                    let opened = win::shell_open(&dir.display().to_string());
+                    if let Some(id) = req_id {
+                        resolve_rpc(&session, id, &json!({ "ok": opened.is_ok() })).await;
+                    }
+                    if let Err(err) = opened {
                         log::error(
                             "bridge",
                             format!("could not open plugins directory: {err:#}"),
@@ -496,13 +504,20 @@ async fn install_native_bridge(
                     }
                     log::info("bridge", "opened the WhatsForge plugins directory");
                 }
-                if let Err(err) = register_document_scripts(&session, &scripts, true).await {
+                let registered = register_document_scripts(&session, &scripts, true).await;
+                let ready = registered.is_ok();
+                if let Err(err) = registered {
                     log::warn(
                         "bridge",
                         format!("could not refresh document scripts after plugins change: {err:#}"),
                     );
                 }
-                publish_plugins(&session, &dir, &state_dir).await;
+                let published = publish_plugins(&session, &dir, &state_dir).await;
+                if !open_plugins {
+                    if let Some(id) = req_id {
+                        resolve_rpc(&session, id, &json!({ "ok": ready && published })).await;
+                    }
+                }
             });
             return;
         }
@@ -741,25 +756,35 @@ async fn publish_themes(session: &Session, dir: &Path) {
     }
 }
 
-async fn publish_plugins(session: &Session, dir: &Path, state_dir: &Path) {
+async fn publish_plugins(session: &Session, dir: &Path, state_dir: &Path) -> bool {
+    let mut complete = true;
     if let Err(err) = plugins::ensure_seeded(dir, state_dir, plugins::PRELOADED_PLUGINS) {
         log::warn("plugins", format!("could not ensure preloaded plugins: {err:#}"));
+        complete = false;
+    }
+    if let Err(err) = std::fs::read_dir(dir) {
+        log::warn("plugins", format!("could not read plugins directory: {err}"));
+        return false;
     }
     let scripts = plugins::build_plugin_scripts(dir, false);
     let last_idx = scripts.len().saturating_sub(1);
     for (idx, expression) in scripts.iter().enumerate() {
         match session.evaluate(expression).await {
             Ok(value) if idx == last_idx => {
-                let count = value.as_u64().unwrap_or(0);
-                log::info("plugins", format!("published {count} disk plugin(s)"));
+                if let Some(count) = value.as_u64() {
+                    log::info("plugins", format!("published {count} disk plugin(s)"));
+                } else {
+                    complete = false;
+                }
             }
             Ok(_) => {}
-            Err(err) => log::warn(
-                "plugins",
-                format!("could not evaluate plugin script #{idx}: {err:#}"),
-            ),
+            Err(err) => {
+                complete = false;
+                log::warn("plugins", format!("could not evaluate plugin script #{idx}: {err:#}"));
+            }
         }
     }
+    complete
 }
 
 async fn resolve_rpc(session: &Session, req_id: u64, value: &serde_json::Value) {
