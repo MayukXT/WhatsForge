@@ -1,9 +1,9 @@
 {
-    "version": "0.1.7",
-    "url": "https://github.com/MayukXT/WhatsForge/releases/download/v0.1.7/WhatsForge-Setup.exe",
-    "sha256": "d5394f6a942f1f8483b074b192ff833449ee77f738c2db14cbd1b240142b8ea5",
-    "size": 4052480,
-    "releaseName": "WhatsForge v0.1.7",
-    "releaseNotes": "WhatsForge v0.1.7 release",
-    "releaseUrl": "https://github.com/MayukXT/WhatsForge/releases/tag/v0.1.7"
+    "version": "0.1.8",
+    "url": "https://github.com/MayukXT/WhatsForge/releases/download/v0.1.8/WhatsForge-Setup.exe",
+    "sha256": "2747084a97f385f8e4e5e85756604c9b1e9bb592315d5f5dabbe8a8aba12316c",
+    "size": 4189696,
+    "releaseName": "WhatsForge v0.1.8",
+    "releaseNotes": "WhatsForge v0.1.8 release",
+    "releaseUrl": "https://github.com/MayukXT/WhatsForge/releases/tag/v0.1.8"
 }

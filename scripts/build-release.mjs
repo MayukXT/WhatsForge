@@ -44,7 +44,7 @@ const manifest = {
 };
 
 const manifestPath = join(root, "version.json");
-writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 4)}\n`);
 console.log(
     `\nRelease ready:\n  Installer: ${installerPath} (${size} bytes)\n  SHA-256:   ${sha256}\n  Manifest:  ${manifestPath}`
 );
