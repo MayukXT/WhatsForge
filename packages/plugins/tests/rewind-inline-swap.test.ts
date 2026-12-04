@@ -179,3 +179,107 @@ it("places deleted text inside multiple concurrent bubbles for screenshots and r
     // First bubble remains swapped until its own Un-rewind button is clicked.
     expect(b1.querySelector(".wf-swapped-text")?.textContent).toBe("First secret line");
 });
+
+it("swaps reply body instead of quoted preview text on quoted-reply bubbles and leaves quote intact", async () => {
+    const h = domContext(antiRevoke);
+    const bubble = document.createElement("div");
+    bubble.setAttribute("data-id", "false_group@g.us_REPLY1_peer@lid");
+    bubble.innerHTML = `
+        <div data-testid="msg-container">
+            <div>
+                <div data-testid="quoted-message">
+                    <div role="button" aria-label="Quoted message">
+                        <div><span class="selectable-text">Quoted original message</span></div>
+                    </div>
+                </div>
+                <div>
+                    <div><span class="selectable-text">Current edited reply body</span></div>
+                    <div data-testid="msg-meta"><span data-testid="msg-edited">Edited</span> 8:06 pm</div>
+                </div>
+            </div>
+        </div>`;
+
+    const main = document.createElement("div");
+    main.id = "main";
+    main.append(bubble);
+    document.body.append(main);
+
+    const model = {
+        id: { _serialized: "false_group@g.us_REPLY1_peer@lid", remote: "group@g.us" },
+        from: "group@g.us",
+        type: "chat",
+        body: "Current edited reply body",
+        latestEditMsgKey: "EDIT1"
+    };
+    const alias = h.ctx.alias;
+    h.ctx.messageId = m => {
+        const raw = (m as { id?: string | { _serialized?: string } }).id;
+        return typeof raw === "string" ? raw : (raw?._serialized ?? "");
+    };
+    h.ctx.alias = name =>
+        name === "chats"
+            ? { ChatCollection: { getActive: () => ({ id: "group@g.us", isGroup: true }) } }
+            : name === "messages"
+              ? {
+                    MsgCollection: {
+                        get: (id: string) => (id === "false_group@g.us_REPLY1_peer@lid" ? model : undefined)
+                    }
+                }
+              : alias(name);
+
+    const ram = createRamStore(
+        h.ctx,
+        () => false,
+        Promise.resolve(null),
+        id => id
+    );
+    cleanup.push(() => ram.dispose());
+    ram.upsert(
+        "false_group@g.us_REPLY1_peer@lid",
+        () => ({
+            id: "false_group@g.us_REPLY1_peer@lid",
+            chatId: "group@g.us",
+            sender: "peer@lid",
+            originalText: "Initial reply draft",
+            currentText: "Current edited reply body",
+            isDeleted: false,
+            isEdited: true,
+            createdAt: 1_700_000_000_000,
+            updatedAt: 1_700_000_005_000,
+            revisions: [
+                { text: "Initial reply draft", timestamp: 1_700_000_000_000 },
+                { text: "Current edited reply body", timestamp: 1_700_000_005_000 }
+            ]
+        }),
+        "live"
+    );
+
+    const media = {
+        captureFromMessage: () => undefined,
+        getProgress: () => undefined,
+        subscribeProgress: () => () => undefined,
+        retryFromDescriptor: () => undefined,
+        hydrateMissingBlobs: () => undefined
+    };
+    const stopDecorations = hookBubbleDecorations(h.ctx, () => null, ram, media);
+    cleanup.push(stopDecorations);
+
+    bubble.querySelector<HTMLButtonElement>(".wf-rewind-badge")!.click();
+    await vi.waitFor(() =>
+        expect(document.querySelector<HTMLButtonElement>(".wf-rewind-place-btn")?.hidden).toBe(false)
+    );
+    document.querySelector<HTMLButtonElement>(".wf-rewind-place-btn")!.click();
+
+    const quote = bubble.querySelector<HTMLElement>("[data-testid='quoted-message']")!;
+    expect(quote.textContent).toContain("Quoted original message");
+    expect(quote.querySelector(".wf-swapped-content")).toBeNull();
+    expect(quote.closest("[data-wf-swap-hidden]")).toBeNull();
+    expect(bubble.querySelector(".wf-swapped-text")?.textContent).toBe("Initial reply draft");
+    expect(bubble.querySelector(".wf-rewind-badge")?.textContent).toContain("Un-rewind");
+
+    // Un-rewind restores the reply body cleanly and removes the swap container.
+    bubble.querySelector<HTMLButtonElement>(".wf-rewind-badge")!.click();
+    expect(bubble.querySelector(".wf-swapped-content")).toBeNull();
+    expect(quote.textContent).toContain("Quoted original message");
+    expect(bubble.textContent).toContain("Current edited reply body");
+});

@@ -24,6 +24,21 @@ let activeCard: { element: HTMLElement; badge: HTMLElement; release?: () => void
 let releaseDrawer: (() => void) | undefined;
 let activeDrawer: { element: HTMLElement; badge: HTMLElement } | null = null;
 
+const QUOTED_ANCESTOR_SELECTOR =
+    "[data-testid*='quoted'], [aria-label*='Quoted'], [aria-label*='quoted'], blockquote, .quoted-mention";
+
+function isQuotedElement(el: Element): boolean {
+    return el.matches(QUOTED_ANCESTOR_SELECTOR) || Boolean(el.closest(QUOTED_ANCESTOR_SELECTOR));
+}
+
+function messageSelectableText(bubble: HTMLElement): HTMLElement | null {
+    for (const el of bubble.querySelectorAll<HTMLElement>("span.selectable-text")) {
+        if (el.classList.contains("wf-swapped-text") || isQuotedElement(el)) continue;
+        return el;
+    }
+    return null;
+}
+
 function restoreBubbleSwapDom(bubble: HTMLElement): void {
     swapAttachmentReleases.get(bubble)?.();
     swapAttachmentReleases.delete(bubble);
@@ -37,7 +52,7 @@ function restoreBubbleSwapDom(bubble: HTMLElement): void {
 
 function applyBubbleSwapDom(bubble: HTMLElement, swap: SwappedVersion): void {
     restoreBubbleSwapDom(bubble);
-    const selectable = bubble.querySelector<HTMLElement>("span.selectable-text");
+    const selectable = messageSelectableText(bubble);
     const nativeTarget =
         selectable?.closest<HTMLElement>(".native-body > div, div[role='row'] > div") ??
         selectable?.parentElement ??
@@ -51,14 +66,25 @@ function applyBubbleSwapDom(bubble: HTMLElement, swap: SwappedVersion): void {
         selectable && nativeTarget.contains(selectable)
             ? (selectable.parentElement ?? nativeTarget)
             : nativeTarget;
-    if (toHide && !toHide.querySelector(".wf-rewind-action")) {
+    if (
+        toHide &&
+        !toHide.querySelector(".wf-rewind-action") &&
+        !toHide.querySelector(QUOTED_ANCESTOR_SELECTOR) &&
+        !isQuotedElement(toHide)
+    ) {
         toHide.dataset.wfSwapHidden = "true";
         toHide.classList.add("wf-swap-hidden");
     } else if (nativeTarget) {
         for (const child of nativeTarget.children) {
             const el = child as HTMLElement;
-            if (el.classList.contains("wf-rewind-action") || el.classList.contains("wf-revealed-text"))
+            if (
+                el.classList.contains("wf-rewind-action") ||
+                el.classList.contains("wf-revealed-text") ||
+                isQuotedElement(el) ||
+                el.querySelector?.(QUOTED_ANCESTOR_SELECTOR)
+            ) {
                 continue;
+            }
             if (
                 el.matches?.("[data-testid*='msg-meta']") ||
                 (el.querySelector?.("[data-testid*='msg-meta']") && !el.querySelector?.(".selectable-text"))
@@ -90,7 +116,12 @@ function applyBubbleSwapDom(bubble: HTMLElement, swap: SwappedVersion): void {
         box.append(tag);
     }
 
-    if (toHide && toHide !== nativeTarget && toHide.parentElement) {
+    if (
+        toHide?.dataset.wfSwapHidden === "true" &&
+        toHide.parentElement &&
+        !isQuotedElement(toHide) &&
+        !toHide.querySelector(QUOTED_ANCESTOR_SELECTOR)
+    ) {
         toHide.parentElement.insertBefore(box, toHide);
     } else {
         const action = nativeTarget.querySelector(".wf-rewind-action");
@@ -519,7 +550,13 @@ export function hookBubbleDecorations(
                 return;
             }
 
-            const target = bubble.querySelector("span.selectable-text, div[role='row'] > div");
+            const target =
+                messageSelectableText(bubble) ??
+                bubble.querySelector<HTMLElement>(
+                    "[data-icon='recalled-msg'], [data-icon='recalled'], [data-testid='recalled-msg']"
+                )?.parentElement ??
+                rewindActionHost(bubble) ??
+                bubble.querySelector<HTMLElement>("div[role='row'] > div");
             if (!target) return;
             const revEl = document.createElement("div");
             revEl.className = "wf-revealed-text";
@@ -597,7 +634,7 @@ export function hookBubbleDecorations(
 
             if (!isDeleted && !isEdited) {
                 // Record incoming visible text into RAM if model lookup missed.
-                const selectable = bubble.querySelector("span.selectable-text")?.textContent;
+                const selectable = messageSelectableText(bubble)?.textContent;
                 if (selectable && !model && isSerializedMessageId(messageId)) {
                     ram.upsert(
                         messageId,
