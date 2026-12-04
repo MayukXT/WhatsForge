@@ -78,6 +78,7 @@ struct VaultInner {
     loaded: bool,
     records: HashMap<String, Value>,
     appended_lines: usize,
+    last_cleanup_ms: u64,
     config: VaultConfig,
 }
 
@@ -104,6 +105,51 @@ fn is_protected(record: &Value) -> bool {
             .get("revisions")
             .and_then(Value::as_array)
             .is_some_and(|r| r.len() > 1)
+}
+
+fn parse_id_parts(id: &str) -> Option<(&str, &str, &str)> {
+    let mut parts = id.split('_');
+    let from_me = parts.next()?;
+    if from_me != "true" && from_me != "false" {
+        return None;
+    }
+    let chat = parts.next()?;
+    if !chat.contains('@') {
+        return None;
+    }
+    let mid = parts.next()?;
+    if mid.is_empty() {
+        return None;
+    }
+    Some((from_me, chat, mid))
+}
+
+fn resolve_record_key<'a>(records: &'a HashMap<String, Value>, id: &str) -> Option<&'a str> {
+    if let Some((k, _)) = records.get_key_value(id) {
+        return Some(k.as_str());
+    }
+    let (from_me, chat, mid) = parse_id_parts(id)?;
+    if mid.len() < 6 {
+        return None;
+    }
+    records
+        .iter()
+        .filter_map(|(cand_key, val)| {
+            let (c_from_me, c_chat, c_mid) = parse_id_parts(cand_key)?;
+            if c_from_me != from_me || c_mid != mid {
+                return None;
+            }
+            if chat.ends_with("@g.us") && c_chat != chat {
+                return None;
+            }
+            let same_chat = c_chat == chat;
+            let prot = is_protected(val);
+            let revs = val.get("revisions").and_then(Value::as_array).map_or(0, Vec::len);
+            let upd = val.get("updatedAt").and_then(Value::as_u64).unwrap_or(0);
+            Some(((same_chat, prot, revs, upd), cand_key.as_str()))
+        })
+        .max_by_key(|(rank, _)| *rank)
+        .map(|(_, key)| key)
 }
 
 fn record_media_hash(record: &Value) -> Option<&str> {
@@ -238,6 +284,7 @@ impl RewindVault {
                 loaded: false,
                 records: HashMap::new(),
                 appended_lines: 0,
+                last_cleanup_ms: 0,
                 config: VaultConfig::default(),
             }),
         }
@@ -376,6 +423,7 @@ impl RewindVault {
     }
 
     fn run_cleanup(&self, inner: &mut VaultInner, now: u64) -> Result<()> {
+        inner.last_cleanup_ms = now;
         let mut modified = false;
 
         // Tier 1: In Smart mode, drop duplicate media files from older untouched messages
@@ -472,9 +520,7 @@ impl RewindVault {
         Ok(())
     }
 
-    pub fn save_record(&self, payload: &Value) -> Result<VaultStats> {
-        let mut inner = self.inner.lock().unwrap();
-        self.ensure_loaded(&mut inner)?;
+    fn insert_payload_locked(&self, inner: &mut VaultInner, payload: &Value) -> Result<Value> {
         let Some(id) = payload.get("id").and_then(Value::as_str).map(str::to_string) else {
             bail!("missing message id");
         };
@@ -505,15 +551,94 @@ impl RewindVault {
 
         let merged = merge_record(inner.records.get(&id), &incoming);
         inner.records.insert(id, merged.clone());
+        Ok(merged)
+    }
+
+    pub fn save_record(&self, payload: &Value) -> Result<VaultStats> {
+        let mut inner = self.inner.lock().unwrap();
+        self.ensure_loaded(&mut inner)?;
+        let merged = self.insert_payload_locked(&mut inner, payload)?;
         self.append_record(&mut inner, &merged)?;
+
+        let now = now_ms();
+        let old_media_due = inner.config.media_mode != "full"
+            && !is_protected(&merged)
+            && record_media_hash(&merged).is_some()
+            && merged
+                .get("updatedAt")
+                .and_then(Value::as_u64)
+                .is_some_and(|u| {
+                    u > 0 && u < now.saturating_sub(inner.config.normal_media_days * 86_400_000)
+                });
+        if inner.last_cleanup_ms == 0
+            || now.saturating_sub(inner.last_cleanup_ms) >= 10_000
+            || old_media_due
+        {
+            self.run_cleanup(&mut inner, now)?;
+        }
+        Ok(self.compute_stats_locked(&inner))
+    }
+
+    pub fn save_batch(&self, items: &[Value]) -> Result<VaultStats> {
+        let mut inner = self.inner.lock().unwrap();
+        self.ensure_loaded(&mut inner)?;
+        if items.is_empty() {
+            return Ok(self.compute_stats_locked(&inner));
+        }
+
+        let mut lines = String::new();
+        let mut written = 0usize;
+        for payload in items {
+            if payload.get("id").and_then(Value::as_str).is_none() {
+                continue;
+            }
+            let merged = self.insert_payload_locked(&mut inner, payload)?;
+            if let Ok(line) = serde_json::to_string(&merged) {
+                lines.push_str(&line);
+                lines.push('\n');
+                written += 1;
+            }
+        }
+        if written > 0 {
+            inner.appended_lines += written;
+            if inner.appended_lines > inner.records.len().saturating_add(500).max(1000) {
+                self.rewrite_records(&mut inner)?;
+            } else {
+                let mut file = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(self.records_path())?;
+                file.write_all(lines.as_bytes())?;
+            }
+        }
         self.run_cleanup(&mut inner, now_ms())?;
         Ok(self.compute_stats_locked(&inner))
+    }
+
+    pub fn list_protected(&self) -> Result<Vec<Value>> {
+        let mut inner = self.inner.lock().unwrap();
+        self.ensure_loaded(&mut inner)?;
+        let mut out: Vec<Value> = inner
+            .records
+            .values()
+            .filter(|rec| is_protected(rec))
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| {
+            let ta = a.get("updatedAt").and_then(Value::as_u64).unwrap_or(0);
+            let tb = b.get("updatedAt").and_then(Value::as_u64).unwrap_or(0);
+            tb.cmp(&ta)
+        });
+        Ok(out)
     }
 
     pub fn read_record(&self, id: &str) -> Result<Option<Value>> {
         let mut inner = self.inner.lock().unwrap();
         self.ensure_loaded(&mut inner)?;
-        let Some(mut rec) = inner.records.get(id).cloned() else {
+        let Some(matched_key) = resolve_record_key(&inner.records, id).map(str::to_string) else {
+            return Ok(None);
+        };
+        let Some(mut rec) = inner.records.get(&matched_key).cloned() else {
             return Ok(None);
         };
         if let Some(hash) = record_media_hash(&rec).map(str::to_string) {
@@ -707,6 +832,17 @@ pub fn handle_rpc(vault: &RewindVault, raw_payload: &str) -> Value {
                 Err(err) => json!({ "ok": false, "error": format!("{err}") }),
             },
             None => json!({ "ok": false, "error": "Missing record." }),
+        },
+        "saveBatch" => match req.get("records").and_then(Value::as_array) {
+            Some(items) => match vault.save_batch(items) {
+                Ok(stats) => json!({ "ok": true, "stats": stats }),
+                Err(err) => json!({ "ok": false, "error": format!("{err}") }),
+            },
+            None => json!({ "ok": false, "error": "Missing records." }),
+        },
+        "listProtected" => match vault.list_protected() {
+            Ok(records) => json!({ "ok": true, "records": records }),
+            Err(err) => json!({ "ok": false, "error": format!("{err}") }),
         },
         "readRecord" => {
             let id = req.get("id").and_then(Value::as_str).unwrap_or("");
@@ -912,5 +1048,124 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir1);
         let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn recovers_alternate_lid_and_participant_keys_by_from_me_and_mid() {
+        let dir = temp_vault_dir("altkeys");
+        let vault = RewindVault::new(dir.clone());
+        let now = now_ms();
+
+        vault
+            .save_batch(&[
+                json!({
+                    "id": "false_111111@lid_3EB0ALTKEY99",
+                    "originalText": "before edit",
+                    "currentText": "after edit",
+                    "isDeleted": false,
+                    "isEdited": true,
+                    "updatedAt": now,
+                    "revisions": [{ "text": "before edit", "timestamp": 1 }, { "text": "after edit", "timestamp": 2 }]
+                }),
+                json!({
+                    "id": "false_12036399@g.us_3EB0GRPMID88_222@lid",
+                    "originalText": "group secret",
+                    "currentText": "group secret",
+                    "isDeleted": true,
+                    "isEdited": false,
+                    "updatedAt": now,
+                    "revisions": [{ "text": "group secret", "timestamp": 3 }]
+                }),
+                json!({
+                    "id": "false_other@c.us_1",
+                    "originalText": "short mid",
+                    "currentText": "short mid",
+                    "isDeleted": false,
+                    "isEdited": false,
+                    "updatedAt": now,
+                    "revisions": [{ "text": "short mid", "timestamp": 4 }]
+                }),
+            ])
+            .unwrap();
+
+        let dm_rec = vault
+            .read_record("false_999999@c.us_3EB0ALTKEY99")
+            .unwrap()
+            .expect("should match DM record across @lid <-> @c.us");
+        assert_eq!(dm_rec["originalText"], "before edit");
+
+        let grp_rec = vault
+            .read_record("false_12036399@g.us_3EB0GRPMID88")
+            .unwrap()
+            .expect("should match group record when participant suffix differs");
+        assert_eq!(grp_rec["originalText"], "group secret");
+        assert!(vault.read_record("false_another@c.us_1").unwrap().is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lists_only_protected_records_and_saves_batches_via_rpc() {
+        let dir = temp_vault_dir("batch");
+        let vault = RewindVault::new(dir.clone());
+        let now = now_ms();
+
+        let res = handle_rpc(
+            &vault,
+            &json!({
+                "op": "saveBatch",
+                "records": [
+                    {
+                        "id": "false_a@c.us_3EB0NORMAL11",
+                        "originalText": "plain",
+                        "currentText": "plain",
+                        "isDeleted": false,
+                        "isEdited": false,
+                        "updatedAt": now,
+                        "revisions": [{ "text": "plain", "timestamp": 1 }]
+                    },
+                    {
+                        "id": "false_a@c.us_3EB0DELET11",
+                        "originalText": "gone",
+                        "currentText": "gone",
+                        "isDeleted": true,
+                        "isEdited": false,
+                        "updatedAt": now + 10,
+                        "revisions": [{ "text": "gone", "timestamp": 2 }],
+                        "attachment": { "kind": "image", "blobBase64": encode_base64(b"img") }
+                    },
+                    {
+                        "id": "false_a@c.us_3EB0EDITED1",
+                        "originalText": "v1",
+                        "currentText": "v2",
+                        "isDeleted": false,
+                        "isEdited": true,
+                        "updatedAt": now + 20,
+                        "revisions": [{ "text": "v1", "timestamp": 3 }, { "text": "v2", "timestamp": 4 }]
+                    }
+                ]
+            })
+            .to_string(),
+        );
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["stats"]["messageCount"], 3);
+        assert_eq!(res["stats"]["protectedCount"], 2);
+
+        let list = handle_rpc(&vault, r#"{"op":"listProtected"}"#);
+        assert_eq!(list["ok"], true);
+        let arr = list["records"].as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["id"], "false_a@c.us_3EB0EDITED1");
+        assert_eq!(arr[1]["id"], "false_a@c.us_3EB0DELET11");
+        // Attachment blob is omitted from listProtected and loaded on demand via readRecord.
+        assert!(arr[1]["attachment"].get("blobBase64").is_none());
+
+        let full = handle_rpc(&vault, r#"{"op":"readRecord","id":"false_a@c.us_3EB0DELET11"}"#);
+        assert_eq!(
+            decode_base64(full["record"]["attachment"]["blobBase64"].as_str().unwrap()).unwrap(),
+            b"img"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

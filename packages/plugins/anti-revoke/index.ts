@@ -91,12 +91,14 @@ export default definePlugin({
             };
         });
 
+        const triggerRefresh = () => refreshBubbleDecorations?.();
         const recentHistoryIds = new Set<string>();
         const ram = createRamStore(
             ctx,
             () => stopped,
             dbReady,
-            id => alternateId(ctx, id)
+            id => alternateId(ctx, id),
+            triggerRefresh
         );
         const media = mediaCapture(ctx, (id, attachment) => {
             ram.upsert(
@@ -114,7 +116,6 @@ export default definePlugin({
             ram.schedulePrune(false);
         });
 
-        const triggerRefresh = () => refreshBubbleDecorations?.();
         const capture = captureMessages(ctx, ram, media, recentHistoryIds, triggerRefresh, showRevokeToast);
         hookEarlyIngestion(ctx, capture, ram, media, recentHistoryIds, triggerRefresh);
         hookRevokes(ctx, capture, ram, media);

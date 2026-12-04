@@ -1299,3 +1299,267 @@ it("deduplicates overlapping and idempotent revision histories in mergeRecords",
     };
     expect(mergeRecords(withDesc, withBlob).attachment?.descriptor?.directPath).toBe("/v/keep");
 });
+
+function installMockRewindVault(initialRecords: Record<string, Record<string, unknown>> = {}) {
+    const vault = new Map<string, Record<string, unknown>>();
+    for (const [key, value] of Object.entries(initialRecords)) {
+        vault.set(key, structuredClone(value));
+    }
+    const calls: string[] = [];
+    const resolveRpc = (id: number, response: Record<string, unknown>) => {
+        const fn = (globalThis as Record<PropertyKey, unknown>)[Symbol.for("whatsforge.rpc.resolve")] as
+            | ((reqId: number, res: Record<string, unknown>) => void)
+            | undefined;
+        fn?.(id, response);
+    };
+    const isProt = (rec: Record<string, unknown>) =>
+        rec.isDeleted === true ||
+        rec.isEdited === true ||
+        (Array.isArray(rec.revisions) && rec.revisions.length > 1);
+    const matchKey = (id: string) => {
+        if (vault.has(id)) return id;
+        const parts = id.split("_");
+        const fromMe = parts[0];
+        const mid = parts[2];
+        if (!mid || mid.length < 6) return undefined;
+        for (const cand of vault.keys()) {
+            const c = cand.split("_");
+            if (c[0] === fromMe && c[2] === mid) return cand;
+        }
+        return undefined;
+    };
+
+    vi.stubGlobal("__whatsforge_rewind_rpc", (raw: string) => {
+        const parsed = JSON.parse(raw) as { reqId: number; op: string; [k: string]: unknown };
+        calls.push(parsed.op);
+        queueMicrotask(() => {
+            if (parsed.op === "listProtected") {
+                const records = [...vault.values()].filter(isProt).map(r => structuredClone(r));
+                resolveRpc(parsed.reqId, { ok: true, records });
+                return;
+            }
+            if (parsed.op === "readRecord") {
+                const key = matchKey(String(parsed.id ?? ""));
+                resolveRpc(parsed.reqId, { ok: true, record: key ? structuredClone(vault.get(key)) : null });
+                return;
+            }
+            if (parsed.op === "saveRecord") {
+                const rec = parsed.record as Record<string, unknown>;
+                vault.set(String(rec.id), structuredClone(rec));
+                resolveRpc(parsed.reqId, {
+                    ok: true,
+                    stats: {
+                        usedBytes: 0,
+                        limitBytes: 0,
+                        messageCount: vault.size,
+                        protectedCount: 0,
+                        mediaCount: 0,
+                        mediaMode: "smart",
+                        neverAutoDeleteProtected: true,
+                        normalMediaDays: 3,
+                        warningLevel: "none"
+                    }
+                });
+                return;
+            }
+            if (parsed.op === "saveBatch") {
+                const items = (parsed.records as Record<string, unknown>[]) ?? [];
+                for (const rec of items) vault.set(String(rec.id), structuredClone(rec));
+                resolveRpc(parsed.reqId, {
+                    ok: true,
+                    stats: {
+                        usedBytes: 0,
+                        limitBytes: 0,
+                        messageCount: vault.size,
+                        protectedCount: 0,
+                        mediaCount: 0,
+                        mediaMode: "smart",
+                        neverAutoDeleteProtected: true,
+                        normalMediaDays: 3,
+                        warningLevel: "none"
+                    }
+                });
+                return;
+            }
+            resolveRpc(parsed.reqId, { ok: true });
+        });
+    });
+
+    return { vault, calls };
+}
+
+it("recovers post-logout Rewind history from Windows Vault across wiped IDB and PN/LID shifts", async () => {
+    vi.stubGlobal("indexedDB", new IDBFactory());
+    vi.stubGlobal("IDBKeyRange", IDBKeyRange);
+    const { createRamStore, initDb } = await import("../anti-revoke/store");
+    const now = Date.now();
+    const { vault } = installMockRewindVault({
+        "false_11111@lid_3EB0LOGOUT1": {
+            id: "false_11111@lid_3EB0LOGOUT1",
+            chatId: "11111@lid",
+            sender: "11111@lid",
+            originalText: "Captured before logout delete",
+            currentText: "Captured before logout delete",
+            isDeleted: true,
+            isEdited: false,
+            createdAt: now - 5000,
+            updatedAt: now - 4000,
+            deletedAt: now - 4000,
+            revisions: [{ text: "Captured before logout delete", timestamp: now - 5000 }]
+        },
+        "false_11111@lid_3EB0NORMAL1": {
+            id: "false_11111@lid_3EB0NORMAL1",
+            chatId: "11111@lid",
+            sender: "11111@lid",
+            originalText: "Normal text pre-logout",
+            currentText: "Normal text pre-logout",
+            isDeleted: false,
+            isEdited: false,
+            createdAt: now - 3000,
+            updatedAt: now - 3000,
+            revisions: [{ text: "Normal text pre-logout", timestamp: now - 3000 }]
+        },
+        "false_11111@lid_3EB0EDIT2": {
+            id: "false_11111@lid_3EB0EDIT2",
+            chatId: "11111@lid",
+            sender: "11111@lid",
+            originalText: "v1 before logout",
+            currentText: "v2 after logout",
+            isDeleted: false,
+            isEdited: true,
+            createdAt: now - 6000,
+            updatedAt: now - 1000,
+            revisions: [
+                { text: "v1 before logout", timestamp: now - 6000 },
+                { text: "v2 after logout", timestamp: now - 1000 }
+            ]
+        }
+    });
+
+    const ctx = {
+        settings: { retentionDays: 30 },
+        log: { debug: vi.fn(), warn: vi.fn(), error: vi.fn() }
+    } as unknown as PluginContext;
+    const onHydrate = vi.fn();
+    const db = (await initDb(ctx))!;
+    // Simulate shallow post-logout re-sync of an edited message under the @c.us key
+    await new Promise<void>(resolve => {
+        const tx = db.transaction("messages", "readwrite");
+        tx.objectStore("messages").put({
+            id: "false_99999@c.us_3EB0EDIT2",
+            chatId: "99999@c.us",
+            sender: "99999@c.us",
+            originalText: "v2 after logout",
+            currentText: "v2 after logout",
+            isDeleted: false,
+            isEdited: true,
+            createdAt: now - 1000,
+            updatedAt: now - 1000,
+            revisions: [{ text: "v2 after logout", timestamp: now - 1000 }]
+        });
+        tx.oncomplete = () => resolve();
+    });
+
+    const ram = createRamStore(
+        ctx,
+        () => false,
+        Promise.resolve(db),
+        id => (id === "false_99999@c.us_3EB0EDIT2" ? "false_11111@lid_3EB0EDIT2" : undefined),
+        onHydrate
+    );
+
+    await vi.waitFor(() => expect(onHydrate).toHaveBeenCalled());
+    // Protected deleted record is immediately available under both original LID and new PN bubble key
+    expect(ram.get("false_11111@lid_3EB0LOGOUT1")?.originalText).toBe("Captured before logout delete");
+    expect(ram.get("false_99999@c.us_3EB0LOGOUT1")?.isDeleted).toBe(true);
+
+    // Works even when IDB handle passed to read() is null
+    const recoveredNullDb = await ram.read(null, "false_99999@c.us_3EB0NORMAL1");
+    expect(recoveredNullDb?.originalText).toBe("Normal text pre-logout");
+
+    // Shallow [v2] in post-logout IDB still merges [v1] from Windows Vault
+    const mergedEdit = await ram.read(db, "false_99999@c.us_3EB0EDIT2");
+    expect(mergedEdit?.revisions.map(r => r.text)).toEqual(["v1 before logout", "v2 after logout"]);
+
+    // markDeleted recovers pre-logout plain messages from Windows Vault when RAM + IDB are empty
+    vault.set("false_99999@c.us_3EB0REMOTEDEL", {
+        id: "false_99999@c.us_3EB0REMOTEDEL",
+        chatId: "99999@c.us",
+        sender: "99999@c.us",
+        originalText: "Revoked after re-login",
+        currentText: "Revoked after re-login",
+        isDeleted: false,
+        isEdited: false,
+        createdAt: now - 2000,
+        updatedAt: now - 2000,
+        revisions: [{ text: "Revoked after re-login", timestamp: now - 2000 }]
+    });
+    ram.attachDb(db);
+    ram.markDeleted("false_99999@c.us_3EB0REMOTEDEL");
+    await vi.waitFor(() => {
+        expect(ram.get("false_99999@c.us_3EB0REMOTEDEL")?.isDeleted).toBe(true);
+        expect(vault.get("false_99999@c.us_3EB0REMOTEDEL")?.isDeleted).toBe(true);
+    });
+
+    ram.dispose();
+    db.close();
+});
+
+it("backfills pre-existing IndexedDB records to Windows Vault via batched RPC on upgrade", async () => {
+    vi.stubGlobal("indexedDB", new IDBFactory());
+    vi.stubGlobal("IDBKeyRange", IDBKeyRange);
+    const { createRamStore, initDb } = await import("../anti-revoke/store");
+    const { vault, calls } = installMockRewindVault();
+    const ctx = {
+        settings: { retentionDays: 30 },
+        log: { debug: vi.fn(), warn: vi.fn(), error: vi.fn() }
+    } as unknown as PluginContext;
+    const db = (await initDb(ctx))!;
+    const now = Date.now();
+    await new Promise<void>(resolve => {
+        const tx = db.transaction("messages", "readwrite");
+        tx.objectStore("messages").put({
+            id: "false_old@c.us_3EB0PREUPG1",
+            chatId: "old@c.us",
+            sender: "old@c.us",
+            originalText: "Pre-vault normal",
+            currentText: "Pre-vault normal",
+            isDeleted: false,
+            isEdited: false,
+            createdAt: now - 1000,
+            updatedAt: now - 1000,
+            revisions: [{ text: "Pre-vault normal", timestamp: now - 1000 }]
+        });
+        tx.objectStore("messages").put({
+            id: "false_old@c.us_3EB0PREUPG2",
+            chatId: "old@c.us",
+            sender: "old@c.us",
+            originalText: "Pre-vault deleted",
+            currentText: "Pre-vault deleted",
+            isDeleted: true,
+            isEdited: false,
+            createdAt: now - 500,
+            updatedAt: now - 500,
+            deletedAt: now - 500,
+            revisions: [{ text: "Pre-vault deleted", timestamp: now - 500 }]
+        });
+        tx.oncomplete = () => resolve();
+    });
+
+    const ram = createRamStore(
+        ctx,
+        () => false,
+        Promise.resolve(db),
+        () => undefined
+    );
+    ram.attachDb(db);
+
+    await vi.waitFor(() => {
+        expect(calls).toContain("saveBatch");
+        expect(vault.get("false_old@c.us_3EB0PREUPG1")?.originalText).toBe("Pre-vault normal");
+        expect(vault.get("false_old@c.us_3EB0PREUPG2")?.isDeleted).toBe(true);
+    });
+
+    ram.dispose();
+    db.close();
+});

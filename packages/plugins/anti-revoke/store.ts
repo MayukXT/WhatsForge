@@ -2,8 +2,10 @@ import {
     arrayBufferToBase64,
     base64ToArrayBuffer,
     isRewindVaultAvailable,
+    listProtectedRewindRecords,
     type PluginContext,
     readRewindRecord,
+    saveRewindBatch,
     saveRewindRecord
 } from "@whatsforge/core";
 import {
@@ -264,8 +266,11 @@ function base64ToBlob(base64: string, mime: string): Blob | undefined {
     }
 }
 
-async function mirrorToWindowsVault(record: StoredMessageHistory): Promise<void> {
-    if (!isRewindVaultAvailable()) return;
+function isProtectedHistory(record: StoredMessageHistory): boolean {
+    return record.isDeleted || record.isEdited || record.revisions.length > 1;
+}
+
+export async function serializeForVault(record: StoredMessageHistory): Promise<Record<string, unknown>> {
     const payload: Record<string, unknown> = {
         id: record.id,
         chatId: record.chatId,
@@ -287,13 +292,11 @@ async function mirrorToWindowsVault(record: StoredMessageHistory): Promise<void>
             ...(blobBase64 ? { blobBase64 } : {})
         };
     }
-    await saveRewindRecord(payload);
+    return payload;
 }
 
-async function readFromWindowsVault(id: string): Promise<StoredMessageHistory | null> {
-    if (!isRewindVaultAvailable()) return null;
-    const raw = await readRewindRecord(id);
-    if (!raw || typeof raw.id !== "string") return null;
+function deserializeVaultRecord(raw: Record<string, unknown>): StoredMessageHistory | null {
+    if (typeof raw.id !== "string" || !raw.id) return null;
     const rec = cloneHistory(raw as unknown as StoredMessageHistory);
     const attRaw = raw.attachment as (StoredAttachment & { blobBase64?: unknown }) | undefined;
     if (attRaw && typeof attRaw.blobBase64 === "string") {
@@ -306,16 +309,40 @@ async function readFromWindowsVault(id: string): Promise<StoredMessageHistory | 
     return normalizeHistory(rec);
 }
 
+async function mirrorToWindowsVault(record: StoredMessageHistory): Promise<void> {
+    if (!isRewindVaultAvailable()) return;
+    await saveRewindRecord(await serializeForVault(record));
+}
+
+async function mirrorBatchToWindowsVault(
+    batch: readonly StoredMessageHistory[],
+    isStopped: () => boolean
+): Promise<void> {
+    if (!isRewindVaultAvailable() || isStopped() || batch.length === 0) return;
+    const payloads = await Promise.all(batch.map(serializeForVault));
+    if (isStopped()) return;
+    await saveRewindBatch(payloads);
+}
+
+async function readFromWindowsVault(id: string): Promise<StoredMessageHistory | null> {
+    if (!isRewindVaultAvailable()) return null;
+    const raw = await readRewindRecord(id);
+    if (!raw) return null;
+    return deserializeVaultRecord(raw);
+}
+
 export function createRamStore(
     ctx: PluginContext,
     isStopped: () => boolean,
     dbReady: Promise<IDBDatabase | null>,
-    resolveAlternateId: (id: string) => string | undefined
+    resolveAlternateId: (id: string) => string | undefined,
+    onVaultHydrate?: () => void
 ): RamStore {
     const records = new Map<string, StoredMessageHistory>();
     const midIndex = new Map<string, Set<string>>();
     const persistedIds = new Set<string>();
     const hydratedFromDb = new Set<string>();
+    const hydratedFromVault = new Set<string>();
     const dirtyLive = new Set<string>();
     const dirtySeed = new Set<string>();
     const listeners = new Map<string, Set<(record: StoredMessageHistory) => void>>();
@@ -326,6 +353,8 @@ export function createRamStore(
     let lastPruneAt = 0;
     let pruneTimer: ReturnType<typeof setTimeout> | undefined;
     let ramBlobBytes = 0;
+    let vaultBackfillStarted = false;
+    let vaultHydrateStarted = false;
 
     const indexMid = (id: string) => {
         const mid = id.split("_")[2];
@@ -408,10 +437,12 @@ export function createRamStore(
             tx.oncomplete = () => {
                 evictIfNeeded();
                 if (isRewindVaultAvailable()) {
+                    const batch: StoredMessageHistory[] = [];
                     for (const id of ids) {
                         const rec = records.get(id);
-                        if (rec) void mirrorToWindowsVault(cloneHistory(rec));
+                        if (rec) batch.push(cloneHistory(rec));
                     }
+                    void mirrorBatchToWindowsVault(batch, isStopped);
                 }
             };
         } catch {
@@ -451,12 +482,140 @@ export function createRamStore(
     const resolveStoredId = (id: unknown): string => {
         if (typeof id !== "string" || !id) return "";
         if (records.has(id)) return id;
-        const mid = id.split("_")[2];
+        const parts = id.split("_");
+        const fromMe = parts[0];
+        const chat = parts[1] ?? "";
+        const mid = parts[2];
         if (!mid || !midIndex.has(mid)) return id;
         const alt = resolveAlternateId(id);
         if (alt && records.has(alt)) return alt;
+        if (mid.length >= 6 && (fromMe === "true" || fromMe === "false") && chat.includes("@")) {
+            const set = midIndex.get(mid);
+            if (set) {
+                const isGroup = chat.endsWith("@g.us");
+                for (const candidate of set) {
+                    const cParts = candidate.split("_");
+                    if (cParts[0] !== fromMe) continue;
+                    if (isGroup && cParts[1] !== chat) continue;
+                    if (records.has(candidate)) return candidate;
+                }
+            }
+        }
         return id;
     };
+
+    const putRecordsBatch = (targetDb: IDBDatabase, items: readonly StoredMessageHistory[]) => {
+        if (isStopped() || items.length === 0) return;
+        try {
+            const tx = targetDb.transaction(STORE_NAME, "readwrite");
+            tx.onabort = () => storageFailed(targetDb);
+            tx.onerror = () => storageFailed(targetDb);
+            const store = tx.objectStore(STORE_NAME);
+            for (const item of items) {
+                const req = store.get(item.id);
+                req.onsuccess = () => {
+                    try {
+                        const existing = req.result ? normalizeHistory(req.result) : null;
+                        const merged = existing ? mergeRecords(existing, item) : item;
+                        boundRevisions(merged);
+                        store.put(merged);
+                        persistedIds.add(item.id);
+                    } catch {
+                        tx.abort();
+                    }
+                };
+            }
+        } catch {
+            // Ignore transaction races when stopping.
+        }
+    };
+
+    const hydrateProtectedFromVault = async () => {
+        if (!isRewindVaultAvailable() || vaultHydrateStarted || isStopped()) return;
+        vaultHydrateStarted = true;
+        const rawList = await listProtectedRewindRecords();
+        if (isStopped() || rawList.length === 0) return;
+
+        const toPersist: StoredMessageHistory[] = [];
+        for (const raw of rawList) {
+            const hydrated = deserializeVaultRecord(raw);
+            if (!hydrated) continue;
+            const rawKey = hydrated.id;
+            const key = resolveStoredId(rawKey);
+            const existing = records.get(key);
+            const merged = existing ? mergeRecords(hydrated, existing) : hydrated;
+            if (merged.id !== key) merged.id = key;
+            const prevBytes = existing?.attachment?.blob?.size ?? 0;
+            records.set(key, merged);
+            ramBlobBytes = Math.max(0, ramBlobBytes - prevBytes + (merged.attachment?.blob?.size ?? 0));
+            indexMid(key);
+            if (isProtectedHistory(merged) && (!merged.attachment || merged.attachment.blob)) {
+                hydratedFromVault.add(key);
+            }
+            notify(key, merged);
+            if (key !== rawKey) notify(rawKey, merged);
+            toPersist.push(cloneHistory(merged));
+        }
+        if (toPersist.length === 0) return;
+        const targetDb = db ?? (await dbReady);
+        if (targetDb && !isStopped()) {
+            putRecordsBatch(targetDb, toPersist);
+        }
+        if (!isStopped()) {
+            evictIfNeeded();
+            onVaultHydrate?.();
+        }
+    };
+
+    const backfillIdbToVault = (opened: IDBDatabase) => {
+        if (!isRewindVaultAvailable() || vaultBackfillStarted || isStopped()) return;
+        vaultBackfillStarted = true;
+        try {
+            const cutoff = Date.now() - retentionDays(ctx) * 86_400_000;
+            const tx = opened.transaction(STORE_NAME, "readonly");
+            const store = tx.objectStore(STORE_NAME);
+            const priorityRows: StoredMessageHistory[] = [];
+            const regularRows: StoredMessageHistory[] = [];
+            const req = store.openCursor();
+            req.onsuccess = () => {
+                if (isStopped()) return;
+                const cursor = req.result;
+                if (!cursor) return;
+                const row = normalizeHistory(cursor.value as StoredMessageHistory);
+                if (row.updatedAt >= cutoff) {
+                    if (isProtectedHistory(row)) {
+                        priorityRows.push(row);
+                    } else {
+                        regularRows.push(row);
+                    }
+                }
+                cursor.continue();
+            };
+            tx.oncomplete = () => {
+                if (isStopped()) return;
+                const queue = [...priorityRows, ...regularRows];
+                if (queue.length === 0) return;
+                void (async () => {
+                    for (let i = 0; i < queue.length; i += SEED_FLUSH_CHUNK) {
+                        if (isStopped()) return;
+                        const slice = queue.slice(i, i + SEED_FLUSH_CHUNK).map(item => {
+                            const live = records.get(item.id);
+                            return cloneHistory(live ? mergeRecords(item, live) : item);
+                        });
+                        await mirrorBatchToWindowsVault(slice, isStopped);
+                    }
+                })();
+            };
+        } catch {
+            // Keep UI smooth if IDB cursor cannot open during teardown.
+        }
+    };
+
+    if (isRewindVaultAvailable()) {
+        queueMicrotask(() => {
+            if (!isStopped()) void hydrateProtectedFromVault();
+        });
+    }
 
     return {
         get: id => records.get(resolveStoredId(id)),
@@ -519,27 +678,84 @@ export function createRamStore(
                 scheduleLiveFlush();
                 return existing;
             }
-            // Also persist deletion flag in IndexedDB if an earlier session recorded it.
-            const applyDbDelete = (targetDb: IDBDatabase, targetKey: string) => {
-                if (isStopped() || records.has(targetKey)) return;
-                mutateRecord(targetDb, targetKey, stored => {
-                    if (!stored || stored.isDeleted) return;
-                    const updated: StoredMessageHistory = {
-                        ...stored,
-                        isDeleted: true,
-                        updatedAt: now,
-                        deletedAt: stored.deletedAt ?? now
-                    };
-                    records.set(targetKey, updated);
-                    ramBlobBytes += updated.attachment?.blob?.size ?? 0;
-                    indexMid(targetKey);
-                    notify(targetKey, updated);
-                    if (targetKey !== id) notify(id, updated);
-                    void mirrorToWindowsVault(updated);
-                    return updated;
-                });
-            };
             const alt = resolveAlternateId(id);
+            const checkVaultDelete = () => {
+                if (isStopped() || !isRewindVaultAvailable() || records.has(resolveStoredId(id))) {
+                    return;
+                }
+                void (async () => {
+                    const candidates = [id, alt].filter(
+                        (cand, idx, arr): cand is string => Boolean(cand) && arr.indexOf(cand) === idx
+                    );
+                    for (const candidate of candidates) {
+                        const vaultHit = await readFromWindowsVault(candidate);
+                        if (!vaultHit || isStopped()) continue;
+                        const storeKey = resolveStoredId(id) || candidate;
+                        const deletedRecord: StoredMessageHistory = {
+                            ...vaultHit,
+                            id: storeKey,
+                            isDeleted: true,
+                            updatedAt: Math.max(vaultHit.updatedAt, now),
+                            deletedAt: vaultHit.deletedAt ?? now
+                        };
+                        const prevBytes = records.get(storeKey)?.attachment?.blob?.size ?? 0;
+                        records.set(storeKey, deletedRecord);
+                        ramBlobBytes = Math.max(
+                            0,
+                            ramBlobBytes - prevBytes + (deletedRecord.attachment?.blob?.size ?? 0)
+                        );
+                        indexMid(storeKey);
+                        notify(storeKey, deletedRecord);
+                        if (storeKey !== id) notify(id, deletedRecord);
+                        if (storeKey !== candidate) notify(candidate, deletedRecord);
+                        const targetDb = db ?? (await dbReady);
+                        if (targetDb && !isStopped()) {
+                            mutateRecord(targetDb, storeKey, cur =>
+                                cur ? mergeRecords(cur, deletedRecord) : deletedRecord
+                            );
+                            persistedIds.add(storeKey);
+                        }
+                        await mirrorToWindowsVault(deletedRecord);
+                        onVaultHydrate?.();
+                        return;
+                    }
+                })();
+            };
+            // Also persist deletion flag in IndexedDB or Windows Vault if an earlier session recorded it.
+            let pendingChecks = alt ? 2 : 1;
+            const onCheckDone = () => {
+                pendingChecks -= 1;
+                if (pendingChecks === 0 && !records.has(resolveStoredId(id))) {
+                    checkVaultDelete();
+                }
+            };
+            const applyDbDelete = (targetDb: IDBDatabase, targetKey: string) => {
+                if (isStopped() || records.has(targetKey)) {
+                    onCheckDone();
+                    return;
+                }
+                mutateRecord(
+                    targetDb,
+                    targetKey,
+                    stored => {
+                        if (!stored || stored.isDeleted) return;
+                        const updated: StoredMessageHistory = {
+                            ...stored,
+                            isDeleted: true,
+                            updatedAt: now,
+                            deletedAt: stored.deletedAt ?? now
+                        };
+                        records.set(targetKey, updated);
+                        ramBlobBytes += updated.attachment?.blob?.size ?? 0;
+                        indexMid(targetKey);
+                        notify(targetKey, updated);
+                        if (targetKey !== id) notify(id, updated);
+                        void mirrorToWindowsVault(updated);
+                        return updated;
+                    },
+                    onCheckDone
+                );
+            };
             const runDbDelete = (targetDb: IDBDatabase) => {
                 applyDbDelete(targetDb, id);
                 if (alt) applyDbDelete(targetDb, alt);
@@ -549,6 +765,7 @@ export function createRamStore(
             } else {
                 void dbReady.then(opened => {
                     if (opened) runDbDelete(opened);
+                    else checkVaultDelete();
                 });
             }
             return undefined;
@@ -556,45 +773,79 @@ export function createRamStore(
         async read(activeDb, id) {
             const key = resolveStoredId(id);
             const ramHit = records.get(key);
+            const vaultAvail = isRewindVaultAvailable();
+            const needsVaultLookup =
+                vaultAvail &&
+                !hydratedFromVault.has(key) &&
+                (!ramHit ||
+                    !isProtectedHistory(ramHit) ||
+                    ramHit.revisions.length <= 1 ||
+                    (!ramHit.originalText && !ramHit.attachment) ||
+                    Boolean(ramHit.attachment && !ramHit.attachment.blob));
             const needsDb =
                 !ramHit ||
                 !hydratedFromDb.has(key) ||
                 (!ramHit.originalText && !ramHit.attachment) ||
                 Boolean(ramHit.attachment && !ramHit.attachment.blob);
-            if (!needsDb && ramHit) {
+            if (!needsDb && !needsVaultLookup && ramHit) {
                 return normalizeHistory(cloneHistory(ramHit));
             }
-            const dbToRead = activeDb ?? db ?? (await dbReady);
-            if (!dbToRead || isStopped()) {
+            if (isStopped()) {
                 return ramHit ? normalizeHistory(cloneHistory(ramHit)) : null;
             }
-            let dbHit = await getRecord(dbToRead, key);
-            if (!dbHit) {
-                const alt = resolveAlternateId(key);
-                if (alt) dbHit = await getRecord(dbToRead, alt);
+            const dbToRead = activeDb ?? db ?? (await dbReady);
+            if (isStopped()) {
+                return ramHit ? normalizeHistory(cloneHistory(ramHit)) : null;
             }
-            hydratedFromDb.add(key);
-            if (!dbHit && isRewindVaultAvailable()) {
-                dbHit = await readFromWindowsVault(key);
-                if (!dbHit) {
-                    const alt = resolveAlternateId(key);
-                    if (alt) dbHit = await readFromWindowsVault(alt);
+            const alt = resolveAlternateId(key);
+            let dbHit: StoredMessageHistory | null = null;
+            if (dbToRead) {
+                dbHit = await getRecord(dbToRead, key);
+                if (!dbHit && alt) dbHit = await getRecord(dbToRead, alt);
+                hydratedFromDb.add(key);
+            }
+            let recoveredFromVault = false;
+            if (
+                vaultAvail &&
+                !hydratedFromVault.has(key) &&
+                (!dbHit ||
+                    !isProtectedHistory(dbHit) ||
+                    dbHit.revisions.length <= 1 ||
+                    Boolean((dbHit.attachment || ramHit?.attachment) && !dbHit.attachment?.blob))
+            ) {
+                hydratedFromVault.add(key);
+                const candidates = [key, alt, dbHit?.id].filter(
+                    (cand, idx, arr): cand is string => Boolean(cand) && arr.indexOf(cand) === idx
+                );
+                for (const candidate of candidates) {
+                    const vaultHit = await readFromWindowsVault(candidate);
+                    if (vaultHit) {
+                        dbHit = dbHit ? mergeRecords(dbHit, vaultHit) : vaultHit;
+                        recoveredFromVault = true;
+                        break;
+                    }
                 }
-            } else if (dbHit && !dbHit.attachment?.blob && isRewindVaultAvailable()) {
-                const vaultHit = await readFromWindowsVault(key);
-                if (vaultHit) dbHit = mergeRecords(dbHit, vaultHit);
             }
-            if (!ramHit) return dbHit;
-            if (!dbHit) return normalizeHistory(cloneHistory(ramHit));
-            const merged = mergeRecords(dbHit, ramHit);
+            if (!dbHit) {
+                return ramHit ? normalizeHistory(cloneHistory(ramHit)) : null;
+            }
+            const merged = ramHit ? mergeRecords(dbHit, ramHit) : dbHit;
+            const prevBytes = records.get(key)?.attachment?.blob?.size ?? 0;
             records.set(key, cloneHistory(merged));
+            ramBlobBytes = Math.max(0, ramBlobBytes - prevBytes + (merged.attachment?.blob?.size ?? 0));
             indexMid(key);
-            return merged;
+            if (recoveredFromVault && dbToRead && !isStopped()) {
+                mutateRecord(dbToRead, key, existing => (existing ? mergeRecords(existing, merged) : merged));
+                persistedIds.add(key);
+            }
+            return normalizeHistory(cloneHistory(merged));
         },
         attachDb(opened) {
             db = opened;
             scheduleLiveFlush();
             scheduleSeedFlush();
+            void hydrateProtectedFromVault();
+            backfillIdbToVault(opened);
         },
         schedulePrune(force = false) {
             if (!db || isStopped()) return;
@@ -633,6 +884,7 @@ export function createRamStore(
             midIndex.clear();
             persistedIds.clear();
             hydratedFromDb.clear();
+            hydratedFromVault.clear();
         }
     };
 }
@@ -670,7 +922,8 @@ export function initDb(ctx: PluginContext): Promise<IDBDatabase | null> {
 export function mutateRecord(
     db: IDBDatabase,
     id: string,
-    update: (existing: StoredMessageHistory | null) => StoredMessageHistory | undefined
+    update: (existing: StoredMessageHistory | null) => StoredMessageHistory | undefined,
+    onDone?: () => void
 ): void {
     try {
         const tx = db.transaction(STORE_NAME, "readwrite");
@@ -687,10 +940,14 @@ export function mutateRecord(
                 }
             } catch {
                 tx.abort();
+            } finally {
+                onDone?.();
             }
         };
+        request.onerror = () => onDone?.();
     } catch {
         // Closing the plugin can race an already queued collection event.
+        onDone?.();
     }
 }
 

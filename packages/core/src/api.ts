@@ -70,11 +70,13 @@ export {
     getRewindStats,
     importRewindHistory,
     isRewindVaultAvailable,
+    listProtectedRewindRecords,
     type RewindConfigPatch,
     type RewindMediaMode,
     type RewindVaultStats,
     readRewindRecord,
     reportRewindVaultStats,
+    saveRewindBatch,
     saveRewindRecord,
     subscribeRewindStats,
     updateRewindConfig
@@ -83,6 +85,7 @@ export { component, fragment, type HostReact, h, react } from "./ui/host";
 export {
     closeWhatsForgePanel,
     type RailButtonDef,
+    railButtonTarget,
     registerRailButton,
     updateRailButton
 } from "./ui/rail-buttons";

@@ -4,10 +4,10 @@
  */
 import { clearAlert, pushAlert } from "../notifications";
 import { readHostBinding } from "./host-bridge";
+import { requestHost } from "./host-rpc";
 import { settingsStore } from "./settings";
 
 export const REWIND_RPC_BINDING = "__whatsforge_rewind_rpc";
-const RPC_RESOLVE_SYMBOL = Symbol.for("whatsforge.rpc.resolve");
 
 export type RewindWarningLevel = "none" | "80" | "95" | "full";
 export type RewindMediaMode = "smart" | "full";
@@ -40,50 +40,13 @@ export const REWIND_LIMIT_OPTIONS: readonly { value: string; label: string; byte
     { value: "0", label: "Unlimited", bytes: 0 }
 ];
 
-type PendingResolver = (result: Record<string, unknown>) => void;
-const pending = new Map<number, PendingResolver>();
 const statsListeners = new Set<(stats: RewindVaultStats | null) => void>();
-let nextReqId = 1;
 let lastStats: RewindVaultStats | null = null;
-let rpcInstalled = false;
-
-function ensureRpcReceiver(): void {
-    if (rpcInstalled) return;
-    rpcInstalled = true;
-    (globalThis as Record<PropertyKey, unknown>)[RPC_RESOLVE_SYMBOL] = (
-        id: number,
-        response: Record<string, unknown>
-    ) => {
-        const resolve = pending.get(id);
-        if (!resolve) return;
-        pending.delete(id);
-        resolve(response ?? { ok: false, error: "Empty response" });
-    };
-}
 
 function callVault(body: Record<string, unknown>, timeoutMs = 60_000): Promise<Record<string, unknown>> {
     const send = readHostBinding(REWIND_RPC_BINDING);
     if (!send) return Promise.resolve({ ok: false, error: "Windows storage bridge unavailable." });
-    ensureRpcReceiver();
-    const reqId = nextReqId++;
-    return new Promise(resolve => {
-        const timer = setTimeout(() => {
-            if (pending.delete(reqId)) {
-                resolve({ ok: false, error: "Storage request timed out." });
-            }
-        }, timeoutMs);
-        pending.set(reqId, res => {
-            clearTimeout(timer);
-            resolve(res);
-        });
-        try {
-            send(JSON.stringify({ reqId, ...body }));
-        } catch (err) {
-            pending.delete(reqId);
-            clearTimeout(timer);
-            resolve({ ok: false, error: err instanceof Error ? err.message : String(err) });
-        }
-    });
+    return requestHost(send, body, timeoutMs, "Storage request timed out.");
 }
 
 export function isRewindVaultAvailable(): boolean {
@@ -172,6 +135,25 @@ export async function saveRewindRecord(record: Record<string, unknown>): Promise
     const stats = res.stats as RewindVaultStats;
     reportRewindVaultStats(stats);
     return stats;
+}
+
+export async function saveRewindBatch(
+    records: readonly Record<string, unknown>[]
+): Promise<RewindVaultStats | null> {
+    if (records.length === 0) return null;
+    const res = await callVault({ op: "saveBatch", records }, 60_000);
+    if (!res.ok || !res.stats) return null;
+    const stats = res.stats as RewindVaultStats;
+    reportRewindVaultStats(stats);
+    return stats;
+}
+
+export async function listProtectedRewindRecords(): Promise<Record<string, unknown>[]> {
+    const res = await callVault({ op: "listProtected" }, 15_000);
+    if (!res.ok || !Array.isArray(res.records)) return [];
+    return res.records.filter((item): item is Record<string, unknown> =>
+        Boolean(item && typeof item === "object")
+    );
 }
 
 export async function readRewindRecord(id: string): Promise<Record<string, unknown> | null> {
