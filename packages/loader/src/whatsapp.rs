@@ -124,14 +124,21 @@ pub fn debug_port() -> Option<u16> {
     (port > 0).then_some(port)
 }
 
+fn stop_taskkill_args() -> [&'static str; 4] {
+    // Kill the full WhatsApp process tree (/T) so WebView2 subprocesses release EBWebView locks cleanly.
+    ["/F", "/T", "/IM", paths::WA_PROCESS]
+}
+
 /// Closing WhatsApp means killing it: the app treats a close request as
 /// minimise-to-tray, so a polite signal leaves it running.
 pub fn stop() -> Result<()> {
     if !running() {
+        let _ = std::fs::remove_file(paths::devtools_port_file());
         return Ok(());
     }
+    let _ = std::fs::remove_file(paths::devtools_port_file());
     let status = Command::new("taskkill.exe")
-        .args(["/F", "/IM", paths::WA_PROCESS])
+        .args(stop_taskkill_args())
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| anyhow!("could not run taskkill: {e}"))?;
@@ -235,8 +242,8 @@ pub fn restart() -> Result<()> {
     log::info("whatsapp", "restarting the client");
     stop()?;
     // Give the package a moment to release its WebView2 profile, or the new
-    // instance can come up without a debugging port.
-    std::thread::sleep(Duration::from_millis(900));
+    // instance can come up without a debugging port or hit a WebView bridge race.
+    std::thread::sleep(Duration::from_millis(1300));
     clear_stale_debug_port();
     launch()?;
     wait_for_debug();
@@ -248,5 +255,18 @@ fn wait_for_debug() {
     let deadline = Instant::now() + Duration::from_secs(20);
     while debug_port().is_none() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_kills_entire_process_tree() {
+        let args = stop_taskkill_args();
+        assert!(args.contains(&"/F"));
+        assert!(args.contains(&"/T"));
+        assert!(args.contains(&paths::WA_PROCESS));
     }
 }

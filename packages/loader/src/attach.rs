@@ -244,11 +244,15 @@ async fn attach(
     if pre_navigation {
         register_document_scripts(&session, &scripts, true).await?;
         wait_for_navigation(&session, port, &page.ws_url).await?;
-        let marker = session
-            .evaluate("String(window[Symbol.for('whatsforge.core')] ?? '')")
-            .await
-            .unwrap_or_default();
-        if marker.as_str() == Some(build.as_str()) {
+        let marker_expr = "String(window[Symbol.for('whatsforge.core')] ?? '')";
+        let settled = wait_for_page_for(
+            &session,
+            marker_expr,
+            &build,
+            Duration::from_secs(3),
+        )
+        .await;
+        if settled {
             log::info(
                 "attach",
                 format!("core {build} started on first WhatsApp navigation"),
@@ -300,6 +304,15 @@ async fn install_native_bridge(
         if method == "Page.loadEventFired" {
             if let Some(session) = theme_session.upgrade() {
                 tokio::spawn(async move {
+                    let is_whatsapp = session
+                        .evaluate("String(location.hostname ?? '')")
+                        .await
+                        .ok()
+                        .and_then(|v| v.as_str().map(|s| s == "web.whatsapp.com"))
+                        .unwrap_or(false);
+                    if !is_whatsapp {
+                        return;
+                    }
                     publish_host_state(&session, &paths::state_dir()).await;
                     publish_themes(&session, &paths::themes_dir()).await;
                     publish_plugins(&session, &paths::plugins_dir(), &paths::state_dir()).await;
@@ -943,18 +956,49 @@ fn read_core(install_dir: &Path) -> Result<(String, String)> {
     Ok((source, build))
 }
 
+async fn committed_whatsapp_page(session: &Session) -> bool {
+    let Ok(host) = session.evaluate("String(location.hostname ?? '')").await else {
+        return false;
+    };
+    if host.as_str() != Some("web.whatsapp.com") {
+        return false;
+    }
+    let Ok(hist) = session.call("Page.getNavigationHistory", json!({})).await else {
+        return false;
+    };
+    let idx = hist
+        .get("currentIndex")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0) as usize;
+    hist.get("entries")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|entries| entries.get(idx))
+        .and_then(|entry| entry.get("url"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|url| url.starts_with("https://web.whatsapp.com/"))
+}
+
 async fn wait_for_navigation(session: &Session, port: u16, target_ws_url: &str) -> Result<()> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
     let mut tick = 0u32;
     while tokio::time::Instant::now() < deadline {
-        if let Ok(Ok(host)) = tokio::time::timeout(
-            Duration::from_secs(1),
-            session.evaluate("String(location.hostname ?? '')"),
-        )
-        .await
+        let probe_end = std::cmp::min(
+            deadline,
+            tokio::time::Instant::now() + Duration::from_secs(2),
+        );
+        if tokio::time::timeout_at(probe_end, committed_whatsapp_page(session))
+            .await
+            .is_ok_and(|ok| ok)
         {
-            if host.as_str() == Some("web.whatsapp.com") {
-                return Ok(());
+            if let Ok(Ok(state)) = tokio::time::timeout_at(
+                probe_end,
+                session.evaluate("String(document.readyState ?? '')"),
+            )
+            .await
+            {
+                if matches!(state.as_str(), Some("interactive" | "complete")) {
+                    return Ok(());
+                }
             }
         }
         tick += 1;
@@ -1025,40 +1069,14 @@ async fn register_document_scripts_in(
             .await;
     }
 
-    // Register pre-hydration state and CSP-safe plugin factories BEFORE `whatsforge.js`
-    // so `whatsforge.host_state`, `whatsforge.host_sounds`, and `whatsforge.disk_plugins`
-    // are all present when `whatsforge.js` runs at document_start.
+    // Register pre-hydration state, CSP-safe plugin factories, and `whatsforge.js`
+    // in deterministic queue order before awaiting replies so pre-navigation setup
+    // finishes in one socket roundtrip ahead of WhatsApp's initial load.
     let state_source = state::build_prehydration_script(state_dir);
-    let state_res = session
-        .call(
-            "Page.addScriptToEvaluateOnNewDocument",
-            json!({ "source": state_source }),
-        )
-        .await?;
-    guard.state_id = state_res
-        .get("identifier")
-        .and_then(serde_json::Value::as_str)
-        .map(ToString::to_string);
-
     if let Err(err) = plugins::ensure_seeded(plugins_dir, state_dir, preloaded) {
         log::warn("plugins", format!("could not ensure preloaded plugins: {err:#}"));
     }
-    for plugin_source in plugins::build_plugin_scripts(plugins_dir, guarded_to_whatsapp) {
-        let plugin_res = session
-            .call(
-                "Page.addScriptToEvaluateOnNewDocument",
-                json!({ "source": plugin_source }),
-            )
-            .await?;
-        if let Some(id) = plugin_res
-            .get("identifier")
-            .and_then(serde_json::Value::as_str)
-            .map(ToString::to_string)
-        {
-            guard.plugin_script_ids.push(id);
-        }
-    }
-
+    let plugin_sources = plugins::build_plugin_scripts(plugins_dir, guarded_to_whatsapp);
     let core_source = if guarded_to_whatsapp {
         format!(
             "if (location.hostname === 'web.whatsapp.com') {{\n{}\n}}",
@@ -1067,12 +1085,36 @@ async fn register_document_scripts_in(
     } else {
         guard.core_source.clone()
     };
-    let core_res = session
-        .call(
+
+    let state_fut = session.call(
+        "Page.addScriptToEvaluateOnNewDocument",
+        json!({ "source": state_source }),
+    );
+    let plugin_futs = futures_util::future::try_join_all(plugin_sources.into_iter().map(|source| {
+        session.call(
             "Page.addScriptToEvaluateOnNewDocument",
-            json!({ "source": core_source }),
+            json!({ "source": source }),
         )
-        .await?;
+    }));
+    let core_fut = session.call(
+        "Page.addScriptToEvaluateOnNewDocument",
+        json!({ "source": core_source }),
+    );
+    let (state_res, plugin_results, core_res) = futures_util::future::try_join3(state_fut, plugin_futs, core_fut).await?;
+
+    guard.state_id = state_res
+        .get("identifier")
+        .and_then(serde_json::Value::as_str)
+        .map(ToString::to_string);
+    for plugin_res in plugin_results {
+        if let Some(id) = plugin_res
+            .get("identifier")
+            .and_then(serde_json::Value::as_str)
+            .map(ToString::to_string)
+        {
+            guard.plugin_script_ids.push(id);
+        }
+    }
     guard.core_id = core_res
         .get("identifier")
         .and_then(serde_json::Value::as_str)
@@ -1082,7 +1124,16 @@ async fn register_document_scripts_in(
 }
 
 async fn wait_for_page(session: &Session, expression: &str, expected: &str) -> bool {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    wait_for_page_for(session, expression, expected, Duration::from_secs(20)).await
+}
+
+async fn wait_for_page_for(
+    session: &Session,
+    expression: &str,
+    expected: &str,
+    max_wait: Duration,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + max_wait;
     loop {
         let poll_end = std::cmp::min(
             deadline,
@@ -1148,14 +1199,21 @@ async fn install_core_in(
         return Ok(());
     }
 
-    // A cold WebView can expose its page before the native bridge is ready.
-    // Register now, but allow that first document to finish before reloading.
+    // A cold WebView can expose its page before WhatsApp's initial navigation commits.
+    // Never reload `about:blank` or an uncommitted page: doing so aborts WhatsApp's startup
+    // navigation and strands the window on a blank screen.
+    if !committed_whatsapp_page(session).await {
+        bail!("WhatsApp is still on about:blank; skipping reload");
+    }
     if !wait_for_page(session, "document.readyState", "complete").await {
         bail!("WhatsApp is still loading; waiting before attaching plugins");
     }
     let marker = session.evaluate(marker_expression).await.unwrap_or_default();
     if marker.as_str() == Some(build) {
         return Ok(());
+    }
+    if !committed_whatsapp_page(session).await {
+        bail!("WhatsApp navigation is not committed; skipping reload");
     }
     if reloads.claim(target, build) {
         session.call("Page.reload", json!({})).await?;
@@ -1213,12 +1271,21 @@ mod tests {
         dir
     }
 
-    async fn fake_page(marker: &str) -> (Arc<Session>, Arc<Mutex<Vec<(String, serde_json::Value)>>>) {
+    async fn fake_page_with_url(
+        marker: &str,
+        page_url: &str,
+    ) -> (Arc<Session>, Arc<Mutex<Vec<(String, serde_json::Value)>>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let calls = Arc::new(Mutex::new(Vec::new()));
         let recorded = calls.clone();
         let marker = marker.to_string();
+        let page_url = page_url.to_string();
+        let host = if page_url.starts_with("https://web.whatsapp.com/") {
+            "web.whatsapp.com".to_string()
+        } else {
+            String::new()
+        };
         let mut next_script = 0u64;
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
@@ -1229,8 +1296,17 @@ mod tests {
                 let params = call["params"].clone();
                 recorded.lock().unwrap().push((method.clone(), params));
                 let result = if method == "Runtime.evaluate" {
-                    let value = if call["params"]["expression"] == "document.readyState" { "complete" } else { &marker };
+                    let expr = call["params"]["expression"].as_str().unwrap_or("");
+                    let value = if expr == "document.readyState" {
+                        "complete"
+                    } else if expr == "String(location.hostname ?? '')" {
+                        &host
+                    } else {
+                        &marker
+                    };
                     json!({"result": {"value": value}})
+                } else if method == "Page.getNavigationHistory" {
+                    json!({"currentIndex": 0, "entries": [{"id": 1, "url": page_url}]})
                 } else if method == "Page.addScriptToEvaluateOnNewDocument" {
                     next_script += 1;
                     json!({"identifier": format!("script-{next_script}")})
@@ -1242,6 +1318,10 @@ mod tests {
         });
         let (session, _) = Session::open(&format!("ws://{address}")).await.unwrap();
         (session, calls)
+    }
+
+    async fn fake_page(marker: &str) -> (Arc<Session>, Arc<Mutex<Vec<(String, serde_json::Value)>>>) {
+        fake_page_with_url(marker, "https://web.whatsapp.com/").await
     }
 
     #[tokio::test]
@@ -1343,6 +1423,34 @@ mod tests {
             .map(|(_, p)| p["identifier"].as_str().unwrap())
             .collect();
         assert_eq!(removed, vec!["script-4", "script-2", "script-3", "script-1"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn never_reloads_about_blank_when_page_has_not_committed() {
+        let dir = test_temp_dir("no-blank-reload");
+        let plugins_dir = dir.join("plugins");
+        let (session, calls) = fake_page_with_url("", "about:blank").await;
+        let scripts = tokio::sync::Mutex::new(RegisteredScripts {
+            core_source: "synthetic source".into(),
+            ..Default::default()
+        });
+        let mut budget = ReloadBudget::default();
+        assert!(
+            install_core_in(
+                &session,
+                &scripts,
+                &dir,
+                &plugins_dir,
+                &[],
+                "test-build",
+                "target",
+                &mut budget,
+            )
+            .await
+            .is_err()
+        );
+        assert!(!calls.lock().unwrap().iter().any(|(call, _)| call == "Page.reload"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
