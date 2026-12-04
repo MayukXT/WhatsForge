@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="WhatsForge" version="0.1.8.0" processorArchitecture="*"/>
+  <assemblyIdentity type="win32" name="WhatsForge" version="0.1.9.0" processorArchitecture="*"/>
 
   <!-- asInvoker on purpose. Only the registry policy write needs administrator
        rights, and it is requested explicitly for that one step. An installer

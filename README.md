@@ -5,14 +5,14 @@
     <strong>Customize WhatsApp Desktop on Windows with built-in plugins, deleted-message Rewind history, Focus timers, custom themes, and accent colors.</strong>
   </p>
   <p>
-    <a href="https://github.com/MayukXT/WhatsForge/releases/tag/v0.1.8"><img src="https://img.shields.io/badge/release-v0.1.8-25d366?style=for-the-badge" alt="Latest release v0.1.8" /></a>
+    <a href="https://github.com/MayukXT/WhatsForge/releases/tag/v0.1.9"><img src="https://img.shields.io/badge/release-v0.1.9-25d366?style=for-the-badge" alt="Latest release v0.1.9" /></a>
     <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-0078D4?style=for-the-badge&logo=windows" alt="Windows 10 and 11" />
     <img src="https://img.shields.io/badge/plugins-17%20built--in%20%2B%20custom-1b1e20?style=for-the-badge" alt="17 built-in plugins plus custom plugins" />
     <img src="https://img.shields.io/badge/built%20with-TypeScript%20%26%20Rust-f5a623?style=for-the-badge" alt="TypeScript and Rust" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-4f5b66?style=for-the-badge" alt="MIT License" /></a>
   </p>
   <p>
-    <a href="https://github.com/MayukXT/WhatsForge/releases/download/v0.1.8/WhatsForge-Setup.exe">Download Installer (.exe)</a> •
+    <a href="https://github.com/MayukXT/WhatsForge/releases/download/v0.1.9/WhatsForge-Setup.exe">Download Installer (.exe)</a> •
     <a href="#how-to-install">How to Install</a> •
     <a href="#screenshots">Screenshots</a> •
     <a href="#how-to-use-whatsforge">How to Use</a> •
@@ -65,7 +65,7 @@ Pick a theme (*WhatsApp dark*, *True black*, *Catppuccin Mocha*, *Dracula*), swi
 
 ### Quick 5-Step Setup
 
-1. Download **`WhatsForge-Setup.exe`** from the [**v0.1.8 Releases page**](https://github.com/MayukXT/WhatsForge/releases/tag/v0.1.8).
+1. Download **`WhatsForge-Setup.exe`** from the [**v0.1.9 Releases page**](https://github.com/MayukXT/WhatsForge/releases/tag/v0.1.9).
    > *Note: Because the installer isn't paid code-signed yet, Windows Defender SmartScreen may show a blue prompt. Choose **More info → Run anyway** to continue.*
 2. Double-click `WhatsForge-Setup.exe` and keep the default install folder (or pick your own).
 3. Click **Install** and approve the **single** Windows administrator prompt *(used once to allow WhatsApp's built-in WebView to load local plugins)*.

@@ -1,6 +1,6 @@
 {
     "name": "@whatsforge/plugins",
-    "version": "0.1.8",
+    "version": "0.1.9",
     "private": true,
     "type": "module",
     "description": "First-party WhatsForge plugins, built and seeded into the user's plugins folder",
