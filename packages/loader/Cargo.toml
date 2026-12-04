@@ -1,6 +1,6 @@
 [package]
 name = "whatsforge"
-version = "0.1.9"
+version = "0.1.11"
 edition = "2021"
 rust-version = "1.77"
 description = "WhatsForge — plugins for WhatsApp Desktop"
@@ -39,6 +39,7 @@ features = [
     "Win32_System_Console",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
+    "Win32_System_Pipes",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
