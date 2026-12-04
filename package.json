@@ -1,6 +1,6 @@
 {
     "name": "whatsforge",
-    "version": "0.1.5",
+    "version": "0.1.7",
     "private": true,
     "description": "A plugin platform for the official WhatsApp Desktop client on Windows",
     "license": "MIT",

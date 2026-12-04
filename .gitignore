@@ -3,7 +3,6 @@ node_modules/
 dist/
 build/
 out/
-output-dump/
 backups/
 *.tsbuildinfo
 .pnpm-store/
@@ -38,3 +37,7 @@ Desktop.ini
 
 # Personal plugins are compiled locally, not published with the project.
 packages/userplugins/
+
+# Local development harnesses and diagnostic output dumps.
+.dev/
+output-dump/

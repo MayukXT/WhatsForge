@@ -3,16 +3,14 @@
     "vcs": { "enabled": false },
     "files": {
         "includes": [
-            "**",
+            "packages/**",
+            "scripts/**",
+            "demo/**",
+            "*.json",
+            "*.mts",
             "!**/dist",
             "!**/node_modules",
-            "!**/target",
-            "!output-dump",
-            "!backups",
-            "!assets",
-            "!reference",
-            "!sandbox",
-            "!graphify-out"
+            "!**/target"
         ]
     },
     "formatter": {
