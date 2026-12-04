@@ -1,6 +1,6 @@
 # Plugin API
 
-Plugins are TypeScript modules compiled into WhatsForge. The current API is exported from `packages/core/src/api.ts`; its types are in `packages/core/src/plugins/types.ts`. There is no runtime plugin download or installation API.
+WhatsForge loads plugins both from the `%LOCALAPPDATA%\WhatsForge\plugins\` runtime folder (seeded on startup with first-party plugins, or user-added custom folders with `index.js`) and from the built TypeScript plugin catalogue under `packages/plugins/`. The plugin API is exported from `packages/core/src/api.ts`; its types are in `packages/core/src/plugins/types.ts`.
 
 ## Add a plugin
 
@@ -23,7 +23,7 @@ export default definePlugin({
 });
 ```
 
-Discovery includes each direct child folder with an `index.ts` under `packages/plugins/` and `packages/userplugins/`. Personal plugins are ignored by Git. Use a unique, stable kebab-case `id`; changing it changes the settings key. Plugins are disabled by default unless `enabledByDefault` is explicitly set.
+For runtime installation without rebuilding, place a folder with an `index.js` (`const { definePlugin } = require("@whatsforge/core"); module.exports = definePlugin(...)`) into `%LOCALAPPDATA%\WhatsForge\plugins\` (use **Add plugin** + **Refresh** in the Plugins view). For workspace builds, discovery compiles each direct child folder with an `index.ts` under `packages/plugins/` and `packages/userplugins/`. Personal plugins in `packages/userplugins/` are ignored by Git. Use a unique, stable kebab-case `id`; changing it changes the settings key. Plugins are disabled by default unless `enabledByDefault` is explicitly set.
 
 On Windows, install Node.js 22 or later, the pnpm version in `package.json`, and Rust with the MSVC toolchain and Visual Studio C++ build tools. Then, from the repository root:
 
@@ -72,7 +72,8 @@ Changing an option does not enable a disabled plugin. The master switch stops pl
 | Method | Behaviour |
 | --- | --- |
 | `module(name)` / `alias(name)` | Resolve a registered WhatsApp module or curated alias; return `undefined` if unavailable. Never guess names through the host's `require`. |
-| `wrap(target, key, wrapper, label?)` | Wrap an exported function. `wrapper(original, ...args)` can delegate to the next wrapper/original; core restores the property on teardown. |
+| `onModule(name, handler)` | Bind a future module after its factory executes and before its importer resumes. Already registered modules resolve once their declared dependencies are present, outside the definition stack. Detached on stop. |
+| `wrap(target, key, wrapper, label?)` | Wrap an exported function; returns `false` if the hook was refused. `wrapper(original, ...args)` can delegate to the next wrapper/original; core restores the property on teardown. |
 | `onMessage(event, handler)` | Listen to `added`, `edited`, or `deleted` message events. Requires `messages:read`. Core detaches on stop. |
 | `messageId(message)` | Read a stable message ID, or `undefined` for an unsupported shape. |
 | `style(css)` | Add a stylesheet; returns a function that replaces its CSS. Removed on stop. |
@@ -88,6 +89,16 @@ Changing an option does not enable a disabled plugin. The master switch stops pl
 
 Register cleanup for directly created DOM nodes, timers, and external resources. Remove decoration markers before detaching controls, so re-enabling can recreate them. Async completions must check whether their plugin or UI is still active. Do not mutate WhatsApp's served code or insert script elements.
 
+Use `onModule` for modules loaded after startup instead of polling `module()` on a timer. Handlers are synchronous, receive the actual exports object (including a replaced `module.exports`), and run once per exports object for each subscription. Only named subscriptions wrap factories, preserving factory arity and source searches. Callback failures are isolated from WhatsApp. After teardown, the context refuses new hooks, subscriptions, listeners, observers, styles, timers and module reads.
+
+## Native React elements
+
+Plugins can import `h`, `fragment`, `react`, `component` and the `HostReact` type from `@whatsforge/core`. These use WhatsApp's React instance. `component(name, exportName?)` supports direct component exports, `default` exports and named exports. Unavailable components return `undefined`; `h` returns `null` when React or the element type is absent.
+
+Bind a verified component export through `onModule` and `wrap`, call the native component once, and return its element alongside a native WDS element. The bundled unsaved-number plugin demonstrates this using `WAWebNewChatMenuBarItem.react.default`. Preserve native disabled state, keyboard order and the original action. Catch contribution errors locally and return the original element. A `ready` hook is an attachment check, not proof of a live client interaction.
+
+Factory transforms, ReactDOM and independent roots remain core internals. Existing shared dialog/menu adapters retain their contracts; a component name or illustrative recipe alone does not establish a native modal or menu API.
+
 Feature availability is separate from saved enablement and lifecycle state. `ready` means the required integration is attached, not that every server-mediated operation has succeeded. Repeated interval failures back off and appear in feature diagnostics. Notification plugins share `blockNotifications`, `notificationsBlocked`, `onNotificationPolicyChange`, and `refreshNotificationPolicy`; native alert eligibility still decides whether an incoming message should sound. `isRecentIncoming` checks freshness/backfill, not direction; consumers must check sender direction separately.
 
 ## Permissions and limits
@@ -96,6 +107,6 @@ Declarations drive the displayed risk level: `ui`, `chats:read`, `messages:read`
 
 These declarations are not a sandbox. Compiled plugins run in the WhatsApp page and must be reviewed before building. Core gates its message-event adapter, but cannot prevent arbitrary JavaScript from accessing page globals.
 
-The context does **not** currently expose general network, filesystem, database, or sending services. The loader bridge serves specific configuration-editor and CSS-theme operations. Adding a permission alone does not create an API. No first-party plugin sends chat messages; do not infer a message rate limiter from the existence of the `messages:send` declaration.
+The context does **not** currently expose general network, filesystem, database, or automated message-sending services. Loader bridges expose specific bounded operations (settings editor, CSS themes folder, plugin folder rescan, Rewind Storage vault RPC, Discord RPC pipe, OTA check/install, and disk state sync). Adding a permission alone does not create an API; `Bypass ACP` declares `messages:send` solely for unlocking native forwarding in ACP chats, and no plugin performs automated messaging.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the runtime layers and [SAFETY.md](SAFETY.md) for the current boundaries.

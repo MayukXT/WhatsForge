@@ -5,45 +5,17 @@ It applies to the real panel mounted inside WhatsApp Desktop. It does not apply
 to `demo/gui-preview.html` or `demo/button-demo.html`; those are independent
 preview artifacts and must not be changed as part of panel work.
 
-## Plugin surfaces — approved repair contract (2026-10-08)
-
-Plugin controls live in WhatsApp Desktop's existing action slots. A download action requires an identified viewer and current media; reactions are never Status viewers. Contact editors carry the drawer's represented contact, even while a different group is active.
-
-Ghost uses the native unread badge's measured rectangle in both normal and archived lists. A green count means messages not yet read locally; amber `#f4c34e` with dark `#302400` text means locally read messages whose receipts remain held. New green counts take precedence: 20 amber + 3 arrivals shows 3 green, then 23 amber after reading. Labels explain the state without relying only on color. This second semantic color is intentional and independent of the selected action accent.
-
-On row hover or keyboard focus, the double-tick action occupies that same badge slot. The native mute and chat-menu controls keep their own positions. The tick has a fixed 18px drawing, no dropdown affordance, and an accessible receipt-action label. Placement converts scaled viewport coordinates back to CSS coordinates. Disabling the plugin restores owned styles and removes controls.
-
-Local reading pauses when the conversation is hidden or covered by the WhatsForge settings panel or a dialog. A group pinned-message strip also has a dialog role, but sits above the messages and must not pause reading. Check actual overlap with the message viewport. Returning to the conversation starts a fresh visible dwell before messages can become amber.
-
-The confirmed reading rule (2026-10-09) is **read through the current position**: reaching a message counts earlier messages locally, including skipped or unloaded older history when the latest history boundary is known. Scrolling backward does not make already-read messages new again. The row timestamp uses the same green/amber state as its counter. This replaces the earlier requirement to count each individually viewed bubble.
-
-IgnoreThem belongs beside Voice/Video/Search in a contact's action tile group and in the relevant message or individual chat menu. Header Close/Edit buttons, profile tabs and group-level actions are separate surfaces. Controls use native buttons, retain keyboard focus visibility, and recheck the represented person before applying a change.
-
-The contact Ignore/Unignore action copies its neighbouring tile's presentational structure, sizing, label typography and theme classes. Both states use the same neutral surface as the native actions. Copy no identifiers, event handlers or native action properties. Menu contributions belong inside the vertical menu's scrolling item list, within its existing background. Preserve the list's initial height when adding rows; extra actions remain reachable by scroll and keyboard. The outer menu must not grow into the separately anchored reaction strip. Horizontal reaction menus receive no plugin rows; a second detached Ignore popup is never shown. Outside-click cleanup waits until click dispatch so the pointer target cannot move between press and release.
-
-Ignored placeholders occupy the native message content container. Keep the avatar gutter, virtualized row and unread/date separators intact; stop grouping at a divider. One Show/Hide strip stays above the entire run in both states, with the revealed messages together below it. Recheck its position when native content rerenders. Show/Hide remains a real keyboard-accessible button. Rewind recognises the message model's deleted state, not only old icon markup; an unavailable local capture has an explicit empty state rather than a missing entry point. Deleted-message history resolves the preserved original key before deciding that a capture is missing.
-
-Rewind uses a labeled history-icon button in a trailing action row inside the message's painted bubble. It never joins the timestamp or receipt metadata. Its row stays in normal flow, after the content and metadata, so narrow bubbles and adjacent media cannot overlap it. This control alone has the user's requested mint/green gradient and soft glow, with smooth hover/focus feedback and no idle animation. Reduced motion removes movement; the label, focus ring and open state remain visible. This is a scoped exception to the panel's flat-surface rule. Deleted and edited messages use the same recognizable Rewind action.
-
-Plugin dialogs share a flat host-token surface, 25px corners, pill controls, a 2px focus outline, Escape, focus containment and restoration. They fit the viewport with internal scrolling. Inputs and preview/save failures remain visible. Sound uploads show file/duration limits, preview/stop, per-chat/default assignment, and device-only storage. Compact row height only changes after the native virtualizer receives the same height; CSS alone must not change row geometry.
-
-Validation uses isolated synthetic fixtures before a separately approved test in the actual Desktop client. Fixture screenshots demonstrate layout, not successful native notifications or server receipts.
-
-The attached `whatsapp.design.md` is the reference system. WhatsForge borrows
-its restraint, regular-weight WhatsApp Sans hierarchy, pill chrome, generous
-tiles, flat elevation, and one default voltage-green primary action. The real
-panel uses a dark WhatsForge content surface with a slightly lifted dark
-navigation sidebar. Appearance can recolour the WhatsApp client through stable
-semantic tokens while leaving the host rail geometry and interaction intact. This
-is a product settings surface, so the
-marketing composition becomes a calm utility layout: every control has room to
-breathe and every view has one clear axis.
-
 ## Product intent
 
-The panel should feel like a considered WhatsForge surface, not a light demo or a
-dark developer overlay. A person should be able to open it, understand what is
-active, change a setting, and leave without deciphering a custom design language.
+The panel borrows WhatsApp Desktop's restraint, regular-weight WhatsApp Sans
+hierarchy, pill chrome, generous tiles, flat elevation, and voltage-green primary
+action. It uses a dark WhatsForge content surface (`#111315`) with a slightly
+lifted dark navigation sidebar (`#181b1d`). Appearance presets can recolour the
+WhatsApp client through stable semantic tokens while leaving host rail geometry
+and interaction intact.
+
+A person should be able to open the panel, understand what is active, change a
+setting, and leave without deciphering a custom design language.
 
 The product features remain unchanged:
 
@@ -75,8 +47,10 @@ transport, plugin behavior, settings persistence, or the installer UI.
 4. **One signal colour.** `#25d366` is the default signal for primary actions and
    active state indicators. A selected Appearance accent becomes the single host
    and panel action colour; inactive controls stay neutral.
-5. **Flat surfaces.** No gradients, glow, or drop shadows. Separation comes
-   from dark surface steps, lifted navigation contrast, and 1px hairlines.
+5. **Flat surfaces.** No gradients, glow, or drop shadows inside the panel — separation comes
+   from dark surface steps, lifted navigation contrast, and 1px hairlines. Floating
+   viewport overlays outside the panel (such as `toast-host.ts` and Rewind popovers)
+   may use a quiet shadow so they separate cleanly from active chat content.
 6. **Whitespace is functional.** Headers, helper text, controls, and rows stay
    in normal document flow. Nothing depends on negative margins or fixed
    heights that can overlap at the host viewport.
@@ -106,6 +80,7 @@ Opaque component classes and the host rail's geometry remain untouched.
 | `--wf-danger-surface` | `#3a2423` | destructive grouping |
 | `--wf-danger-ink` | `#ffb9b2` | destructive text |
 | `--wf-warning-surface` | `#3a301a` | caution copy |
+| `--wf-line` | `rgba(255, 255, 255, 0.09)` | quiet dark-surface hairlines and row dividers |
 | `--wf-hairline` | `rgb(255 255 255 / 14%)` | quiet dark-surface borders |
 | `--wf-hairline-strong` | `rgb(255 255 255 / 30%)` | secondary pill outlines |
 
@@ -148,11 +123,11 @@ font-weight: 400;
 
 Weight is not the hierarchy mechanism. Use size, placement, contrast, and
 generous spacing. `font-variant-numeric: tabular-nums` is allowed for counts,
-versions, dates, and build ids. The JSON configuration preview is the one
-intentional monospace surface because it is source-like data; the custom CSS
-editor remains regular system sans. Plugin card names are the deliberate
-exception: `600` weight gives the primary scan target a clear hierarchy without
-making settings labels or navigation heavy.
+versions, dates, and build ids. The JSON configuration preview and Diagnostics
+hook columns are intentional monospace surfaces for source-like data; the
+custom CSS editor remains regular system sans. Plugin card names and the active
+navigation item are the only `600`-weight exceptions; all other copy, labels,
+eyebrows, and headings remain `400` regular (never `700` or `800`).
 
 ## Layout
 
@@ -191,7 +166,17 @@ The panel occupies the WhatsApp main region beside the native rail.
 
 The brand block uses the real coloured WhatsForge mark at 32px in a raised dark
 circular tile. The version is a caption beneath the name. Close is an icon-only
-transparent circle with a visible focus ring.
+transparent circle with a visible focus ring. On WhatsApp's left navigation rail, active warnings (such as Rewind Storage
+filling up or an available plugin error) render a compact circular red numbered
+badge (`#e53935`, `16px`, white tabular digits `1`, `2`, `9+`) on the WhatsForge
+icon itself, while an available OTA update places a small green circular
+download badge (`#25d366`, `16px`) on the upper-right corner of the WhatsForge
+icon (shifting the red warning counter cleanly below it when both are active).
+Inside the panel's left sidebar directly above the `WhatsForge Running` footer
+toggle, an available update shows a clickable banner reading
+`New version of WhatsForge is available. Click here to download.`.
+Important notices also appear cleanly as quiet bottom-right floating cards and
+top alert banners inside the settings panel.
 
 Navigation labels are regular-weight, high-contrast text. The selected item is a
 raised dark 25px tile with a quiet hairline and a small mint status mark; there is
@@ -206,36 +191,76 @@ hairline, a 44px target, a leading search glyph, and a trailing clear action onc
 text exists. It is not duplicated in the navigation. Matching name fragments are
 accent-coloured and bold so the reason a result matched is immediately visible.
 Category filters are transparent outlined pills. The selected filter uses mint
-fill and ink text. Every chip exposes `aria-pressed`.
+fill and ink text. Every chip exposes `aria-pressed`. Beside the standard
+category chips sits a `Custom` filter bubble (showing `Custom` when none are
+installed or `Custom · N` when custom plugins exist), paired on the right of
+the filter bar with pill `Add plugin` (opens `%LOCALAPPDATA%\WhatsForge\plugins\`)
+and `Refresh` controls to rescan disk plugins live.
 
 ### Plugin card
 
-Each plugin is a dark 25px tile with 22px internal padding:
+Each plugin is a dark 25px tile with 20px/22px internal padding:
 
 ```text
-○  Plugin name       caution/high-risk pill        switch  ›
+○  Plugin name   [caution/high-risk/status pill]      ›  switch
    one-line description
 ```
 
-The avatar is a 36px circle, not a square app tile. Name and description are
-allowed to wrap. The switch and chevron stay in a stable right-hand action rail
-until the narrow breakpoint. The card's detail is separated by a hairline and
-uses the same tile; it must never overlay the row below. Permissions are plain
-language. Risk labels say `Caution` or `High risk`, and safe plugins have no
-badge. Caution badges expose a native hover/focus tooltip with the exact elevated
-permission reason.
+The avatar is a 34px circle, not a square app tile. Name and summary keep a
+single calm header balance (`align-items: center`), with the chevron and switch
+in a stable right-hand action rail (`switch` on the outer right edge). Runtime
+feature paragraphs are never injected into `.wf-plugin-header` or
+`.wf-plugin-body`; at most a short inline status badge (`Not running` or
+`Attention`) appears beside the title when an enabled plugin fails or degrades.
+Permissions are plain language. Risk labels say `Caution`, `High risk`, or
+`Critical`, and safe plugins have no badge. Caution badges expose a native
+hover/focus tooltip with the exact elevated permission reason.
+
+### Drawer interior hierarchy
+
+Expanded plugin cards reveal `.wf-plugin-drawer` separated from the header by a
+`1px solid var(--wf-line)` hairline. The drawer opens calmly straight to its
+settings rows:
+
+- **Flat hairline rows, zero nested rounded boxes.** Never stack rounded
+  "bubbles inside bubbles" inside a card tile. Caveats (`.wf-plugin-caveat`),
+  disabled-option notes (`.wf-option-disabled-note`), and permission lists carry
+  `border-radius: 0` and `background: transparent`, using `1px solid var(--wf-line)`
+  horizontal dividers or a `2px` left accent border (`12px`–`16px` left inset).
+- **Nested sub-options (`.wf-opt-row--nested`).** Dependent controls use a
+  `2px solid var(--wf-line-strong)` left rule, `16px` left padding, `4px` left
+  margin, `border-radius: 0`, and `background: transparent`.
+- **Balanced option rows (`.wf-opt-row`).** Flex/grid layout (`min-height: 48px`,
+  `padding: 13px 0`, `gap: 16px`) with `14px` `#f5f2ec` labels, `12.5px`
+  `#8f959a` hints, right-aligned `flex-shrink: 0` controls, and responsive
+  stacking on narrow viewports for multi-control rows while keeping switches
+  aligned on the right.
+- **Elevated embedded controls.** Text inputs, number inputs, selects, and
+  search fields inside `--wf-surface` (`#1b1e20`) tiles use
+  `background: var(--wf-surface-raised)` (`#24282a`),
+  `border: 1px solid var(--wf-line-strong)`, `border-radius: 9999px` (or `25px`
+  for multi-line `<textarea>`), and `var(--wf-accent)` `:focus-visible` borders.
+- **Active switches.** Active boolean switches use `var(--wf-accent)` track
+  background with a `#111315` circular knob; inactive switches use
+  `var(--wf-surface-raised)` with `1px solid var(--wf-line-strong)` and a muted
+  knob, transitioning over `160ms`.
+- **Collapsed-by-default `"Status & permissions"` disclosure.** Runtime feature
+  availability, failure details, plain-language permissions, and plugin version
+  metadata live under a quiet collapsed-by-default `"Status & permissions"`
+  disclosure toggle at the foot of `.wf-plugin-drawer`.
 
 ### Settings rows and fields
 
-Settings are dark tile rows or a dark tile containing quiet hairline-divided
-rows. Boolean switches are pill tracks. Selects, number inputs, and text fields
-use raised dark surfaces with ink outlines and a dark native colour scheme so the
-opened option list remains readable. Sliders use the selected accent as a native
-value track inside Appearance; their value has a space before the unit (`30 days`).
-When a plugin is off, its detail options remain visible with their stored/default
-values but every control is disabled and the detail explains how to unlock them.
-The custom CSS editor is a dark 25px tile, regular system sans, and never overlaps
-its helper copy.
+Grouped settings outside plugins sit inside dark 25px `.wf-group-card` tiles
+containing quiet `1px solid var(--wf-line)` hairline-divided rows. Selects,
+number inputs, and text fields use raised dark surfaces with a dark native
+colour scheme so the opened option list remains readable. Sliders use the
+selected accent as a native value track; their value has a space before the
+unit (`30 days`, `12 px`). When a plugin is off, its detail options remain
+visible with their stored/default values, every control is disabled, and the
+drawer explains how to unlock them with a quiet 2px left-rule note. The custom
+CSS editor is a dark 25px tile, regular system sans, and never overlaps its
+helper copy.
 
 ### Primary and secondary actions
 
@@ -243,8 +268,8 @@ its helper copy.
   48px height, 50px radius, 14px/25px padding, 1px ink border.
 - `wf-btn-secondary`: transparent, ink text, 40px height, 50px radius, 1px
   ink hairline.
-- destructive actions use a soft red tile and text; reset remains explicit and
-  confirmed.
+- Factory reset uses a neutral surface and a danger-outline button. The action
+  requires explicit confirmation.
 
 ### Product identity
 
@@ -258,50 +283,82 @@ appear only when an update is available.
 ### Plugins
 
 Header with its right-aligned search → filters → plugin list. The header says
-`0 enabled · 17 available` at full scope and `N shown` under search/filter scope.
-The list is the primary visual object, with generous cards and enough vertical
-rhythm to scan.
+`0 enabled · 17 available` (plus any custom disk plugins) at full scope and `N shown` under search/filter scope.
+Enabled plugins appear at the top sorted alphabetically, followed by disabled
+plugins sorted alphabetically; when both groups are present, quiet `Enabled · N`
+and `Disabled · M` labels separate them. The list is the primary visual object,
+with generous cards and enough vertical rhythm to scan.
 
 ### Appearance
 
 Header → theme preview tiles → accent swatches with the themes-folder action →
-discovered CSS themes → bubble-radius slider → custom CSS editor. Presets and
-accent changes update WhatsApp and WhatsForge together. Preview tiles are flat
-miniatures with 25px corners; the selected tile has an ink outline plus a mint
-check surface, never a glowing teal ring.
+discovered CSS themes → Bubble corners `.wf-group-card` tile → custom CSS
+editor. Presets and accent changes update WhatsApp and WhatsForge together.
+Preview tiles are flat miniatures with 25px corners; the selected tile has an
+ink outline plus a mint check surface, never a glowing teal ring.
 
 ### General
 
-Header → Platform tile → Danger zone tile. Only settings that actually have a
-runtime effect appear as switches. No dead or aspirational control is shown.
+The master switch leads in a single tile with a 22px label. Windows startup
+and Developer tools each have a 20px heading, a 16px setting label and a 14px
+description. The startup row prominently highlights `Please keep this enabled`
+beside its explanation of the sign-in launch handoff and shows the loader
+requirement or last error next to its switch. A hairline separates Factory reset
+from the routine settings.
 
 ### Backup & restore
 
-Header → neutral export/import rows → aligned, scrollable configuration preview
-with an inline underlined “Open file” action in the section heading. Export and
-choose file remain clear, named, and keyboard reachable. The installed loader
-exposes a narrow CDP binding that writes the current JSON to
-`%LOCALAPPDATA%\\WhatsForge\\backups` and opens it with the Windows default
-editor; the panel disables that action when running without the resident loader.
-The file picker input has an accessible name even though it is visually hidden.
+Create a backup and Restore a backup share the first tile. Export JSON and
+Import JSON are native buttons with matching widths, height, icon placement,
+focus treatment and neutral pill surfaces. The file picker opens directly from
+the Import button. A status line reports the result of either transfer.
+A disclosure below the pair lists portable and device-local data and explains
+how older backups handle per-chat preferences.
+
+The next section shows the Windows vault connection or browser fallback.
+Configuration preview expands to show the current JSON and the editor action.
+The installed Windows loader opens that snapshot in the default editor.
+The final reset row uses the same description and confirmation as General.
 
 ### Diagnostics
 
-Header → session-health summary → one flat runtime report (modules, hooks,
-active plugins, measured hook-dispatch p95, build id) → active hooks list or a
-centered empty state → local recent-log panel. Long build ids and log messages
-wrap or ellipsize safely without moving adjacent content. Latency is labelled
-as hook dispatch rather than total WhatsApp slowdown and uses a bounded in-memory
-sample ring with p50, p95, and maximum values.
+Current plugin status leads. Each issue identifies the plugin, the affected
+feature when available, and the reported reason. Failed starts precede feature
+warnings. Two issues fit in the initial summary, with the rest and the list of
+running plugins available on demand. Pausing the master switch has its own state.
+
+The activity log shows up to 80 local events, newest first. When recent warnings
+or errors exist, the view opens on that filter. All events includes informational
+activity. Each entry keeps its message, severity, source and time visible at
+narrow widths. New events update the list while the page is open and preserve
+the selected filter. Technical details expands to the registry and hook counts,
+measured hook-dispatch latency, build ID and active hook table.
 
 ### About
 
-Header → dark product identity tile with version/build/maintainer/license
-metadata → GitHub and Releases links with a small arrow-up-right hover cue →
-release status → numbered How it works steps. The explanation covers runtime
-injection, local-first settings, and plugin-declared permissions; it does not
-use the removed Theme parity card. Release links remain functional, and update
-notes use normal wrapping with no overflow.
+The product mark, name, installed version and build share a tile with the
+release status. View releases includes a persistent up-right arrow. An available
+update adds a Download action and can include expandable release notes.
+The maintainer, source and licence links form one compact row on desktop and
+stack in a narrow content pane. The numbered How it works section follows.
+
+## Focus Mode visual grammar
+
+When Focus Mode engages its full-window blackout/lock surface, it shares the
+same restrained visual language:
+
+- **Sidebar-matched `#1d1f1f` blackout canvas:** uses the elevated neutral
+  charcoal (`#1d1f1f`, matching WhatsApp's side rail and `--WDS-background-elevated-wash-plain`)
+  so the focus shield reads as an intentional native surface rather than an
+  abrupt `#000` slab or translucent blur.
+- **Thin circular timer ring:** SVG ring with a quiet hairline track (`rgba(255, 255, 255, 0.09)`),
+  single-accent progress stroke (`var(--wf-accent)`), flat stroke caps, and a
+  centered `tabular-nums` countdown readout (`400` regular weight).
+- **3-tab progressive setup sheet:** a single centered `25px` tile (`#1b1e20`)
+  presenting a 3-tab segmented pill switcher (`Timer`, `Pomodoro`, `Schedule`)
+  that reveals only the controls for the active mode, using elevated `#24282a`
+  pill inputs/selects, `1px solid var(--wf-line)` dividers, and zero neon glow
+  or decorative gradients.
 
 ## Motion and interaction
 
@@ -345,13 +402,12 @@ Before release, verify the real mounted panel—not the demo preview—at the li
 WhatsApp viewport:
 
 1. all six views render without overlap or console errors;
-2. Plugins shows 17 cards, search and filters change the count correctly, and
+2. Plugins shows all 17 built-in cards (plus any custom folders), search and filters change the count correctly, and
    expanded details collapse without covering the next card;
 3. Appearance's helper text remains in flow and the editor does not clip;
 4. General shows only implemented controls;
-5. Backup's export/import controls are keyboard reachable and the hidden file
-   picker has a name;
-6. Diagnostics and About wrap long build/update text safely;
+5. Backup’s matching transfer buttons work by keyboard and announce transfer results.
+6. Diagnostics keeps full log messages readable at narrow widths. About wraps long build IDs and release notes.
 7. Escape closes the panel and reopening starts cleanly;
 8. the final screenshot keeps the host rail intact, shows a contrasting dark
    WhatsForge navigation sidebar, reads as neutral dark content with no abrupt
@@ -362,103 +418,47 @@ WhatsApp viewport:
 11. the built core id, installed files, registry record, loader log, and live
      CDP page all refer to the same release.
 
+## Plugin surfaces
+
+Plugin controls integrate into WhatsApp Desktop's native action slots and respect host layout, keyboard focus, and theme tokens. All controls use accessible labels, visible `2px` focus outlines, Escape dismissal, and focus restoration, and unwrap cleanly on plugin disable.
+
+### Shared interaction rules
+
+- **Dialogs & popovers:** 25px corners on large sheets (`openDialog`) using host surface/text tokens, pill controls, viewport-fit internal scrolling, and preserved user input on validation or save errors. Phosphor SVG paths are bundled locally with their licence (`assets/licenses/Phosphor-LICENSE.txt`).
+- **Menu & tile host integration:** Actions belong inside native scrolling menu lists or adjacent to native header/tile controls (`WDSMenuBarItem.react`, contact action tiles). Unresolved targets fail closed, reaction strips receive no plugin rows, and outside-click cleanup waits until click dispatch so native layout remains stable during pointer release.
+- **Voice playback & unsaved chat:** Voice speed extends the native speed pill (`0.25x–4x` in quarter steps, keyboard shortcuts matching the same range). Direct Message renders beside `WAWebNewChatMenuBarItem.react.default` using `WDSMenuBarItem.react`.
+- **Clean links:** Compact horizontal `"Links cleaned"` / Undo card (`8px` radius, `13px` text, `8px` above the composer left edge) using native surface/text/border tokens, zero idle motion, and non-stealing focus.
+
+### Ghost Mode & local reading
+
+- **Chat list unread slot:** Measured rectangle in both normal and archived lists. Green indicates unseen messages; amber (`#f4c34e` with `#302400` text) indicates locally read messages with held receipts. New unseen messages temporarily replace the amber count (`20 amber + 3 arrivals → 3 green → 23 amber after reading`), and the row timestamp mirrors the green/amber state.
+- **Hover / focus quick-read action:** Replaces the badge slot with a fixed `18px` double-tick button on hover or keyboard focus while leaving mute and menu controls untouched.
+- **Read-through & jump badge:** Reading through a message marks earlier messages locally when the tail boundary is known; scrolling backward does not un-read messages. The jump-to-bottom badge counts locally unseen messages only.
+- **Mention & pause guards:** Confirmed pending mentions keep a separate green/amber marker until acknowledged. Local reading pauses when the viewport is hidden or covered by the settings panel or modal dialogs (ignoring non-covering pinned-message strips above the viewport).
+
+### IgnoreThem & Media downloads
+
+- **IgnoreThem:** Places Ignore/Unignore beside Voice/Video/Search in Contact Info (using neighboring neutral tile styling) and in message/chat context menus. Collapsed message runs keep avatars and unread/date dividers intact under a single accessible Show/Hide header strip.
+- **Media downloads:** Status downloads sit inside verified Status viewer headers; profile avatar downloads scope strictly to the contact drawer hero avatar. Selected-message batch downloads enable the native selection toolbar button, prefer WhatsApp's Windows folder chooser (`selectFolderAndSaveFiles`), and fall back to browser `showDirectoryPicker` progress dialogs with retry support for failed items.
+
+### Anti-revoke & reversible timestamps
+
+- **Rewind message preview & inline swap.** The compact in-message button (`Rewind` followed by the history icon, scaled 20% smaller for quiet density) opens a matching 20% more compact anchored preview using WhatsApp's message, menu, and text colours. Alongside Copy and Close sits an upward-left arrow (`↖`) button—also present on every version card inside the Version history drawer—that swaps any saved deleted message or earlier edit directly inside the message bubble in place of `"This message was deleted"` or the latest edit, supporting multiple concurrently swapped bubbles for single screenshots. Once swapped inline, the bubble badge reads `Un-rewind` and restores the original native message bubble on click.
+- **Rewind Storage.** Anti-Revoke's plugin card includes a plain-language **Rewind Storage** section showing how much space saved history and media are using, a **Storage Limit** selector (`1 GB`, `2 GB`, `4 GB`, `8 GB` default, or `Unlimited`), a **Never remove deleted media automatically** option, and **Back up Rewind history** / **Restore Rewind backup** buttons using native Windows `.wfrw` file dialogs.
+- **Version history.** A focusable header close control and independently scrolling version list follow the pattern of a WhatsApp side panel. Versions are grouped by local date and retain their original order and numbering, with a `↖` inline-place action on every saved revision. A deletion is a separate event. Escape or the explicit close control returns focus to the originating Rewind button.
+- **Attachment cards & progress:** Wrapped filename, MIME type, size, preview (with raster-header / `image/webp` fallback and `.wf-rewind-file--sticker` framing), Download/Save, and PDF viewer. Mid-revoke downloads show live `.wf-rewind-progress` updates before rendering the finished attachment card.
+- **Detailed timestamps:** Rendered on a wrapping metadata line below message content without mutating the shared formatter, preserving edits, receipts, and Ghost colors and restoring native text immediately on stop.
+
+### Windows setup
+
+Both install and manage screens place **Windows startup apps** beside **Start WhatsForge when I sign in**, followed by **Start WhatsApp through WhatsForge at sign-in**, which disables WhatsApp's native startup task (`StartupTask`) and background push wakeups (`BackgroundAccessApplications`) while registering WhatsForge (`--loader --boot`, `RunOnce --boot-kickoff`, and `WhatsForge Boot` logon task) to launch first and start WhatsApp afterward.
+
 ## Decision log
 
-### Settings and native media controls — 2026-10-16
-
-About retains the existing version and build fields. Mayuk XT links to the maintainer's GitHub profile; MIT links to the repository licence. Both are inline underlined links with a reserved arrow slot: hover, keyboard focus and activation tint the text with the accent and reveal the arrow without moving the metadata. Reduced motion removes the transition. Release status retains its View releases action; redundant banner links are removed.
-
-The Reset action keeps a danger-coloured outline against a neutral button surface at rest, hover, focus and press. Hover raises the surface and strengthens the outline rather than adopting the surrounding danger card's background. Reset confirmation and data boundaries are unchanged.
-
-Voice playback extends the existing speed pill, only where WhatsApp exposes that control. It cycles through 0.25×–4× in quarter steps, with keyboard speed shortcuts preserving the same range. No selector is added to message metadata. Native visibility, focus and player geometry remain owned by WhatsApp.
-
-Mixed selection downloads use the existing toolbar action and prefer WhatsApp's Windows folder-saving flow. Browser folder writes remain a compatibility path. The selected attachments come from native selection models, including offscreen items; text and deleted placeholders are skipped. Active icon colour must reach the painted leaf. Redundant browser tooltips from decorative SVG titles are suppressed only in the selection toolbar; accessible button names and native tooltips remain intact. Delegating to native saving is reported as a handoff, never as verified file completion.
-
-| Date | Decision | Why |
+| Theme | Decision | Rationale |
 |---|---|---|
-| 2026-08-26 | Used the supplied WhatsApp brief as the structural reference while separating a lifted dark navigation from dark WhatsForge content | The source brief gives the product its restraint, spacing, and shape language without requiring the host rail to change |
-| 2026-08-26 | Kept the demo HTML and installer outside this redesign | The user explicitly separated the real UI from the demo and installer |
-| 2026-08-26 | Reserved voltage green for primary actions and active state signals | A small, consistent chromatic signal is more legible than a blue-green wash |
-| 2026-08-26 | Made tile/pill geometry the only shape vocabulary | Removes the overlapping, cramped feeling caused by tight dev-tool cards |
-| 2026-08-26 | Kept settings and plugin behavior unchanged | The request is a full visual/UX transformation, not a feature migration |
-| 2026-08-26 | Set the About identity mark to ink on its raised dark tile after screenshot review | The live banner inherited white text, making the mark disappear even though its geometry was correct |
-| 2026-08-26 | Initially scoped theme presets to namespaced WhatsForge content tokens | This was the first safe baseline, but it was superseded when the product requirement changed Appearance to whole-WhatsApp theming |
-| 2026-08-26 | Removed the light navigation contrast, moved search into the Plugins header, and inlined the real coloured mark | The live screenshot showed invisible navigation labels, a misplaced search field, and a monochrome outline where the product logo should be |
-| 2026-08-26 | Added a local diagnostics log panel and tightened the density by roughly ten percent | Diagnostics needed useful runtime context, and the 80% screenshot exposed oversized spacing and weak responsive alignment |
-| 2026-08-26 | Made plugin details an inert accordion with a direction-aware chevron | The inline SVG transform overrode the old CSS selector, so the disclosure never communicated open state |
-| 2026-08-26 | Gave plugin names a restrained 600 weight and made caution badges explain their elevated permission | The list needed a clearer scan hierarchy and risk labels should be useful before a plugin is enabled |
-| 2026-08-26 | Reframed Diagnostics as a flat runtime report with active-plugin counts and bounded hook-dispatch latency samples | The previous stat tiles looked ornamental and did not answer whether plugins were enabled, running, or adding observable dispatch work |
-| 2026-08-26 | Rebuilt About around identity metadata, maintainer/repository actions, and numbered runtime explanations; removed Theme parity | A product surface should explain ownership and boundaries quickly without repeating a theme setting that belongs in Appearance |
-| 2026-08-26 | Added a real loader binding for opening the live JSON configuration in Windows' default editor | A browser download cannot reliably invoke Notepad/VS Code; the native loader already owns safe shell-open capability and can mediate a fixed per-user preview path |
-| 2026-08-26 | Promoted Appearance to host-wide semantic theming and added bounded CSS themes-folder discovery | The panel setting must visibly affect WhatsApp itself; body-level WDS tokens are the stable integration point, while the loader keeps arbitrary filesystem access out of the page |
-| 2026-08-26 | Mapped WhatsApp's persistent-branded activity token to the selected accent | The native rail/status/channel/archive indicators used a separate green token, which made accent changes appear incomplete; contact-photo colours remain intentionally untouched |
-| 2026-08-26 | Moved the editor action into the Configuration preview heading and disabled inactive plugin sub-controls | Inline actions keep the backup surface compact, and disabled-but-visible options make plugin state legible without changing stored defaults |
-| 2026-09-03 | Integrated IgnoreThem into Contact Info horizontal action rail as a 44px circular button | Replaces misplaced text cards under phone numbers and danger lists with a native action matching Message/Voice/Video |
-| 2026-09-03 | Ghost Mode chat-list unread badge swap with double-check action and tree-nested settings | Provides frictionless manual read receipts on hover/active while removing intrusive header checkmarks |
-| 2026-09-03 | Scoped Media Vault avatar download strictly to the contact drawer hero avatar | Prevents avatar download buttons from appearing on common groups or participant thumbnails |
-
-
-
-## Reliability and composer assistance
-
-The master control explicitly switches plugins on/off; appearance and settings remain available. Disabled-plugin option changes must not enable the plugin. Imported or reset configuration updates live controls. Plugin buttons must reappear after re-enable and refresh when WhatsApp reuses a row. Direct Message must keep its form open and show an error on failure.
-
-Proposed writing-assistance feature (Harper recommended for free, private checking on older PCs; implementation pending): underline issues only inside the active message composer, with an anchored hover/focus suggestion popover. No permanent panel or reserved chat space, no automatic replacement, and no automatic sending. Preserve wrapping, caret, selection, undo, mentions, emoji, and IME composition. Errors and optional style suggestions need distinct underlines plus text labels; colour alone must not convey meaning. No provider integration is included in this build.
-
-## Proposed plugin integration repairs — 2026-10-06
-
-Implementation pending. These requirements extend the native integration rules to
-plugin actions inside WhatsApp. Earlier decision-log entries record design intent;
-placement, keyboard behavior, and feature outcomes still require verification.
-
-### Surface and action ownership
-
-| Surface | Intended action and placement | Required identity |
-|---|---|---|
-| Status viewer | One contextual download action in the viewer's verified action area | Current Status item and available media |
-| Chat row | Ghost's manual receipt action in the dedicated unread slot, visible on hover, active selection, or keyboard focus | Current row's chat; preserve mute, pin, time, and menu space |
-| Contact/group info | Sound, ignore, or profile action in the relevant native action area | Entity represented by the drawer, including a member opened from a group |
-| Message context menu | Inspector and applicable message actions through the native menu interaction | Selected message, revalidated when the action runs |
-| Ignored content | Counted, accessible disclosure replacing the complete concealed content region | Current messages and senders; no revealed state carried into reused rows |
-
-Generic dialogs, reaction details, reaction pickers, and ordinary media containers
-must not receive Status actions. An unresolved surface or target remains untouched.
-Controls belong to the current surface and must disappear when it closes or changes
-identity. Repeated enable/disable cycles must produce one control and restore host
-styles completely.
-
-### Shared interaction and visual language
-
-Preserve the current flat design, regular typography, single accent, and host
-geometry. Use verified native components and semantic host tokens for plugin
-actions. Shared editor primitives provide consistent fields, buttons, spacing,
-overlay layers, and feedback; small native menus retain native sizing instead of
-inheriting the panel's large tile geometry.
-
-Every action needs a semantic button/menu contract, an accessible name, visible
-focus, and keyboard activation. Editors need labeled fields, initial focus, focus
-containment, Escape dismissal, and focus return to their trigger. Errors preserve
-recoverable input. Loading, unavailable, requested-download, and completed states
-must describe the actual outcome; enabling a plugin does not establish capability.
-
-Verify narrow/full-width windows, long labels, light/dark/accent themes, reduced
-motion, and 80/100/125/200% zoom. Row density changes must agree with virtualized
-list geometry. Keep Ghost's existing suppression behavior while repairing its
-placement. Cosmetic polish follows correct surface, identity, and action behavior.
-
-## Local reading and selected downloads — 2026-10-09
-
-Keep one count in the native unread slot: **20 yellow held → 3 green new → 23 yellow held**. Labels explain the state without relying on colour. Preserve locally observed message IDs and the saved viewport offset across reopening and restart. Ordinary chat entry resumes there, including when WhatsApp must load history; an explicit mention, quote or search jump takes precedence. Phone read-status sync retires held state.
-
-When native mention consumption removes the chat-list `@`, a confirmed pending mention can retain a separate marker. It is green while unseen locally and yellow when read locally with receipts held. Keep confirmed mention IDs across unloaded history; never infer a mention from an unrelated unread count. The native jump-to-mention sequence continues to work.
-
-| Surface | Behavior |
-|---|---|
-| Native selected-message toolbar | Enable its existing download button when selected attachments and native download support are available; keyboard and pointer use the same action |
-| Folder chooser | Prefer WhatsApp's native Windows save flow, whose initial folder is host-owned. The browser fallback starts in Downloads |
-| Download progress dialog | Native saving uses WhatsApp's feedback. The browser fallback shows destination, completed count, each file's state, Cancel, and retry of unsuccessful files only |
-| Mixed selection | Expand available albums; accept image, video, voice, document and other native attachment formats; skip text-only messages |
-| Filename conflict | Native saving follows WhatsApp's rules. The browser fallback preserves the extension and chooses a numbered name, keeping existing files |
-| Failure and cancellation | Do not claim completion from a native handoff. The browser fallback counts a save only after its write closes, describes individual failures and removes newly created partial files |
-
-The dialog uses existing shared focus containment, Escape dismissal and focus return. Failure labels retain readable text in both themes, with an accent border rather than pale error text. Phosphor SVG paths ship inside the bundle for offline use, with their licence. Generic component tokens are scoped to the panel to avoid changing WhatsApp's own variables. The earlier `shadcn-*` classes are compatibility styling, not a completed component-library migration; the deferred component redesign remains separate.
+| Visual vocabulary | Lifted `#181b1d` navigation + `#111315` content canvas, `25px` tiles, pill controls, regular type hierarchy | Preserves restraint and legibility across desktop, narrow viewports, and 80–125% zoom |
+| Drawer hierarchy | Flat `1px` hairline-divided rows inside cards (`zero` nested boxes), `2px` left rule for dependent options, collapsed-by-default `"Status & permissions"` disclosure | Eliminates "bubbles inside bubbles" clutter while keeping capabilities inspectable |
+| Host theming | Curated body/root WDS semantic token overrides plus bounded loader CSS theme discovery | Applies theme presets and accents cleanly across WhatsApp without mutating shipped bundles or exposing filesystem APIs |
+| Permanent loader bridges | Explicit narrow CDP bindings for config editor (`__whatsforge_open_config`), startup (`__whatsforge_set_managed_startup`), and disk vault (`__whatsforge_save_state` / sound bindings) | Keeps settings, Focus sessions, and Sound Board audio durable across account logouts and client updates |
+| Destructive reset | Neutral button surface with danger outline; explicit confirmation only on Factory reset | Prevents accidental data loss while keeping destructive styling unambiguous in dark and light contexts |

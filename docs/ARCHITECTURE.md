@@ -48,11 +48,13 @@ The loader then runs with the user's session, waits for WhatsApp, and hands the 
 
 Because the channel is local and powerful, the loader keeps it bound to the loopback interface, never on a fixed port, and shuts it down with WhatsApp.
 
-It provides `doctor`, install/repair/uninstall, a configuration-editor handoff, and bounded discovery of local CSS themes. Settings live in page localStorage; AntiRevoke history lives in IndexedDB. Plugins are compiled into the core bundle. Automatic release checking and generic plugin network/filesystem/database services are not implemented. Core can consume a future update handoff; About currently links to releases manually.
+It provides `doctor`, install/repair/uninstall, managed sign-in startup orchestration, GitHub Release update checks and self-updating (`--apply-ota`), a configuration-editor handoff, a local Discord Rich Presence pipe bridge, bounded CSS theme discovery, a `%LOCALAPPDATA%\WhatsForge\plugins\` runtime loader (pre-seeded with first-party plugins and removable by folder), and a native Rewind Vault (`%LOCALAPPDATA%\WhatsForge\rewind\`) with configurable limits and `.wfrw` backup/restore. User settings, portable preferences, Focus schedules/sessions, and uploaded Sound Board audio persist outside WhatsApp's WebView origin under `%LOCALAPPDATA%\WhatsForge\state\` (with a primary file, backup copy, and `localStorage` pre-hydration at `document_start`), so account logouts and app updates preserve them.
 
 ### Core
 
 Loads before WhatsApp's own scripts and sets up, in order:
+
+**Native module lifecycle.** Plugins subscribe to known module execution through `ctx.onModule`, with factory arity/source preserved and subscriptions removed on stop. This lets lazy native integrations attach without repeating module scans. Public host React helpers resolve direct, default, and named components; the unsaved-number header action uses a native WDS sibling. Factory transforms and independent React roots remain owned by core. Hook attachment returns a success result for capability diagnostics, and disposed contexts reject late resource creation.
 
 **Module registry.** WhatsApp Web is built from thousands of named modules, registered through a global `define` call as the page loads. Core wraps that call before WhatsApp's own code runs, so it ends up with a map of every module in the app. The names are meaningful but can change across releases — `WAWebSendMsgChatAction`, `WAWebChatCollection` — so a plugin asks for what it wants by name, and anyone reading the plugin can see exactly which part of WhatsApp it touches. Matching on a module's exports or its source text exists as a fallback for when a name changes.
 
@@ -87,7 +89,7 @@ A WhatsForge entry in WhatsApp's left nav rail, rendered with the same component
 
 ## Permissions and risk
 
-Plugins declare what they need — reading messages, sending messages, filesystem, network hosts. Core derives a risk level from that and shows it. No bundled plugin sends chat messages, and no general sending or rate-limiting service is exposed. Permission declarations inform users but do not sandbox third-party code. See [SAFETY.md](SAFETY.md).
+Plugins declare what they need — reading messages, reading/storing message history, sending/forwarding capability (`Bypass ACP` only, for unlocking native forwards), presence overrides (`Ghost Mode`), native desktop bridges, or network hosts. Core derives a risk level from permissions plus an explicit account-risk tier (`none`, `low`, `critical`), exposes no general automated sending or rate-limiting service, and surfaces live Notification Center warnings when attention is needed. Permission declarations inform users but do not sandbox third-party code. See [SAFETY.md](SAFETY.md).
 
 ## Repository layout
 
